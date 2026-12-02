@@ -34,7 +34,8 @@ namespace NeuroAsist.Avatar.Tests
             yield return new WaitForSecondsRealtime(.35f);
             var generation = player.Generation;
             sleep.SetSleeping(true);
-            var previousSample = player.Source.timeSamples;
+            var firstSource = player.Source;
+            var previousSample = firstSource.timeSamples;
             yield return new WaitForSecondsRealtime(.15f);
             Assert.That(player.Source.isPlaying, Is.True);
             Assert.That(player.Source.timeSamples, Is.GreaterThan(previousSample));
@@ -45,6 +46,8 @@ namespace NeuroAsist.Avatar.Tests
             speech.StreamEnd(command, payload);
             yield return new WaitForSecondsRealtime(.6f);
             Assert.That(player.Source.isPlaying, Is.True, "The next segment must start while the renderer is hidden");
+            Assert.That(player.Source, Is.Not.SameAs(firstSource), "The next clip needs a separate AudioSource so it can be scheduled ahead of the boundary");
+            Assert.That(player.Source.mute, Is.True);
             Assert.That(vrm.Runtime.Expression.GetWeight(ExpressionKey.Aa), Is.GreaterThan(.05f));
             sleep.SetSleeping(false);
             Assert.That(camera.enabled, Is.True);

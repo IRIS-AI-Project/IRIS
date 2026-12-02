@@ -22,6 +22,7 @@ namespace NeuroAsist.Avatar
         private readonly float[] velocity = new float[5];
         private int activeIndex = -1;
         private float targetVolume;
+        private AvatarAudioPlayer speechPlayer;
 
         public void Configure(Vrm10Instance valueVrm, AudioSource valueAudioSource)
         {
@@ -33,17 +34,25 @@ namespace NeuroAsist.Avatar
         {
             if (vrm == null) vrm = GetComponentInChildren<Vrm10Instance>();
             if (audioSource == null) audioSource = GetComponent<AudioSource>();
+            speechPlayer = GetComponent<AvatarAudioPlayer>();
         }
 
         public void OnLipSyncUpdate(global::uLipSync.LipSyncInfo info)
         {
+            OnSourceLipSyncUpdate(audioSource, info);
+        }
+
+        internal void OnSourceLipSyncUpdate(AudioSource source, global::uLipSync.LipSyncInfo info)
+        {
+            if (speechPlayer != null && speechPlayer.Source != source) return;
             activeIndex = ToIndex(info.phoneme);
             targetVolume = NormalizeVolume(info.rawVolume);
         }
 
         private void Update()
         {
-            if (audioSource == null || !audioSource.isPlaying)
+            var source = speechPlayer != null ? speechPlayer.Source : audioSource;
+            if (source == null || !source.isPlaying)
             {
                 activeIndex = -1;
                 targetVolume = 0f;

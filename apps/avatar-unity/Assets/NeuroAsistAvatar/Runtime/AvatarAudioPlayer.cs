@@ -11,13 +11,21 @@ namespace NeuroAsist.Avatar
         private sealed class QueuedClip
         {
             public AudioClip Clip;
-            public int Token;
             public int Sequence;
+            public AudioSource Source;
+            public double Start;
+            public double End;
+            public bool Started;
         }
 
+        private const double ScheduleLeadSeconds = .04;
         [SerializeField] private AvatarRuntimeSettings settings;
         [SerializeField] private AudioSource audioSource;
         private readonly Queue<QueuedClip> queued = new Queue<QueuedClip>();
+        private readonly Queue<QueuedClip> scheduled = new Queue<QueuedClip>(2);
+        private AudioSource secondSource;
+        private global::uLipSync.uLipSync secondLipSync;
+        private AudioSource currentStreamSource;
         private int generation;
         private AudioClip runtimeClip;
         private Coroutine playback;
@@ -27,7 +35,7 @@ namespace NeuroAsist.Avatar
         private Action onStreamFinished;
         private Action<string> onStreamFailed;
 
-        public AudioSource Source => audioSource;
+        public AudioSource Source => currentStreamSource != null ? currentStreamSource : audioSource;
         public int Generation => generation;
         public bool IsPlaying => (audioSource != null && audioSource.isPlaying) || playback != null;
         public event Action<int> StreamClipStarted;
@@ -36,7 +44,12 @@ namespace NeuroAsist.Avatar
         // The WebView can target a concrete Windows output device. Keep Unity
         // playing silently in that mode so its lip-sync remains driven by the
         // same clip without producing a second audible copy of the voice.
-        public void SetMuted(bool muted) { if (audioSource != null) audioSource.mute = muted; }
+        public void SetMuted(bool muted)
+        {
+            if (audioSource != null) audioSource.mute = muted;
+            if (secondSource != null) secondSource.mute = muted;
+            if (secondLipSync != null) secondLipSync.enabled = !muted;
+        }
 
         public void Play(string audioUrl, int token, Action onStarted, Action onFinished, Action<string> onFailed)
         {
@@ -54,8 +67,8 @@ namespace NeuroAsist.Avatar
             if (token != generation) return;
             try
             {
-                queued.Enqueue(new QueuedClip { Clip = WavClipDecoder.Decode(wav, "avatar-stream-" + token), Token = token, Sequence = sequence });
-                StartNextStreamClip();
+                queued.Enqueue(new QueuedClip { Clip = WavClipDecoder.Decode(wav, "avatar-stream-" + token), Sequence = sequence });
+                if (playback == null) playback = StartCoroutine(PlayStream(token));
             }
             catch (Exception ex) { onStreamFailed?.Invoke(ex.Message); Stop(); }
         }
@@ -72,43 +85,114 @@ namespace NeuroAsist.Avatar
             generation++;
             if (playback != null) { StopCoroutine(playback); playback = null; }
             if (audioSource != null) { audioSource.Stop(); audioSource.clip = null; }
+            if (secondSource != null) { secondSource.Stop(); secondSource.clip = null; }
+            currentStreamSource = null;
             if (runtimeClip != null) { Destroy(runtimeClip); runtimeClip = null; }
+            while (scheduled.Count > 0) Destroy(scheduled.Dequeue().Clip);
             while (queued.Count > 0) { var item = queued.Dequeue(); if (item.Clip != null) Destroy(item.Clip); }
             streamEnded = false; streamStarted = false;
             onStreamStarted = null; onStreamFinished = null; onStreamFailed = null;
         }
 
-        private void StartNextStreamClip()
+        private AudioSource GetSecondSource()
         {
-            if (playback != null || queued.Count == 0) return;
-            var item = queued.Dequeue();
-            playback = StartCoroutine(PlayStreamClip(item));
+            if (secondSource == null)
+            {
+                var nextAudio = new GameObject("Scheduled speech");
+                nextAudio.SetActive(false);
+                nextAudio.transform.SetParent(audioSource.transform, false);
+                secondSource = nextAudio.AddComponent<AudioSource>();
+                secondSource.playOnAwake = false;
+                // An audio filter belongs to one source. The second source
+                // needs its own analyser and shares the same avatar expressions.
+                var firstLipSync = audioSource.GetComponent<global::uLipSync.uLipSync>();
+                var bridge = audioSource.GetComponent<Vrm10PhonemeLipSync>();
+                if (firstLipSync != null && bridge != null &&
+                    settings.LipSyncMode != LipSyncMode.Disabled && settings.LipSyncMode != LipSyncMode.VolumeFallback)
+                {
+                    secondLipSync = nextAudio.AddComponent<global::uLipSync.uLipSync>();
+                    secondLipSync.profile = firstLipSync.profile;
+                    secondLipSync.outputSoundGain = firstLipSync.outputSoundGain;
+                    secondLipSync.enabled = !audioSource.mute;
+                    secondLipSync.onLipSyncUpdate.AddListener(info => bridge.OnSourceLipSyncUpdate(secondSource, info));
+                }
+                nextAudio.SetActive(true);
+            }
+            secondSource.outputAudioMixerGroup = audioSource.outputAudioMixerGroup;
+            secondSource.spatialBlend = audioSource.spatialBlend;
+            secondSource.panStereo = audioSource.panStereo;
+            secondSource.pitch = audioSource.pitch;
+            secondSource.priority = audioSource.priority;
+            secondSource.ignoreListenerPause = audioSource.ignoreListenerPause;
+            secondSource.mute = audioSource.mute;
+            return secondSource;
         }
 
-        private IEnumerator PlayStreamClip(QueuedClip item)
+        private IEnumerator PlayStream(int token)
         {
-            if (item.Token != generation) { if (item.Clip != null) Destroy(item.Clip); playback = null; yield break; }
-            if (!streamStarted && settings != null && settings.StreamPlaybackPrebufferSeconds > 0f)
-                yield return new WaitForSeconds(settings.StreamPlaybackPrebufferSeconds);
-            if (item.Token != generation) { if (item.Clip != null) Destroy(item.Clip); playback = null; yield break; }
-            runtimeClip = item.Clip;
-            audioSource.clip = runtimeClip; audioSource.volume = settings.AudioVolume; audioSource.Play();
-            if (!streamStarted) { streamStarted = true; onStreamStarted?.Invoke(); }
-            StreamClipStarted?.Invoke(item.Sequence);
-            while (item.Token == generation && audioSource.isPlaying) yield return null;
-            if (runtimeClip == item.Clip) { audioSource.clip = null; Destroy(runtimeClip); runtimeClip = null; }
+            double prebuffer = streamStarted ? 0 : settings.StreamPlaybackPrebufferSeconds;
+            double nextStart = AudioSettings.dspTime + Math.Max(ScheduleLeadSeconds, prebuffer);
+            while (token == generation)
+            {
+                double now = AudioSettings.dspTime;
+                while (scheduled.Count > 0)
+                {
+                    var item = scheduled.Peek();
+                    if (now < item.Start) break;
+                    if (!item.Started)
+                    {
+                        item.Started = true;
+                        currentStreamSource = item.Source;
+                        if (!streamStarted)
+                        {
+                            streamStarted = true;
+                            onStreamStarted?.Invoke();
+                            if (token != generation) yield break;
+                        }
+                        StreamClipStarted?.Invoke(item.Sequence);
+                        if (token != generation) yield break;
+                    }
+                    if (now < item.End) break;
+                    scheduled.Dequeue();
+                    item.Source.Stop();
+                    item.Source.clip = null;
+                    Destroy(item.Clip);
+                    currentStreamSource = null;
+                    StreamClipFinished?.Invoke(item.Sequence);
+                    if (token != generation) yield break;
+                }
+
+                // Keep the next clip scheduled before the current one ends.
+                // The mixer handles the boundary even if the main thread misses a frame.
+                while (queued.Count > 0 && scheduled.Count < 2)
+                {
+                    var item = queued.Dequeue();
+                    item.Source = scheduled.Count == 0 || scheduled.Peek().Source != audioSource
+                        ? audioSource : GetSecondSource();
+                    item.Start = nextStart > now ? nextStart : now + ScheduleLeadSeconds;
+                    double pitch = Math.Max(.01, item.Source.pitch);
+                    item.End = item.Start + item.Clip.samples / (item.Clip.frequency * pitch);
+                    item.Source.clip = item.Clip;
+                    item.Source.volume = settings.AudioVolume;
+                    item.Source.PlayScheduled(item.Start);
+                    scheduled.Enqueue(item);
+                    nextStart = item.End;
+                }
+
+                if (scheduled.Count == 0) break;
+                yield return null;
+            }
             playback = null;
-            if (item.Token != generation) yield break;
-            StreamClipFinished?.Invoke(item.Sequence);
-            if (queued.Count > 0) StartNextStreamClip(); else if (streamEnded) FinishStream(item.Token);
+            if (streamEnded) FinishStream(token);
         }
 
         private void FinishStream(int token)
         {
             if (token != generation) return;
             streamEnded = false;
-            onStreamFinished?.Invoke();
+            var finished = onStreamFinished;
             onStreamStarted = null; onStreamFinished = null; onStreamFailed = null;
+            finished?.Invoke();
         }
 
         private IEnumerator DownloadAndPlay(string audioUrl, int token, Action onStarted, Action onFinished, Action<string> onFailed)

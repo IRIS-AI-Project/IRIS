@@ -16,6 +16,7 @@ namespace NeuroAsist.Avatar
         private readonly float[] samples = new float[256];
         private bool warned;
         private bool forceActiveForMutedPlayback;
+        private AvatarAudioPlayer speechPlayer;
         private global::uLipSync.uLipSync primaryLipSync;
         private Vrm10PhonemeLipSync phonemeBridge;
         private bool primaryWasEnabled;
@@ -23,12 +24,14 @@ namespace NeuroAsist.Avatar
         private void Awake()
         {
             if (vrm == null) vrm = GetComponentInChildren<Vrm10Instance>();
+            speechPlayer = GetComponent<AvatarAudioPlayer>();
             primaryLipSync = GetComponent<global::uLipSync.uLipSync>();
             phonemeBridge = GetComponent<Vrm10PhonemeLipSync>();
         }
         private void Update()
         {
-            if (!enabled || audioSource == null || !audioSource.isPlaying)
+            var source = speechPlayer != null ? speechPlayer.Source : audioSource;
+            if (!enabled || source == null || !source.isPlaying)
             {
                 if (current > 0.001f)
                 {
@@ -42,7 +45,7 @@ namespace NeuroAsist.Avatar
                 }
                 return;
             }
-            if (!ReadSamples())
+            if (!ReadSamples(source))
             {
                 ResetMouth(true);
                 return;
@@ -89,25 +92,25 @@ namespace NeuroAsist.Avatar
             }
         }
         private void OnDisable() => ResetMouth(true);
-        private bool ReadSamples()
+        private bool ReadSamples(AudioSource source)
         {
             try
             {
                 // AudioSource.GetOutputData is silent when the source is muted.
                 // Read the clip directly in desktop-routed mode so lip-sync
                 // remains driven by the exact PCM that the browser is playing.
-                if (forceActiveForMutedPlayback || audioSource.mute)
+                if (forceActiveForMutedPlayback || source.mute)
                 {
-                    var clip = audioSource.clip;
+                    var clip = source.clip;
                     if (clip == null || clip.samples <= 0) return false;
                     var framesRequested = Mathf.CeilToInt(samples.Length / (float)Mathf.Max(1, clip.channels));
                     var offset = Mathf.Clamp(
-                        audioSource.timeSamples - framesRequested / 2,
+                        source.timeSamples - framesRequested / 2,
                         0,
                         Mathf.Max(0, clip.samples - framesRequested));
                     return clip.GetData(samples, offset);
                 }
-                audioSource.GetOutputData(samples, 0);
+                source.GetOutputData(samples, 0);
                 return true;
             }
             catch
