@@ -13,7 +13,7 @@ export function ArtworkImage({ src, alt, className, position }: { src: string; a
   useEffect(() => { setFailed(false); }, [src]);
   return failed ? <span className={`overview-image-missing ${className ?? ""}`} role="img" aria-label={alt}>
     <ImageIcon size={28} aria-hidden="true" /><span>Изображение недоступно</span>
-  </span> : <img className={className} src={src} alt={alt} style={{ objectPosition: position }} onError={() => setFailed(true)} draggable={false} />;
+  </span> : <img className={className} src={src} alt={alt} style={{ objectPosition: position }} onError={() => setFailed(true)} draggable={false} decoding="async" />;
 }
 
 export function OverviewGallery({ isActive }: { isActive: boolean }) {
@@ -56,7 +56,7 @@ export function OverviewGallery({ isActive }: { isActive: boolean }) {
           const index = (start + offset) % count;
           const item = OVERVIEW_ARTWORKS[index];
           return <MaterialButton key={offset} type="button" materialKey={`overview.gallery.slot.${offset}`} appearance="plain" className="overview-artwork" aria-label={`Открыть изображение: ${item.title}`} onClick={() => setSelected(index)}>
-            <span className="overview-artwork-image"><ArtworkImage src={item.src} alt={item.description} position={item.position} /><Expand className="overview-artwork-expand" size={18} aria-hidden="true" /></span>
+            <span className="overview-artwork-image"><ArtworkImage src={`/brand/overview/${item.id}-thumb.webp`} alt={item.description} position={item.position} /><Expand className="overview-artwork-expand" size={18} aria-hidden="true" /></span>
           </MaterialButton>;
         })}
       </div>

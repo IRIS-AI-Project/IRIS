@@ -786,6 +786,40 @@ class TimelineStore:
             ).fetchall()
         return [{**dict(row), "day": row["started_at"][:10]} for row in rows]
 
+    def journal_overview(self) -> dict[str, object]:
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            count = connection.execute(
+                "SELECT COUNT(*) FROM conversation_episodes WHERE timeline_id = ? AND message_count > 0",
+                (PRIMARY_TIMELINE_ID,),
+            ).fetchone()[0]
+            row = connection.execute(
+                """
+                SELECT id, status, started_at, last_activity_at, ended_at, boundary_reason,
+                       title, message_count, token_estimate, summary_status, summary_version
+                FROM conversation_episodes WHERE timeline_id = ? AND message_count > 0
+                ORDER BY last_activity_at DESC, started_at DESC, id DESC LIMIT 1
+                """,
+                (PRIMARY_TIMELINE_ID,),
+            ).fetchone()
+            if row is None:
+                return {"count": count, "latest": None, "preview": None}
+            recent = connection.execute(
+                """
+                SELECT role, COALESCE(NULLIF(corrected_content, ''), content) AS content
+                FROM conversation_messages
+                WHERE timeline_id = ? AND episode_id = ?
+                ORDER BY sequence_no DESC LIMIT 4
+                """,
+                (PRIMARY_TIMELINE_ID, row["id"]),
+            ).fetchall()
+        preview = next(
+            (message["content"] for message in recent
+             if message["role"] in ("user", "assistant") and message["content"].strip()),
+            None,
+        )
+        return {"count": count, "latest": {**dict(row), "day": row["started_at"][:10]}, "preview": preview}
+
     def list_episodes(self, limit: int = 100) -> list[dict[str, object]]:
         return self.journal()[:limit]
 

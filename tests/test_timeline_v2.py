@@ -36,6 +36,7 @@ def test_v041_history_migrates_to_one_primary_timeline(monkeypatch, tmp_path: Pa
     with client:
         timeline = client.get("/timeline")
         messages = client.get("/timeline/messages?limit=50")
+        overview = client.get("/timeline/journal/overview")
 
     assert timeline.status_code == 200
     assert timeline.json()["id"] == "primary-timeline"
@@ -46,6 +47,10 @@ def test_v041_history_migrates_to_one_primary_timeline(monkeypatch, tmp_path: Pa
     ]
     assert {item["metadata"].get("legacy_session_id") for item in payload} == {"default", "voice-demo"}
     assert {item["session_id"] for item in payload} == {"default", "voice-demo"}
+    assert overview.status_code == 200
+    assert overview.json()["count"] == 1
+    assert overview.json()["latest"]["id"] == payload[-1]["episode_id"]
+    assert overview.json()["preview"] == payload[-1]["content"]
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT version FROM schema_migrations").fetchall() == [
             (version,)
@@ -64,6 +69,7 @@ def test_timeline_append_is_idempotent_and_preserves_correction_audit(monkeypatc
         message_id = first.json()["message"]["id"]
         corrected = client.patch(f"/timeline/messages/{message_id}", json={"corrected_content": "Исправь транскрипцию"})
         searched = client.get("/timeline/search", params={"q": "транскрипц"})
+        overview = client.get("/timeline/journal/overview")
 
     assert first.status_code == 200 and first.json()["created"] is True
     assert second.status_code == 200 and second.json()["created"] is False
@@ -72,6 +78,7 @@ def test_timeline_append_is_idempotent_and_preserves_correction_audit(monkeypatc
     assert corrected.json()["message"]["original_content"] == "Исправь transcription"
     assert corrected.json()["message"]["metadata"]["correction_pending_review"] is True
     assert [item["id"] for item in searched.json()["items"]] == [message_id]
+    assert overview.json()["preview"] == "Исправь транскрипцию"
 
 
 def test_sequence_numbers_are_causal_when_timestamps_collide(tmp_path: Path) -> None:

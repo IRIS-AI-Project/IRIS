@@ -5,31 +5,33 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { TimelineJournalItem } from "./types";
 
-const api = vi.hoisted(() => ({ getTimelineJournal: vi.fn(), getTimelineMessages: vi.fn(), getConversationUsage: vi.fn(), getLlmTokenStats: vi.fn() }));
+const api = vi.hoisted(() => ({ getTimelineJournal: vi.fn(), getTimelineOverview: vi.fn(), getTimelineMessages: vi.fn(), getConversationUsage: vi.fn(), getLlmTotalTokens: vi.fn() }));
 vi.mock("./api", async original => ({ ...await original<typeof import("./api")>(), ...api }));
 import { OverviewPage, formatConversationTime } from "./overview";
 import { JournalPage } from "./journal";
 
 const episode: TimelineJournalItem = { id: "latest", session_id: "session", title: "Планы на выходные", day: "2026-10-25", started_at: "2026-10-25T12:00:00Z", last_activity_at: "2026-10-25T12:10:00Z", ended_at: "2026-10-25T12:11:00Z", message_count: 6 };
+const journalOverview = { count: 1, latest: episode, preview: null as string | null };
 const props = () => ({ onOpenChat: vi.fn(), onOpenHistory: vi.fn(), onOpenMemory: vi.fn(), onOpenSettings: vi.fn() });
 beforeEach(() => {
   vi.resetAllMocks();
   api.getTimelineJournal.mockResolvedValue({ items: [episode] });
+  api.getTimelineOverview.mockResolvedValue(journalOverview);
   api.getConversationUsage.mockResolvedValue({ active_seconds: 3780, tracking_started_at: "2026-10-29T10:00:00Z" });
-  api.getLlmTokenStats.mockResolvedValue({ total_tokens: 123456 });
+  api.getLlmTotalTokens.mockResolvedValue({ total_tokens: 123456 });
   api.getTimelineMessages.mockResolvedValue({ items: [], next_offset: null });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
 it("считает непустые разговоры и открывает последний эпизод", async () => {
-  api.getTimelineJournal.mockResolvedValue({ items: [{ ...episode, id: "empty", last_activity_at: "2026-10-26T12:00:00Z", message_count: 0 }, episode, { ...episode, id: "older", last_activity_at: "2026-10-24T12:00:00Z" }] });
+  api.getTimelineOverview.mockResolvedValue({ ...journalOverview, count: 2 });
   const actions = props();
   render(<OverviewPage {...actions} />);
   expect(await screen.findByRole("heading", { name: episode.title! })).toBeInTheDocument();
   expect(screen.getByTestId("overview-stat-conversations-value")).toHaveTextContent("2");
   expect(screen.getByTestId("overview-stat-time-value")).toHaveTextContent("1 ч 3 мин");
   expect(screen.getByTestId("overview-stat-tokens-value")).toHaveTextContent(/123\s456/);
-  expect(api.getLlmTokenStats).toHaveBeenCalledWith("all");
+  expect(api.getLlmTotalTokens).toHaveBeenCalledOnce();
   fireEvent.click(screen.getByRole("button", { name: "Открыть разговор" }));
   expect(actions.onOpenHistory).toHaveBeenCalledWith(episode);
 });
@@ -50,29 +52,25 @@ it("не выдаёт ошибку истории за пустую истори
   const view = render(<OverviewPage {...actions} />);
   await screen.findByRole("heading", { name: episode.title! });
   view.rerender(<OverviewPage {...actions} isActive={false} />);
-  api.getTimelineJournal.mockRejectedValueOnce(new Error("offline"));
+  api.getTimelineOverview.mockRejectedValueOnce(new Error("offline"));
   view.rerender(<OverviewPage {...actions} isActive />);
   await screen.findByRole("button", { name: "Повторить загрузку: Разговоры" });
   expect(screen.getByRole("heading", { name: episode.title! })).toBeInTheDocument();
   expect(screen.getByTestId("overview-stat-conversations-value")).toHaveTextContent("—");
 });
 
-it("показывает последнюю реплику без служебных событий", async () => {
-  api.getTimelineMessages.mockResolvedValue({ items: [
-    { id: "user", role: "user", content: "Хочу выбраться за город" },
-    { id: "reply", role: "assistant", content: "Давай выберем маршрут" },
-    { id: "system", role: "system_event", content: "Внутреннее событие" },
-  ] });
+it("показывает последнюю реплику из сводки без отдельной загрузки истории", async () => {
+  api.getTimelineOverview.mockResolvedValue({ ...journalOverview, preview: "Давай выберем маршрут" });
   render(<OverviewPage {...props()} />);
   expect(await screen.findByText("Давай выберем маршрут")).toBeInTheDocument();
-  expect(screen.queryByText("Внутреннее событие")).not.toBeInTheDocument();
-  expect(api.getTimelineMessages).toHaveBeenCalledWith(4, "session", "latest");
+  expect(api.getTimelineMessages).not.toHaveBeenCalled();
+  expect(api.getTimelineJournal).not.toHaveBeenCalled();
 });
 
 it("показывает нули и приглашение для нового пользователя", async () => {
-  api.getTimelineJournal.mockResolvedValue({ items: [] });
+  api.getTimelineOverview.mockResolvedValue({ count: 0, latest: null, preview: null });
   api.getConversationUsage.mockResolvedValue({ active_seconds: 0, tracking_started_at: "2026-10-29T10:00:00Z" });
-  api.getLlmTokenStats.mockResolvedValue({ total_tokens: 0 });
+  api.getLlmTotalTokens.mockResolvedValue({ total_tokens: 0 });
   const actions = props();
   render(<OverviewPage {...actions} />);
   await screen.findByRole("heading", { name: "Первый разговор — впереди" });
@@ -84,7 +82,7 @@ it("показывает нули и приглашение для нового 
 
 it("отклоняет некорректные данные статистики", async () => {
   api.getConversationUsage.mockResolvedValue({ active_seconds: -1, tracking_started_at: "invalid" });
-  api.getLlmTokenStats.mockResolvedValue({ total_tokens: NaN });
+  api.getLlmTotalTokens.mockResolvedValue({ total_tokens: NaN });
   render(<OverviewPage {...props()} />);
   await screen.findByRole("heading", { name: episode.title! });
   expect(screen.getByTestId("overview-stat-time-value")).toHaveTextContent("—");
@@ -108,14 +106,14 @@ it("обновляет активный обзор раз в 30 секунд и 
 });
 
 it("не принимает запоздалый ответ с предыдущего открытия обзора", async () => {
-  let resolveOld!: (value: { items: TimelineJournalItem[] }) => void;
-  api.getTimelineJournal.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
+  let resolveOld!: (value: typeof journalOverview) => void;
+  api.getTimelineOverview.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve; }));
   const actions = props();
   const view = render(<OverviewPage {...actions} />);
   view.rerender(<OverviewPage {...actions} isActive={false} />);
   view.rerender(<OverviewPage {...actions} isActive />);
   await screen.findByRole("heading", { name: episode.title! });
-  await act(async () => { resolveOld({ items: [{ ...episode, title: "Устаревший ответ" }] }); });
+  await act(async () => { resolveOld({ ...journalOverview, latest: { ...episode, title: "Устаревший ответ" } }); });
   expect(screen.queryByText("Устаревший ответ")).not.toBeInTheDocument();
 });
 

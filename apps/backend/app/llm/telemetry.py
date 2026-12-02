@@ -358,6 +358,16 @@ class LLMTelemetryCollector:
             )
         return result
 
+    def total_tokens(self) -> int:
+        with self._lock:
+            if self._db_path is not None:
+                try:
+                    with sqlite3.connect(self._db_path) as conn:
+                        return int(conn.execute("SELECT COALESCE(SUM(total), 0) FROM llm_telemetry_records").fetchone()[0])
+                except sqlite3.Error:
+                    pass
+            return sum(record.total for record in self._records if record.timestamp >= 0)
+
     def get_stats(
         self,
         timeframe: str = "all",

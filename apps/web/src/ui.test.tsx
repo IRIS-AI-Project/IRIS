@@ -24,7 +24,8 @@ const api = vi.hoisted(() => ({
   confirmMemory: vi.fn(), rejectMemory: vi.fn(), deleteMemory: vi.fn(), purgeMemory: vi.fn(), restoreMemory: vi.fn(), updateMemory: vi.fn(),
   deleteTimelineRange: vi.fn(), deleteTimelineEpisode: vi.fn(), clearTimelineHistory: vi.fn(), saveDesktopApiKey: vi.fn(), sendAvatarTestEmotion: vi.fn(),
   sendAvatarTestGesture: vi.fn(), sendAvatarTestPhrase: vi.fn(), stopAvatar: vi.fn(), updateAvatarOverlay: vi.fn(),
-  getLlmTokenStats: vi.fn(), getLlmTokenRecords: vi.fn(), resetLlmTokenStats: vi.fn(),
+  getLlmTokenStats: vi.fn(), getLlmTotalTokens: vi.fn(), getLlmTokenRecords: vi.fn(), resetLlmTokenStats: vi.fn(),
+  getTimelineOverview: vi.fn(),
 }));
 
 vi.mock("./api", () => ({
@@ -101,6 +102,8 @@ beforeEach(() => {
   api.getAvatarStatus.mockResolvedValue({ enabled: false, protocol_version: 1, broadcast_policy: "", client_count: 0, clients: [], emotion_engine: { mapping_valid: true, current_emotion: "neutral", target_emotion: "neutral", intensity: 0, gesture: "", motion_profile: "", attack_ms: 0, minimum_hold_ms: 0, release_ms: 0, generation: 0, speaking: false } });
   api.getEvents.mockResolvedValue({ events: [] });
   api.getTimelineMessages.mockResolvedValue({ items: [], next_offset: null });
+  api.getTimelineOverview.mockResolvedValue({ count: 0, latest: null, preview: null });
+  api.getLlmTotalTokens.mockResolvedValue({ total_tokens: 0 });
   api.getConversationUsage.mockResolvedValue({ active_seconds: 0, tracking_started_at: "2026-10-29T00:00:00Z" });
   api.interruptVoiceSession.mockResolvedValue(undefined);
   api.resetConversationSession.mockResolvedValue({ session_id: "test-session", messages: 0, episodes: 0 });
@@ -750,8 +753,9 @@ describe("русский интерфейс", () => {
   });
 
   it("открывает обзор с реальными данными и переводит к диалогу", async () => {
-    api.getTimelineJournal.mockResolvedValue({
-      items: [{ day: "2026-07-27", message_count: 8, started_at: "2026-07-27T10:00:00Z", last_activity_at: "2026-07-27T10:40:00Z", title: "Идеи интерфейса" }],
+    api.getTimelineOverview.mockResolvedValue({
+      count: 1, preview: null,
+      latest: { day: "2026-07-27", message_count: 8, started_at: "2026-07-27T10:00:00Z", last_activity_at: "2026-07-27T10:40:00Z", title: "Идеи интерфейса" },
     });
     api.getMemories.mockResolvedValue({
       items: [
@@ -780,8 +784,9 @@ describe("русский интерфейс", () => {
   it("меняет только язык интерфейса и сохраняет выбор", async () => {
     api.updateRuntimeSettings.mockResolvedValue({ ...settings, interface_locale: "en" });
     api.getSettings.mockResolvedValueOnce(settings).mockResolvedValue({ ...settings, interface_locale: "en" });
-    api.getTimelineJournal.mockResolvedValue({
-      items: [{ day: "2026-08-08", message_count: 28, started_at: "2026-08-08T22:00:00Z", last_activity_at: "2026-08-08T22:28:00Z" }],
+    api.getTimelineOverview.mockResolvedValue({
+      count: 1, preview: null,
+      latest: { day: "2026-08-08", message_count: 28, started_at: "2026-08-08T22:00:00Z", last_activity_at: "2026-08-08T22:28:00Z" },
     });
     render(<App />);
 

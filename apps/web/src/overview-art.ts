@@ -1,4 +1,4 @@
-import irisPortrait from "../../../assets/iris-overview-portrait.png";
+import irisPortrait from "../../../assets/iris-overview-portrait.webp";
 
 // Preserve the supplied artwork, including its original transparency.
 export const OVERVIEW_HERO_ART: { src: string; kind: "flora" | "portrait" } = { src: irisPortrait, kind: "portrait" };

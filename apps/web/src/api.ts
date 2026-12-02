@@ -385,6 +385,10 @@ export function getTimelineJournal(): Promise<{ items: TimelineJournalItem[] }> 
   return requestJson("/timeline/journal");
 }
 
+export function getTimelineOverview(): Promise<{ count: number; latest: TimelineJournalItem | null; preview: string | null }> {
+  return requestJson("/timeline/journal/overview");
+}
+
 export function getConversationUsage(): Promise<ConversationUsage> {
   return requestJson("/conversation/usage");
 }
@@ -581,6 +585,10 @@ export function resolveApiUrl(path: string): string {
 
 export function getLlmTokenStats(timeframe: string = "24h"): Promise<TokenUsageStats> {
   return requestJson<TokenUsageStats>(`/debug/llm/stats?timeframe=${encodeURIComponent(timeframe)}`);
+}
+
+export function getLlmTotalTokens(): Promise<{ total_tokens: number }> {
+  return requestJson("/debug/llm/total-tokens");
 }
 
 export function getLlmTokenRecords(

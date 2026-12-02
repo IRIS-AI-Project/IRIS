@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import {
   IconInterfaceArrowUpRight as ArrowUpRight, IconInterfaceArrowRight as ArrowRight,
   IconInterfaceRefresh as RotateCw, IconMailChatBubbleTextSquare as MessageCircle,
@@ -8,8 +8,8 @@ import { MaterialButton } from "./components/MaterialButton";
 import { OverviewTips } from "./components/OverviewTips";
 import { ArtworkImage, OverviewGallery } from "./components/OverviewGallery";
 import type { SettingsSection } from "./settings/registry";
-import { getConversationUsage, getLlmTokenStats, getTimelineJournal, getTimelineMessages } from "./api";
-import type { ConversationUsage, TimelineJournalItem, TimelineMessage } from "./types";
+import { getConversationUsage, getLlmTotalTokens, getTimelineOverview } from "./api";
+import type { ConversationUsage, TimelineJournalItem } from "./types";
 import { interfaceIntlLocale } from "./i18n";
 import { animateStaggerCards } from "./animations";
 import { OVERVIEW_HERO_ART } from "./overview-art";
@@ -35,7 +35,7 @@ export function formatConversationTime(seconds: number): string {
 
 type SourceErrors = { history: boolean; usage: boolean; tokens: boolean };
 
-export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpenMemory, onOpenSettings }: {
+export const OverviewPage = memo(function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpenMemory, onOpenSettings }: {
   isActive?: boolean;
   onOpenChat: () => void;
   onOpenHistory: (episode?: TimelineJournalItem) => void;
@@ -43,10 +43,9 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
   onOpenPlans?: () => void;
   onOpenSettings?: (section: SettingsSection, focusId?: string) => void;
 }) {
-  const [journal, setJournal] = useState<TimelineJournalItem[] | null>(null);
+  const [journal, setJournal] = useState<Awaited<ReturnType<typeof getTimelineOverview>> | null>(null);
   const [usage, setUsage] = useState<ConversationUsage | null>(null);
   const [tokens, setTokens] = useState<number | null>(null);
-  const [lastMessage, setLastMessage] = useState<TimelineMessage | null>(null);
   const [loading, setLoading] = useState(false);
   const [errors, setErrors] = useState<SourceErrors>({ history: false, usage: false, tokens: false });
   const revision = useRef(0);
@@ -58,15 +57,21 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
     const request = ++revision.current;
     inFlight.current = request;
     setLoading(true);
-    const [history, time, expenses] = await Promise.allSettled([getTimelineJournal(), getConversationUsage(), getLlmTokenStats("all")]);
+    const update = <T,>(key: keyof SourceErrors, source: Promise<T>, valid: (value: T) => boolean, save: (value: T) => void) =>
+      source.then(value => {
+        if (request !== revision.current) return;
+        const ok = valid(value);
+        if (ok) save(value);
+        setErrors(current => current[key] === !ok ? current : { ...current, [key]: !ok });
+      }).catch(() => {
+        if (request === revision.current) setErrors(current => current[key] ? current : { ...current, [key]: true });
+      });
+    await Promise.all([
+      update("history", getTimelineOverview(), value => Number.isInteger(value?.count) && value.count >= 0, setJournal),
+      update("usage", getConversationUsage(), value => Number.isFinite(value?.active_seconds) && value.active_seconds >= 0 && Number.isFinite(Date.parse(value.tracking_started_at)), setUsage),
+      update("tokens", getLlmTotalTokens(), value => Number.isFinite(value?.total_tokens) && value.total_tokens >= 0, value => setTokens(value.total_tokens)),
+    ]);
     if (request !== revision.current) return;
-    const historyOk = history.status === "fulfilled" && Array.isArray(history.value?.items);
-    const usageOk = time.status === "fulfilled" && Number.isFinite(time.value?.active_seconds) && time.value.active_seconds >= 0 && Number.isFinite(Date.parse(time.value.tracking_started_at));
-    const tokensOk = expenses.status === "fulfilled" && Number.isFinite(expenses.value?.total_tokens) && expenses.value.total_tokens >= 0;
-    if (historyOk) setJournal(history.value.items);
-    if (usageOk) setUsage(time.value);
-    if (tokensOk) setTokens(expenses.value.total_tokens);
-    setErrors({ history: !historyOk, usage: !usageOk, tokens: !tokensOk });
     setLoading(false);
     inFlight.current = null;
   }, []);
@@ -84,23 +89,8 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
     return () => { motion?.revert(); };
   }, [isActive]);
 
-  const conversations = useMemo(() => [...(journal ?? [])].filter(item => item.message_count > 0)
-    .sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at)), [journal]);
-  const latest = conversations[0];
-  const latestId = latest?.id;
-  const latestSession = latest?.session_id;
-  const latestActivity = latest?.last_activity_at;
-  const canOpenLatest = Boolean(latestId || latestSession);
-  useEffect(() => {
-    let current = true;
-    setLastMessage(null);
-    if (isActive && canOpenLatest) {
-      void getTimelineMessages(4, latestSession, latestId).then(response => {
-        if (current) setLastMessage([...(response?.items ?? [])].reverse().find(item => (item.role === "user" || item.role === "assistant") && item.content.trim()) ?? null);
-      }).catch(() => { /* History remains accessible without a preview. */ });
-    }
-    return () => { current = false; };
-  }, [isActive, canOpenLatest, latestId, latestSession, latestActivity]);
+  const latest = journal?.latest;
+  const canOpenLatest = Boolean(latest?.id || latest?.session_id);
 
   const number = (value: number) => value.toLocaleString(interfaceIntlLocale());
   const stats = [
@@ -108,7 +98,7 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
       hint: interfaceIntlLocale() === "en-US"
         ? `Text and voice, including pauses of up to five minutes.${usage ? ` Tracking since ${formatDate(usage.tracking_started_at, true)}.` : ""}`
         : `Текст и голос, включая паузы до пяти минут.${usage ? ` Начало учёта: ${formatDate(usage.tracking_started_at, true)}.` : ""}` },
-    { id: "conversations", label: "Разговоры", icon: MessageCircle, value: !errors.history && journal ? number(conversations.length) : "—", error: errors.history },
+    { id: "conversations", label: "Разговоры", icon: MessageCircle, value: !errors.history && journal ? number(journal.count) : "—", error: errors.history },
     { id: "tokens", label: "Токены", icon: IconInterfaceLayers, value: !errors.tokens && tokens !== null ? number(tokens) : "—", error: errors.tokens, hint: "По сохранённой статистике расходов" },
   ];
 
@@ -139,7 +129,7 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
         <div className="overview-last-copy">
           <h2 id="overview-last-heading" data-i18n-skip={latest?.title ? "" : undefined}>{latest?.title || (latest ? "Разговор с Iris" : errors.history ? "История недоступна" : journal === null ? "Загружаю разговор…" : "Первый разговор — впереди")}</h2>
           {latest ? <p className="overview-last-meta"><time dateTime={latest.last_activity_at}>{formatDate(latest.last_activity_at)}</time><span> · {latest.message_count} сообщ.</span></p> : <p className="overview-last-meta">{errors.history ? "Попробуйте обновить данные." : journal !== null ? "Расскажите, как прошёл день, или поделитесь идеей." : ""}</p>}
-          {lastMessage && <p className="overview-last-message" data-i18n-skip>{lastMessage.content.replace(/\s+/g, " ").trim()}</p>}
+          {journal?.preview && <p className="overview-last-message" data-i18n-skip>{journal.preview.replace(/\s+/g, " ").trim()}</p>}
         </div>
         <MaterialButton materialKey="overview.last.open" type="button" className="icon-button overview-last-open" appearance="quiet" aria-label={latest ? "Открыть разговор" : errors.history ? "Открыть историю" : "Начать разговор"} disabled={journal === null && loading} onClick={() => latest ? onOpenHistory(canOpenLatest ? latest : undefined) : errors.history ? onOpenHistory() : onOpenChat()}><ArrowUpRight size={22} aria-hidden="true" /></MaterialButton>
       </section>
@@ -147,4 +137,4 @@ export function OverviewPage({ isActive = true, onOpenChat, onOpenHistory, onOpe
     </div>
     <span className="overview-loading" role="status">{loading ? "Обновляю обзор…" : ""}</span>
   </section>;
-}
+});

@@ -43,6 +43,12 @@ def llm_stats(request: Request, timeframe: str = "all") -> dict[str, object]:
     return collector.get_stats(timeframe=timeframe)
 
 
+@router.get("/total-tokens")
+def llm_total_tokens(request: Request) -> dict[str, int]:
+    collector: LLMTelemetryCollector = getattr(request.app.state, "llm_telemetry", llm_telemetry)
+    return {"total_tokens": collector.total_tokens()}
+
+
 @router.get("/records")
 def llm_records(
     request: Request,

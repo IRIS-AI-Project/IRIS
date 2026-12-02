@@ -51,6 +51,7 @@ def test_schema_is_content_free_and_deque_is_bounded() -> None:
     records = collector.snapshot("24h", now=1_004.0)
 
     assert len(collector) == 3
+    assert collector.total_tokens() == 120
     assert [item.request_id for item in records] == ["req-1", "req-2", "req-3"]
     assert set(records[0].to_dict()) == {
         "timestamp", "request_id", "purpose", "model", "streaming", "thinking",
@@ -88,6 +89,20 @@ def test_snapshots_apply_fixed_windows_and_purpose_filter() -> None:
     assert [
         item.request_id for item in collector.snapshot("30m", purpose="chat", now=now)
     ] == ["recent-chat", "half-hour"]
+
+
+def test_total_tokens_reads_persisted_rows_beyond_the_rolling_window(tmp_path) -> None:
+    database = tmp_path / "telemetry.sqlite3"
+    collector = LLMTelemetryCollector(max_records=1, db_path=database)
+    _record(collector, "first", timestamp=1_000.0)
+    _record(collector, "second", timestamp=1_001.0)
+
+    assert len(collector) == 1
+    assert collector.total_tokens() == collector.get_stats("all")["total_tokens"] == 80
+    reloaded = LLMTelemetryCollector(max_records=1, db_path=database)
+    assert reloaded.total_tokens() == 80
+    reloaded.reset()
+    assert reloaded.total_tokens() == 0
 
 
 def test_aggregates_include_usage_latency_status_and_per_purpose() -> None:

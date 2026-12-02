@@ -103,6 +103,11 @@ def get_journal(request: Request) -> dict[str, object]:
     return {"items": _store(request).journal()}
 
 
+@router.get("/journal/overview")
+def get_journal_overview(request: Request) -> dict[str, object]:
+    return _store(request).journal_overview()
+
+
 @router.get("/search")
 def search_timeline(request: Request, q: str = Query(min_length=1, max_length=200), limit: int = Query(default=20, ge=1, le=100)) -> dict[str, object]:
     return {"items": [_message_view(message, request) for message in _store(request).search_messages(q, limit)]}
