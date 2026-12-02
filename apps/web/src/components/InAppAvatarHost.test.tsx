@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const desktop = vi.hoisted(() => ({
@@ -51,6 +51,7 @@ describe("InAppAvatarHost", () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+    vi.restoreAllMocks();
   });
 
   it("maps the native avatar slot to physical pixels before revealing it", async () => {
@@ -115,6 +116,7 @@ describe("InAppAvatarHost", () => {
 
     render(<InAppAvatarHost />);
     await vi.waitFor(() => expect(invalidate).toBeTypeOf("function"));
+    await vi.waitFor(() => expect(desktop.setAvatarInAppVisible).toHaveBeenCalledWith(true, expect.any(Number)));
     desktop.setAvatarInAppBounds.mockClear();
     invalidate?.();
     invalidate?.();
@@ -124,6 +126,36 @@ describe("InAppAvatarHost", () => {
     frameCallback?.(0);
     expect(desktop.setAvatarInAppBounds).toHaveBeenCalledTimes(1);
     requestFrame.mockRestore();
+  });
+
+  it("resends the current geometry when Unity attaches late", async () => {
+    const view = render(<InAppAvatarHost status={avatarStatus("warming")} />);
+    await vi.waitFor(() => expect(desktop.setAvatarInAppVisible).toHaveBeenCalledWith(true, expect.any(Number)));
+    const initialRevision = desktop.setAvatarInAppBounds.mock.lastCall![0].revision;
+
+    view.rerender(<InAppAvatarHost status={avatarStatus("ready")} />);
+    await vi.waitFor(() => expect(desktop.setAvatarInAppBounds).toHaveBeenCalledTimes(2));
+    const readyRevision = desktop.setAvatarInAppBounds.mock.lastCall![0].revision;
+    expect(readyRevision).toBeGreaterThan(initialRevision);
+    await vi.waitFor(() => expect(desktop.setAvatarInAppVisible).toHaveBeenLastCalledWith(true, readyRevision));
+    expect(desktop.setAvatarInAppVisible).not.toHaveBeenCalledWith(false, expect.any(Number));
+  });
+
+  it("preserves the ready resync while the first bounds call is still pending", async () => {
+    const first = deferred<void>();
+    desktop.setAvatarInAppBounds.mockReturnValueOnce(first.promise);
+    const frame = vi.spyOn(window, "requestAnimationFrame");
+    try {
+      const view = render(<InAppAvatarHost status={avatarStatus("warming")} />);
+      view.rerender(<InAppAvatarHost status={avatarStatus("ready")} />);
+      await vi.waitFor(() => expect(frame).toHaveBeenCalled());
+      await act(async () => { first.resolve(); });
+      await vi.waitFor(() => expect(desktop.setAvatarInAppBounds).toHaveBeenCalledTimes(2));
+      const revision = desktop.setAvatarInAppBounds.mock.lastCall![0].revision;
+      await vi.waitFor(() => expect(desktop.setAvatarInAppVisible).toHaveBeenLastCalledWith(true, revision));
+    } finally {
+      frame.mockRestore();
+    }
   });
 
   it("shows loader fallback when avatar is not ready", () => {

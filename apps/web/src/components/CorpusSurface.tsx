@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, useId, useLayoutEffect, useRef, useState } from "react";
 
 // Lower-right quarter of the existing apple-squircle-square (60% smoothing).
 function smoothEnd(x: number, y: number, r: number) {
@@ -24,7 +24,7 @@ function corpusInnerEdge(w: number, h: number, side: number, top: number, inner:
 }
 
 /** One silhouette for the material, bevel and cast shadow, including both ends. */
-export function CorpusSurface() {
+export const CorpusSurface = memo(function CorpusSurface() {
   const ref = useRef<SVGSVGElement>(null);
   const id = `corpus-${useId().replace(/:/g, "")}`;
   const [box, setBox] = useState({ w: 0, h: 0, side: 0, top: 0, inner: 0 });
@@ -66,4 +66,4 @@ export function CorpusSurface() {
       <path className="corpus-surface-rim" d={corpusInnerEdge(w, h, side, top, inner)} fill="none" stroke={`url(#${id}-light)`} strokeWidth="36" filter={`url(#${id}-bevel)`} />
     </g>
   </svg>;
-}
+});

@@ -1,11 +1,12 @@
 import { MaterialButton } from "./MaterialButton";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import {
   isDesktopApp,
   listenForAvatarLayoutInvalidation,
   setAvatarInAppBounds,
   setAvatarInAppVisible,
+  type AvatarInAppBounds,
   type AvatarHostStatus,
 } from "../desktop";
 import { IrisLoader } from "./IrisLoader";
@@ -36,6 +37,9 @@ export function InAppAvatarHost({
   // Browser builds do not have a Unity supervisor. Keep their historical
   // empty/ready slot instead of inventing a native warmup that can never end.
   const phase = status?.phase ?? (isDesktopApp() ? "starting" : "ready");
+  const attached = phase === "ready" && status?.embedded === true;
+  const wasAttached = useRef(attached);
+  const resync = useRef<(() => void) | null>(null);
   const loading = phase === "starting" || phase === "warming";
   const failed = phase === "failed" || phase === "not_configured" || phase === "disabled";
 
@@ -53,6 +57,7 @@ export function InAppAvatarHost({
   };
 
   useLayoutEffect(() => {
+    if (!isDesktopApp()) return;
     if (suspended) {
       void setAvatarInAppVisible(false, nextAvatarHostRevision()).catch(() => {});
       return;
@@ -62,63 +67,85 @@ export function InAppAvatarHost({
 
     let cancelled = false;
     let scheduledFrame: number | null = null;
-    const syncBounds = () => {
+    let forceSync = false;
+    let lastBounds: Omit<AvatarInAppBounds, "revision"> | undefined;
+    let syncing = false;
+    let syncAgain = false;
+    const syncBounds = async () => {
       if (cancelled) return;
+      if (syncing) { syncAgain = true; return; }
       const rect = element.getBoundingClientRect();
       if (rect.width < 2 || rect.height < 2) return;
       const scale = window.devicePixelRatio || 1;
-      const revision = nextAvatarHostRevision();
-      void setAvatarInAppBounds({
+      const bounds = {
         x: Math.round(rect.left * scale),
         y: Math.round(rect.top * scale),
         width: Math.round(rect.width * scale),
         height: Math.round(rect.height * scale),
-        revision,
-      }).then(() => {
-        if (!cancelled) return setAvatarInAppVisible(true, revision);
-        return undefined;
-      }).catch(() => {
-        // Browser builds do not have a native host.
-      });
+      };
+      if (!forceSync && lastBounds && bounds.x === lastBounds.x && bounds.y === lastBounds.y
+        && bounds.width === lastBounds.width && bounds.height === lastBounds.height) return;
+      const revision = nextAvatarHostRevision();
+      forceSync = false;
+      syncing = true;
+      try {
+        await setAvatarInAppBounds({ ...bounds, revision });
+        if (cancelled) return;
+        await setAvatarInAppVisible(true, revision);
+        lastBounds = bounds;
+      } catch {
+        lastBounds = undefined;
+      } finally {
+        syncing = false;
+        if (syncAgain) {
+          syncAgain = false;
+          scheduleSync();
+        }
+      }
     };
 
     const scheduleSync = () => {
       if (cancelled || scheduledFrame !== null) return;
       if (typeof window.requestAnimationFrame !== "function") {
-        syncBounds();
+        void syncBounds();
         return;
       }
       scheduledFrame = window.requestAnimationFrame(() => {
         scheduledFrame = null;
-        syncBounds();
+        void syncBounds();
       });
     };
 
-    syncBounds();
-    const retryTimers = [
-      window.setTimeout(scheduleSync, 180),
-      window.setTimeout(scheduleSync, 700),
-    ];
+    const invalidate = () => { forceSync = true; scheduleSync(); };
+    resync.current = invalidate;
+    void syncBounds();
+    const retryTimer = window.setTimeout(scheduleSync, 180);
     let stopLayoutInvalidation: (() => void) | undefined;
-    void listenForAvatarLayoutInvalidation(scheduleSync).then((unlisten) => {
+    void listenForAvatarLayoutInvalidation(invalidate).then((unlisten) => {
       if (cancelled) unlisten();
       else stopLayoutInvalidation = unlisten;
-    });
+    }).catch(() => {});
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(scheduleSync);
     observer?.observe(element);
     window.addEventListener("resize", scheduleSync);
     return () => {
       cancelled = true;
+      resync.current = null;
       observer?.disconnect();
       stopLayoutInvalidation?.();
       window.removeEventListener("resize", scheduleSync);
       if (scheduledFrame !== null && typeof window.cancelAnimationFrame === "function") {
         window.cancelAnimationFrame(scheduledFrame);
       }
-      retryTimers.forEach((timer) => window.clearTimeout(timer));
-      void setAvatarInAppVisible(false, nextAvatarHostRevision());
+      window.clearTimeout(retryTimer);
+      void setAvatarInAppVisible(false, nextAvatarHostRevision()).catch(() => {});
     };
   }, [suspended]);
+
+  useEffect(() => {
+    if (attached && !wasAttached.current) resync.current?.();
+    wasAttached.current = attached;
+  }, [attached]);
 
   return (
     <aside ref={hostRef} className="in-app-avatar-stage" aria-label="Аватар Iris" aria-hidden={suspended || undefined} style={suspended ? { visibility: "hidden" } : undefined}>

@@ -4767,7 +4767,8 @@ body {
   margin: 0;
   overflow: hidden;
   border-radius: var(--radius-lg) 0 0;
-  corner-shape: var(--corner-shape);
+  /* Match the circular inner arc cut out of CorpusSurface. */
+  corner-shape: round;
   background: var(--color-base);
 }
 

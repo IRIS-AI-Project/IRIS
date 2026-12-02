@@ -1,28 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { animate, isTestEnvironment, type Animation } from "../animations";
+import floraLeft from "../../../../assets/startup-flora-left.webp";
+import floraRight from "../../../../assets/startup-flora-right.webp";
 import "./ChatWelcomeScenery.css";
-
-const floraAssets = Promise.all([
-  import("../../../../assets/startup-flora-left.webp"),
-  import("../../../../assets/startup-flora-right.webp"),
-]);
 
 /** Transparent scenery stays behind the seated welcome illustration. */
 export function ChatWelcomeScenery({ active }: { active: boolean }) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const [flora, setFlora] = useState<string[] | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    void floraAssets.then(assets => {
-      if (!cancelled) setFlora(assets.map(asset => asset.default));
-    }).catch(() => { /* The portal and start action remain usable without decoration. */ });
-    return () => { cancelled = true; };
-  }, []);
 
   useEffect(() => {
     const root = rootRef.current;
-    if (!root || !flora || isTestEnvironment()) return;
+    if (!root || !active || isTestEnvironment()) return;
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let animations: Animation[] = [];
     const sync = () => {
@@ -48,15 +36,15 @@ export function ChatWelcomeScenery({ active }: { active: boolean }) {
       motion.removeEventListener("change", sync);
       animations.forEach(animation => animation.revert());
     };
-  }, [active, flora]);
+  }, [active]);
 
   return <div ref={rootRef} className="chat-welcome-scenery" aria-hidden="true">
     <div className="chat-welcome-depth" />
     <div className="chat-welcome-flora chat-welcome-flora-left">
-      {flora && <img src={flora[0]} alt="" draggable={false} />}
+      <img src={floraLeft} alt="" draggable={false} loading={active ? "eager" : "lazy"} decoding="async" />
     </div>
     <div className="chat-welcome-flora chat-welcome-flora-right">
-      {flora && <img src={flora[1]} alt="" draggable={false} />}
+      <img src={floraRight} alt="" draggable={false} loading={active ? "eager" : "lazy"} decoding="async" />
     </div>
     <div className="chat-welcome-ground" />
   </div>;

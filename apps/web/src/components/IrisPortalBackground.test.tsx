@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { act, render } from "@testing-library/react";
+import { act, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { audioAnalyzer } from "../audio-analyzer";
 import { IrisPortalBackground } from "./IrisPortalBackground";
@@ -112,6 +112,17 @@ describe("portal rendering lifecycle", () => {
     paper.uniforms.mockClear(); paper.dispose.mockClear(); paper.mount.mockClear();
     clock.pause.mockClear(); clock.resume.mockClear(); clock.cancel.mockClear();
   }
+
+  it("waits for the first visible conversation before setting up WebGL", async () => {
+    setupPaper();
+    const { rerender, unmount } = render(<IrisPortalBackground isActive={false} />);
+    expect(paper.mount).not.toHaveBeenCalled();
+    rerender(<IrisPortalBackground isActive />);
+    await waitFor(() => expect(paper.mount).toHaveBeenCalledOnce());
+    rerender(<IrisPortalBackground isActive={false} />);
+    expect(paper.dispose).not.toHaveBeenCalled();
+    unmount();
+  });
 
   it("pauses inactive/hidden portals, resumes without rebuilding GL and disposes the timer", () => {
     setupPaper();

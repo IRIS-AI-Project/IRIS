@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createTimer, type Timer } from "animejs";
 import {
   ShaderMount, grainGradientFragmentShader,
@@ -6,6 +6,7 @@ import {
 } from "@paper-design/shaders";
 import { getMoodVisuals } from "../mood-visuals";
 import { audioAnalyzer } from "../audio-analyzer";
+import { isTestEnvironment } from "../animations/core";
 import type { VoiceState } from "../types";
 
 export interface IrisPortalBackgroundProps {
@@ -191,6 +192,7 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<Timer | null>(null);
   const resetTimeRef = useRef<(() => void) | null>(null);
+  const [rendererEnabled, setRendererEnabled] = useState(() => isActive && isTestEnvironment());
 
   // References for live smooth interpolation without re-binding WebGL
   const stateRef = useRef({
@@ -202,7 +204,7 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
     isActive,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const wasActive = stateRef.current.isActive;
     stateRef.current = {
       emotion,
@@ -221,10 +223,18 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
   }, [emotion, voiceState, loading, isDialogActive, showInAppAvatar, isActive]);
 
   useEffect(() => {
+    if (!isActive || rendererEnabled) return;
+    // Let the conversation controls paint before compiling the WebGL shader.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setRendererEnabled(true));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isActive, rendererEnabled]);
+
+  useEffect(() => {
     const host = hostRef.current;
-    if (!host) return undefined;
-    // Paper's 2x sampling is essential: downsampling makes its fine grain coarse.
-    // Keep a finite pixel budget and let the Anime timer cap the frame rate.
+    if (!host || !rendererEnabled) return;
+    // Sample at twice the CSS pixel ratio to keep the fine grain.
     let mount: ShaderMount | null = null;
     const noiseTexture = getShaderNoiseTexture();
     let disposed = false;
@@ -334,6 +344,7 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
         timerRef.current?.pause();
         return;
       }
+      if (!mount) return;
 
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
@@ -445,7 +456,7 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
       const core = oklabToRgb(currCoreL, currCoreA, currCoreB);
       const fringe = oklabToRgb(currFringeL, currFringeA, currFringeB);
       const accent = oklabToRgb(currAccentL, currAccentA, currAccentB);
-      mount?.setUniforms({
+      mount.setUniforms({
         u_irisTime: accumulatedTime,
         u_colorCore: core, u_colorFringe: fringe, u_colorAccent: accent,
         u_radius: currRadius, u_warp: currWarp, u_intensity: currIntensity,
@@ -490,7 +501,7 @@ export const IrisPortalBackground = memo(function IrisPortalBackground({
       noiseTexture?.removeEventListener("load", initialize);
       mount?.dispose();
     };
-  }, []);
+  }, [rendererEnabled]);
 
   return (
     <div className={`iris-portal-backdrop ${className}`.trim()} data-emotion={emotion} aria-hidden="true">
