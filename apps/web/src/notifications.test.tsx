@@ -5,8 +5,9 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup, act } from "@testing-library/react";
 import React from "react";
 import { notify, notificationStore, notifyBackendEvent } from "./notifications";
-import type { BackendEvent } from "./types";
+import type { BackendEvent, ReadinessResponse, VoicePreparation } from "./types";
 import { NotificationHost } from "./components/NotificationHost";
+import { useVoicePreparation } from "./voice-preparation";
 import * as animations from "./animations";
 import * as animationCore from "./animations/core";
 
@@ -26,6 +27,48 @@ describe("Unified Notification System", () => {
   });
 
   describe("notificationStore / notify helper", () => {
+    it("keeps the voice status pinned across actions and dismisses it after success", async () => {
+      const base = { mode: "ask", current: null, completed: 0, total: 4 } as const;
+      const refresh = vi.fn(async () => null);
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}"));
+      function VoiceStatus({ phase }: { phase: VoicePreparation["phase"] }) {
+        const readiness: ReadinessResponse = {
+          phase: "text_ready", text_chat: "ready", stt: "deferred", tts: "deferred", vad: "fallback",
+          live_ready: false, errors: [], voice_preparation: { ...base, phase },
+        };
+        useVoicePreparation(readiness, true, false, 1, refresh);
+        return <NotificationHost maxVisible={1} />;
+      }
+
+      try {
+        const view = render(<VoiceStatus phase="waiting" />);
+        act(() => { notify.info("Другое уведомление", "Готово."); });
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Начать загрузку" })); });
+        expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/voice/preparation/start"), expect.objectContaining({ method: "POST" }));
+        act(() => { vi.advanceTimersByTime(250); });
+        view.rerender(<VoiceStatus phase="loading" />);
+        const stop = screen.getByRole("button", { name: "Остановить" });
+        expect(stop.closest(".notification-card-header")).not.toBeNull();
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Остановить" })); });
+        expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/voice/preparation/stop"), expect.objectContaining({ method: "POST" }));
+        view.rerender(<VoiceStatus phase="paused" />);
+        expect(screen.getByRole("button", { name: "Продолжить загрузку" })).toBeVisible();
+        view.rerender(<VoiceStatus phase="ready" />);
+        expect(screen.queryByRole("button", { name: "Продолжить загрузку" })).toBeNull();
+        expect(screen.queryByRole("progressbar")).toBeNull();
+        expect(screen.getByText("Голосовые модели готовы.")).toBeVisible();
+        act(() => { vi.advanceTimersByTime(4500); });
+        act(() => { vi.advanceTimersByTime(250); });
+        view.rerender(<VoiceStatus phase="ready" />);
+        expect(screen.queryByText("Загрузка голосовых моделей")).toBeNull();
+        expect(screen.getByText("Другое уведомление")).toBeVisible();
+        view.rerender(<VoiceStatus phase="loading" />);
+        expect(screen.getByRole("button", { name: "Остановить" })).toBeVisible();
+      } finally {
+        fetch.mockRestore();
+      }
+    });
+
     it("keeps separate reminders with identical titles visible", () => {
       notify.reminder("Iris · Напоминание", "Будильник", { id: "alarm-1" });
       notify.reminder("Iris · Напоминание", "Будильник", { id: "alarm-2" });
@@ -206,26 +249,19 @@ describe("Unified Notification System", () => {
       expect(screen.getByRole("status")).toHaveClass("is-exiting");
     });
 
-    it("keeps completed loading below readiness and dismisses them in order without remounting", () => {
+    it("replaces microphone progress with one timed success notice", () => {
       act(() => { notify.info("Подготавливаю микрофон", "Подключение · 92%", { id: "startup", duration: "persistent", progress: .92 }); });
       render(<NotificationHost />);
-      const loading = screen.getByRole("status");
       act(() => { vi.advanceTimersByTime(10000); });
+      expect(screen.getByRole("status")).toHaveTextContent("Подготавливаю микрофон");
       act(() => {
-        notify.info("Подготавливаю микрофон", "Загружено · 100%", { id: "startup", duration: 3000, progress: 1 });
-        notify.success("Микрофон готов", "Можно говорить", { duration: 4500 });
+        notify.success("Микрофон готов", "Можно говорить", { id: "startup" });
       });
-      expect(screen.getAllByRole("status")[1]).toBe(loading);
-      expect(screen.getAllByRole("status")[0]).toHaveTextContent("Микрофон готов");
-      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
-      act(() => { vi.advanceTimersByTime(2999); });
-      expect(loading).not.toHaveClass("is-exiting");
-      act(() => { vi.advanceTimersByTime(1); });
-      expect(loading).toHaveClass("is-exiting");
-      act(() => { vi.advanceTimersByTime(200); });
-      expect(loading).not.toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("Микрофон готов");
+      expect(screen.queryByRole("progressbar")).toBeNull();
+      act(() => { vi.advanceTimersByTime(4499); });
       expect(screen.getByRole("status")).not.toHaveClass("is-exiting");
-      act(() => { vi.advanceTimersByTime(1300); });
+      act(() => { vi.advanceTimersByTime(1); });
       expect(screen.getByRole("status")).toHaveClass("is-exiting");
       act(() => { vi.advanceTimersByTime(200); });
       expect(screen.queryByRole("status")).toBeNull();

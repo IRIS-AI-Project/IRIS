@@ -7,6 +7,7 @@ export interface NotificationAction {
   label: string;
   onClick: () => void;
   variant?: "primary" | "secondary";
+  keepOpen?: boolean;
 }
 
 export interface AppNotification {
@@ -17,9 +18,11 @@ export interface AppNotification {
   message: string;
   details?: string;
   actions?: NotificationAction[];
+  actionPlacement?: "inline";
   navigateView?: string;
   navigateLabel?: string;
   duration?: number | "persistent";
+  pinned?: boolean;
   /** Determinate task progress in the inclusive 0..1 range. */
   progress?: number;
   createdAt: number;
@@ -33,6 +36,7 @@ export interface NotificationOptions {
   navigateView?: string;
   navigateLabel?: string;
   duration?: number | "persistent";
+  pinned?: boolean;
   progress?: number;
 }
 
@@ -175,7 +179,9 @@ class NotificationStore {
           navigateView: full.navigateView,
           navigateLabel: full.navigateLabel,
           duration: full.duration,
+          pinned: full.pinned,
           progress: full.progress,
+          actionPlacement: full.actionPlacement,
           createdAt: full.createdAt,
         },
       });

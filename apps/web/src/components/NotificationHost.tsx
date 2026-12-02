@@ -67,6 +67,7 @@ export function NotificationCard({
     ? null : Math.min(1, Math.max(0, notification.progress));
   const taskRunning = taskProgress !== null && taskProgress < 1;
   const duration = notification.duration === "persistent" || taskRunning ? null : notification.duration ?? 4500;
+  const inlineActions = notification.actionPlacement === "inline";
   const isPaused = isHovered || isFocused || isExpanded || isExiting;
 
   const handleDismiss = useCallback(() => {
@@ -118,12 +119,24 @@ export function NotificationCard({
     }
   };
 
+  const actionButtons = notification.actions?.map((action, index) => <MaterialButton key={index}
+    materialKey={`notification.${notification.id}.action.${index}`} type="button"
+    className={`notification-action-btn notification-pill-btn ${action.variant === "primary" ? "is-primary" : "is-secondary"}`}
+    onClick={(event) => {
+      event.stopPropagation();
+      animateButtonPress(event.currentTarget);
+      action.onClick();
+      if (!action.keepOpen) handleDismiss();
+    }}>{action.label}</MaterialButton>);
+  const message = <p className={`notification-message${isExpanded ? " is-expanded" : ""}`}
+    title={inlineActions ? notification.message : undefined}>{notification.message}</p>;
+
   return (
     <div
       ref={cardRef}
       className={`notification-card notification-type-${notification.type}${
         isExiting ? " is-exiting" : ""
-      }${isExpanded ? " is-expanded" : ""}${notification.accent === "danger" ? " has-danger-outline" : ""}${notification.navigateView ? " is-clickable" : ""}${taskProgress !== null ? " has-task-progress" : ""}`}
+      }${isExpanded ? " is-expanded" : ""}${notification.accent === "danger" ? " has-danger-outline" : ""}${notification.navigateView ? " is-clickable" : ""}${taskProgress !== null ? " has-task-progress" : ""}${inlineActions ? " has-inline-actions" : ""}`}
       data-countdown-paused={duration !== null ? isPaused : undefined}
       data-material-seed={seed}
       onMouseEnter={() => setIsHovered(true)}
@@ -158,9 +171,7 @@ export function NotificationCard({
             )}
           </div>
 
-          <p className={`notification-message${isExpanded ? " is-expanded" : ""}`}>
-            {notification.message}
-          </p>
+          {inlineActions ? <div className="notification-inline-row">{message}{actionButtons}</div> : message}
 
           {canExpand && (
             <MaterialButton materialKey={"NotificationHost.button-2." + notification.id}
@@ -222,18 +233,13 @@ export function NotificationCard({
         </div>
       </div>
 
-      {(Boolean(notification.actions?.length) || Boolean(notification.navigateLabel && onNavigate)) && <div className="notification-footer-actions">
+      {((!inlineActions && Boolean(actionButtons?.length)) || Boolean(notification.navigateLabel && onNavigate)) && <div className="notification-footer-actions">
         {notification.navigateLabel && notification.navigateView && onNavigate && <MaterialButton
           materialKey={`notification.${notification.id}.navigate`} type="button"
           className="notification-action-btn notification-pill-btn is-primary"
           onClick={event => { event.stopPropagation(); onNavigate(notification.navigateView!); handleDismiss(); }}
         >{notification.navigateLabel}</MaterialButton>}
-        {notification.actions?.map((action, index) => <MaterialButton key={index}
-          materialKey={`notification.${notification.id}.action.${index}`} type="button"
-          className={`notification-action-btn notification-pill-btn ${action.variant === "primary" ? "is-primary" : "is-secondary"}`}
-          onClick={(event) => {
-            event.stopPropagation(); animateButtonPress(event.currentTarget); action.onClick(); handleDismiss();
-          }}>{action.label}</MaterialButton>)}
+        {!inlineActions && actionButtons}
       </div>}
 
       {isExpanded && notification.details && (
@@ -325,8 +331,10 @@ export function NotificationHost({ onNavigate, maxVisible = 3, pinnedContentRef 
     return null;
   }
 
-  const visibleNotifications = notifications.slice(0, maxVisible);
-  const totalRemaining = Math.max(0, notifications.length - maxVisible);
+  const pinned = notifications.filter(notification => notification.pinned);
+  const recent = notifications.filter(notification => !notification.pinned);
+  const visibleNotifications = [...pinned, ...recent.slice(0, Math.max(0, maxVisible - pinned.length))];
+  const totalRemaining = notifications.length - visibleNotifications.length;
 
   return (
     <aside
@@ -340,6 +348,7 @@ export function NotificationHost({ onNavigate, maxVisible = 3, pinnedContentRef 
           {visibleNotifications.map((notif, index) => (
             <div key={notif.id} className="notification-stack-item">
               <NotificationCard
+                key={notif.type}
                 notification={notif}
                 onNavigate={onNavigate}
                 onDismiss={notify.dismiss}

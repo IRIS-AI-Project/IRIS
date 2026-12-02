@@ -456,6 +456,36 @@
 .notification-card .notification-control-btn,
 .notification-card .notification-copy-btn { border-radius: var(--radius-control-sm) !important; corner-shape: var(--corner-shape); }
 .notification-card.has-task-progress { padding-bottom: 22px; }
+.notification-card.has-inline-actions { padding-top: 8px; }
+.notification-card.has-inline-actions.has-task-progress {
+  padding-bottom: calc(var(--notification-task-height) + 10px);
+}
+.has-inline-actions .notification-card-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  row-gap: 2px;
+}
+.has-inline-actions .notification-header-content { display: contents; }
+.has-inline-actions .notification-icon-box { grid-area: 1 / 1 / span 2; }
+.has-inline-actions .notification-title-row { grid-area: 1 / 2; }
+.has-inline-actions .notification-side-actions { grid-area: 1 / 3; }
+.has-inline-actions .notification-expand-link { grid-column: 2 / -1; justify-self: start; }
+.notification-inline-row {
+  grid-area: 2 / 2 / auto / -1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.notification-inline-row .notification-message {
+  flex: 1;
+  min-width: 0;
+}
+.notification-inline-row .notification-action-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding-inline: 12px;
+}
 .notification-card .notification-progress-clip {
   position: absolute; inset: 0;
   border-radius: inherit; corner-shape: inherit;
