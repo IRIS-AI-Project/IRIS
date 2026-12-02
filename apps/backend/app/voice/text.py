@@ -94,12 +94,19 @@ class TextChunker:
         next_target: int = 80,
         max_chars: int = 90,
         max_words: int = 18,
+        cohesive_min_chars: int = 0,
+        first_cohesive_min_chars: int | None = None,
     ) -> None:
         self._buffer = ""
         self._first_target = first_target
         self._next_target = next_target
         self._max_chars = max_chars
         self._max_words = max_words
+        self._cohesive_min_chars = max(0, int(cohesive_min_chars))
+        self._first_cohesive_min_chars = (
+            self._cohesive_min_chars if first_cohesive_min_chars is None
+            else max(0, first_cohesive_min_chars)
+        )
         self._emitted = False
 
     @property
@@ -110,11 +117,15 @@ class TextChunker:
     def has_pending_text(self) -> bool:
         return bool(re.search(r"\w", self._buffer))
 
+    @property
+    def pending_text_length(self) -> int:
+        return len(self._buffer.strip())
+
     def feed(self, delta: str) -> list[str]:
         self._buffer += delta
         return self._drain_complete()
 
-    def flush_idle(self) -> list[str]:
+    def flush_idle(self, *, allow_unpunctuated: bool = True) -> list[str]:
         minimum = self._first_target if not self._emitted else self._next_target
         if not re.search(r"\w", self._buffer):
             return []
@@ -123,6 +134,11 @@ class TextChunker:
         boundary = self._find_boundary()
         if boundary is not None:
             return [self._take(boundary)]
+        if not allow_unpunctuated:
+            # Release a complete thought even if it is shorter than the
+            # cohesive target. Whitespace alone may be a delayed LLM token.
+            hard_boundaries = list(self._HARD_BOUNDARY.finditer(protect_sentence_boundaries(self._buffer)))
+            return [self._take(hard_boundaries[-1].end())] if hard_boundaries else []
         # A delta ending in a letter may be the middle of a token.  Idle flushes
         # are only safe after whitespace/punctuation and never for a tiny tail.
         if len(self._buffer.strip()) < minimum or not re.search(r"(?:\s|[.!?…;:,])$", self._buffer):
@@ -165,6 +181,15 @@ class TextChunker:
         if not allow_terminal:
             protected = re.sub(r"[.!?…;:,—–]+[\"'»)]*$", lambda m: "∯" * len(m.group()), protected)
         target = self._first_target if not self._emitted else self._next_target
+        cohesive_min = self._cohesive_min_chars if self._emitted else self._first_cohesive_min_chars
+        if cohesive_min > 0:
+            for match in self._HARD_BOUNDARY.finditer(protected, pos=start):
+                if match.end() >= cohesive_min:
+                    return match.end()
+            for match in self._SOFT_BOUNDARY.finditer(protected, pos=start):
+                if match.end() >= cohesive_min:
+                    return match.end()
+            return None
         hard = self._HARD_BOUNDARY.search(protected, pos=start)
         dash = self._DASH_BOUNDARY.search(protected, pos=start)
         if (

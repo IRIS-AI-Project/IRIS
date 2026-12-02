@@ -164,6 +164,23 @@ class Settings(BaseSettings):
     voice_teratts_seed: int = 1234
     voice_teratts_warmup: bool = True
     voice_teratts_timeout_seconds: float = 45.0
+    voice_zonos3_model_dir: str | None = None
+    voice_zonos3_server_path: str | None = None
+    voice_zonos3_backbone_path: str | None = None
+    voice_zonos3_zac_path: str | None = None
+    voice_zonos3_speaker_embedding_path: str | None = None
+    voice_zonos3_language: str = "ru"
+    voice_zonos3_seed: int = 1091803290
+    voice_zonos3_voice: str = "zonos3_test"
+    voice_zonos3_device: str = "cpu"
+    voice_zonos3_timeout_seconds: float = 120.0
+    voice_zonos3_speaker_cfg_scale: float = 1.4
+    voice_zonos3_temperature: float = 0.75
+    voice_zonos3_top_p: float = 0.69
+    voice_zonos3_condition_loudness_lufs: float = -19.0
+    voice_zonos3_condition_fmax_hz: float = 17_000.0
+    voice_zonos3_silence_prefill_frames: int = 2
+    voice_zonos3_loudness_stabilization: bool = True
     voice_tts_pronunciation_dictionary_path: str | None = None
     voice_tts_postprocessing_enabled: bool = True
     voice_tts_loudness_target_dbfs: float = -18.0
@@ -390,6 +407,13 @@ class Settings(BaseSettings):
             path = Path(self.voice_teratts_cache_dir).expanduser()
             return path if path.is_absolute() else (ROOT_DIR / path).resolve()
         return self.models_directory / "huggingface"
+
+    @property
+    def voice_zonos3_model_directory(self) -> Path:
+        if self.voice_zonos3_model_dir:
+            path = Path(self.voice_zonos3_model_dir).expanduser()
+            return path if path.is_absolute() else (ROOT_DIR / path).resolve()
+        return self.models_directory / "zonos3-mini"
 
     @property
     def voice_stt_onnx_model_directory(self) -> Path:

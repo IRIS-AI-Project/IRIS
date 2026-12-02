@@ -27,6 +27,11 @@ from apps.backend.app.voice.providers import (
     TTSProvider,
 )
 from apps.backend.app.voice.teratts_provider import TeraTTSProvider
+from apps.backend.app.voice.zonos3_provider import (
+    RoutingTTSProvider,
+    Zonos3TTSProvider,
+    resolve_zonos3_assets,
+)
 from apps.backend.app.voice.lexicon import load_pronunciations, save_pronunciations
 from apps.backend.app.voice.stt_terms import (
     DEFAULT_STT_TERMS,
@@ -158,6 +163,13 @@ class VoiceService:
         )
         self._stt_terms = save_stt_terms(path, entries)
         return self.stt_terms()
+
+    async def preload_tts_voice(self, voice: str | None = None) -> None:
+        preload_for_voice = getattr(self._tts_provider, "preload_for_voice", None)
+        if callable(preload_for_voice):
+            await preload_for_voice(voice)
+            return
+        await self._tts_provider.preload()
 
     async def preload_tts(self) -> None:
         await self._tts_provider.preload()
@@ -394,8 +406,31 @@ class VoiceService:
     def _build_tts_provider_by_name(provider_name: str, settings: Settings) -> TTSProvider:
         if provider_name == "mock":
             return MockTTSProvider()
+        if provider_name == "zonos3":
+            zonos3 = Zonos3TTSProvider(
+                model_dir=settings.voice_zonos3_model_directory,
+                server_executable=settings.voice_zonos3_server_path,
+                backbone_path=settings.voice_zonos3_backbone_path,
+                zac_path=settings.voice_zonos3_zac_path,
+                speaker_embedding_path=settings.voice_zonos3_speaker_embedding_path,
+                language=settings.voice_zonos3_language,
+                seed=settings.voice_zonos3_seed,
+                voice_id=settings.voice_zonos3_voice,
+                device=settings.voice_zonos3_device,
+                timeout_seconds=settings.voice_zonos3_timeout_seconds,
+                speaker_cfg_scale=settings.voice_zonos3_speaker_cfg_scale,
+                temperature=settings.voice_zonos3_temperature,
+                top_p=settings.voice_zonos3_top_p,
+                condition_loudness_lufs=settings.voice_zonos3_condition_loudness_lufs,
+                condition_fmax_hz=settings.voice_zonos3_condition_fmax_hz,
+                silence_prefill_frames=settings.voice_zonos3_silence_prefill_frames,
+                stabilize_loudness=settings.voice_zonos3_loudness_stabilization,
+                postprocess=False,
+            )
+            zonos3.set_pronunciations(load_pronunciations(settings.voice_tts_pronunciation_dictionary))
+            return zonos3
         if provider_name == "teratts":
-            return TeraTTSProvider(
+            teratts = TeraTTSProvider(
                 model_id=settings.voice_teratts_model,
                 revision=settings.voice_teratts_revision,
                 model_path=settings.voice_teratts_model_directory,
@@ -416,4 +451,40 @@ class VoiceService:
                 highpass_cutoff_hz=settings.voice_tts_highpass_cutoff_hz,
                 pronunciation_dictionary_path=settings.voice_tts_pronunciation_dictionary,
             )
+            zonos3_assets = resolve_zonos3_assets(
+                settings.voice_zonos3_model_directory,
+                server_executable=settings.voice_zonos3_server_path,
+                backbone_path=settings.voice_zonos3_backbone_path,
+                zac_path=settings.voice_zonos3_zac_path,
+                speaker_embedding_path=settings.voice_zonos3_speaker_embedding_path,
+            )
+            if zonos3_assets.is_ready:
+                zonos3_provider = Zonos3TTSProvider(
+                    model_dir=settings.voice_zonos3_model_directory,
+                    server_executable=zonos3_assets.server_executable,
+                    backbone_path=zonos3_assets.backbone_path,
+                    zac_path=zonos3_assets.zac_path,
+                    speaker_embedding_path=zonos3_assets.speaker_embedding_path,
+                    language=settings.voice_zonos3_language,
+                    seed=settings.voice_zonos3_seed,
+                    voice_id=settings.voice_zonos3_voice,
+                    device=settings.voice_zonos3_device,
+                    timeout_seconds=settings.voice_zonos3_timeout_seconds,
+                    speaker_cfg_scale=settings.voice_zonos3_speaker_cfg_scale,
+                    temperature=settings.voice_zonos3_temperature,
+                    top_p=settings.voice_zonos3_top_p,
+                    condition_loudness_lufs=settings.voice_zonos3_condition_loudness_lufs,
+                    condition_fmax_hz=settings.voice_zonos3_condition_fmax_hz,
+                    silence_prefill_frames=settings.voice_zonos3_silence_prefill_frames,
+                    stabilize_loudness=settings.voice_zonos3_loudness_stabilization,
+                    postprocess=False,
+                )
+                zonos3_provider.set_pronunciations(
+                    load_pronunciations(settings.voice_tts_pronunciation_dictionary)
+                )
+                return RoutingTTSProvider(
+                    teratts,
+                    {settings.voice_zonos3_voice: zonos3_provider},
+                )
+            return teratts
         raise ValueError(f"Unsupported TTS provider: {provider_name}")

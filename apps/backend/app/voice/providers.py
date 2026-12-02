@@ -115,6 +115,20 @@ class TTSProvider:
         raise NotImplementedError
 
 
+    def supports_native_streaming(self, voice: str | None = None) -> bool:
+        return False
+
+    def live_streaming_profile(self, voice: str | None = None) -> dict[str, Any] | None:
+        return None
+
+    def sample_rate_for_voice(self, voice: str | None = None) -> int:
+        return int(getattr(self, "sample_rate", 24000))
+
+    async def stream_live(self, request: TTSRequest):
+        async for chunk in self.stream(request):
+            yield chunk
+
+
 class MockSTTProvider(STTProvider):
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         return STTResult(
