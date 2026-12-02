@@ -213,6 +213,10 @@ class LiveGigaAMTranscription:
         self.failed = False
         self.closed = False
         self.reused_chunks = 0
+        self.speculative_task: asyncio.Task | None = None
+        self.speculative_audio: bytes | None = None
+        self.speculative_language: str | None = None
+        self.speculative_result: tuple[bytes, str, str, int] | None = None
 
     def update(self, pcm16: bytearray) -> None:
         if self.closed or self.failed or (self.task is not None and not self.task.done()):
@@ -242,20 +246,79 @@ class LiveGigaAMTranscription:
             self.failed = True
             logger.info("Live STT precompute failed; final batch will retry: error_type=%s", type(exc).__name__)
 
-    async def finish(self, audio: Pcm16Audio, language: str) -> STTResult:
-        started = time.perf_counter()
+    def speculate(self, audio_bytes: bytes, language: str = "ru") -> None:
+        """Speculatively precompute tail STT for a paused utterance during endpoint wait."""
+        if self.closed or not audio_bytes:
+            return
+        if self.speculative_audio == audio_bytes and self.speculative_language == language:
+            if self.speculative_result is not None or (
+                self.speculative_task is not None and not self.speculative_task.done()
+            ):
+                return
+        if self.speculative_task is not None and not self.speculative_task.done():
+            self.speculative_task.cancel()
+        self.speculative_audio = audio_bytes
+        self.speculative_language = language
+        self.speculative_result = None
+        self.speculative_task = asyncio.create_task(
+            self._run_speculate(audio_bytes, language),
+            name="voice-stt-speculate",
+        )
+
+    async def _transcribe_with_prefix_cache(self, audio_bytes: bytes, language: str) -> tuple[list[str], int, int]:
         if self.task is not None:
             await asyncio.shield(self.task)
-        chunks = self.provider._chunker._split_pcm16_on_quiet(audio.data, overlap_seconds=.75)
-        texts = []
-        self.reused_chunks = 0
+        chunks = self.provider._chunker._split_pcm16_on_quiet(audio_bytes, overlap_seconds=.75)
+        texts: list[str] = []
+        reused = 0
         for index, chunk in enumerate(chunks):
             if not self.failed and index < len(self.cached) and self.cached[index][0] == chunk:
                 texts.append(self.cached[index][1])
-                self.reused_chunks += 1
+                reused += 1
             else:
                 result = await self.provider.transcribe_chunk(Pcm16Audio(chunk), language)
                 texts.append(result.text)
+        return texts, reused, len(chunks)
+
+    async def _run_speculate(self, audio_bytes: bytes, language: str) -> None:
+        try:
+            texts, _, chunk_count = await self._transcribe_with_prefix_cache(audio_bytes, language)
+            if not self.closed and self.speculative_audio == audio_bytes and self.speculative_language == language:
+                merged = self.provider._chunker._merge_overlapped_texts(texts)
+                self.speculative_result = (audio_bytes, language, merged, chunk_count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("Live STT speculative precompute failed; final batch will retry: error_type=%s", type(exc).__name__)
+
+    async def finish(self, audio: Pcm16Audio, language: str) -> STTResult:
+        started = time.perf_counter()
+        if self.speculative_task is not None:
+            if self.speculative_audio == audio.data and self.speculative_language == language:
+                try:
+                    await asyncio.shield(self.speculative_task)
+                except asyncio.CancelledError:
+                    pass
+            elif not self.speculative_task.done():
+                self.speculative_task.cancel()
+                await asyncio.gather(self.speculative_task, return_exceptions=True)
+        if (
+            not self.closed
+            and self.speculative_result is not None
+            and self.speculative_result[0] == audio.data
+            and self.speculative_result[1] == language
+        ):
+            _, _, merged, chunk_count = self.speculative_result
+            self.reused_chunks = chunk_count
+            return STTResult(
+                text=merged,
+                language="ru" if language == "auto" else language,
+                duration_ms=int((time.perf_counter() - started) * 1000),
+                provider="gigaam_onnx",
+                model="v3_rnnt",
+            )
+        texts, reused, _ = await self._transcribe_with_prefix_cache(audio.data, language)
+        self.reused_chunks = reused
         return STTResult(text=self.provider._chunker._merge_overlapped_texts(texts),
                          language="ru" if language == "auto" else language,
                          duration_ms=int((time.perf_counter() - started) * 1000),
@@ -263,7 +326,10 @@ class LiveGigaAMTranscription:
 
     async def close(self) -> None:
         self.closed = True
-        if self.task is not None:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+        tasks = [task for task in (self.task, self.speculative_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.cached.clear()
+        self.speculative_result = None

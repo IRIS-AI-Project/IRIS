@@ -207,8 +207,13 @@ class SileroVadProvider(VadProvider):
         return model
 
     def _load_package_model(self):
-        model = self._package_loader(onnx=False)
-        model.eval()
+        try:
+            model = self._package_loader(onnx=True)
+        except Exception:
+            model = self._package_loader(onnx=False)
+        eval_method = getattr(model, "eval", None)
+        if callable(eval_method):
+            eval_method()
         return model
 
 
@@ -1169,7 +1174,18 @@ class VoiceInputSessionManager:
         delay: float,
     ) -> None:
         with latency_span("endpoint.forced_wait"):
-            await asyncio.sleep(delay)
+            if delay > 0.4:
+                warmup = min(delay, 0.35)
+                await asyncio.sleep(warmup)
+                if self._candidate_is_current(session, generation, candidate_id) and session.live_stt is not None:
+                    speculate = getattr(session.live_stt, "speculate", None)
+                    if callable(speculate):
+                        speculate(pcm16, session.language)
+                remaining = max(0.0, delay - warmup)
+                if remaining > 0.0:
+                    await asyncio.sleep(remaining)
+            else:
+                await asyncio.sleep(delay)
         if not self._candidate_is_current(session, generation, candidate_id):
             if connection.latency_trace is not None:
                 connection.latency_trace.finish("superseded")
