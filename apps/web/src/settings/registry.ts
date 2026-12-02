@@ -45,6 +45,7 @@ export const SETTINGS_SEARCH: SettingsSearchEntry[] = [
   { section: "api-keys", title: "Ключ поиска Tavily", words: "api ключ поиска интернет tavily", dev: false, focusId: "credential-tavily" },
   { section: "api-keys", title: "Ключ Coding Agent", words: "api ключ coding код агент разработка", dev: false, focusId: "credential-coding" },
   { section: "system-interface", title: "Размер окна", words: "окно размер фиксация window resize", dev: false, focusId: "settings-system-window" },
+  { section: "system-interface", title: "Быстрый запуск", words: "загрузка голосовые модели фон запуск fast startup voice", dev: false, focusId: "settings-fast-startup" },
   { section: "changelog", title: "Что нового", words: "история обновлений changelog release notes", dev: false },
 ];
 

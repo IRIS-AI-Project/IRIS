@@ -26,21 +26,21 @@ async def _supersede_voice_response(request: Request, session_id: str) -> None:
         await interrupt(session_id, cancel_turns=False)
 
 
+def _voice_reply_ready(request: Request, voice: str) -> bool:
+    check = getattr(request.app.state, "voice_reply_ready", None)
+    return request.app.state.settings.voice_tts_enabled and (check is None or check(voice))
+
+
 @router.post("/chat/live", response_model=VoiceLiveResponse)
 async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse:
     """Stream a typed message through the same LLM/TTS path as live voice.
 
     The browser sends text directly, so this deliberately does not invoke STT.
-    A connected voice socket is still required because it carries text deltas,
-    metadata and audio segments back to the desktop client.
+    The socket carries text and metadata immediately. Audio is streamed when
+    the selected synthesis model has already been prepared.
     """
     await require_active_session_async(request, payload.session_id)
     settings = request.app.state.settings
-    if not settings.voice_tts_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Live text requires backend TTS to be enabled",
-        )
     manager = request.app.state.voice_session_manager
     if not manager.connected(payload.session_id):
         raise HTTPException(
@@ -49,6 +49,8 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
         )
 
     runtime_settings = request.app.state.runtime_settings
+    active_voice = runtime_settings.voice_tts_voice or settings.voice_tts_default_voice
+    speak = _voice_reply_ready(request, active_voice)
     event_bus = request.app.state.event_bus
     voice_request_id = uuid4().hex
     utterance_id = uuid4().hex
@@ -71,9 +73,9 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
         reminder_service=getattr(request.app.state, "reminder_service", None),
         document_service=getattr(request.app.state, "document_service", None),
     )
-    voice = request.app.state.voice_service.resolve_tts_voice(
-        runtime_settings.voice_language,
-        runtime_settings.voice_tts_voice,
+    voice = (
+        request.app.state.voice_service.resolve_tts_voice(runtime_settings.voice_language, active_voice)
+        if speak else ""
     )
     source_message = None
     state_context = None
@@ -181,6 +183,7 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
         voice=voice,
         agent=agent,
         input_mode="text",
+        speak=speak,
         source_message=source_message,
         state_context=state_context,
         presentation_cue=state_behavior,
@@ -476,12 +479,12 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
                 intensity=result.get("intensity", 1.0),
             )
 
-    # Text chat is independently speakable.  Avatar availability only affects
-    # animation delivery inside the orchestrator, not whether audio is made.
-    if settings.voice_tts_enabled and result["reply"].strip():
+    runtime_settings = request.app.state.runtime_settings
+    active_voice = runtime_settings.voice_tts_voice or settings.voice_tts_default_voice
+    if _voice_reply_ready(request, active_voice) and result["reply"].strip():
         voice = request.app.state.voice_service.resolve_tts_voice(
-            request.app.state.runtime_settings.voice_language,
-            request.app.state.runtime_settings.voice_tts_voice,
+            runtime_settings.voice_language,
+            active_voice,
         )
         orchestrator = request.app.state.speech_orchestrator
         orchestrator.bind_runtime(request.app.state.voice_service, settings)

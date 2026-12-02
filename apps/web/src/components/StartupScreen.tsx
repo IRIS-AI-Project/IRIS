@@ -10,17 +10,14 @@ import { shapePetal } from "../brand/irisPetalGeometry";
 import { WindowChrome } from "./WindowChrome";
 import { compactStartup } from "./StartupSpeedSetting";
 import { animate, createTimeline, isTestEnvironment, prefersReducedMotion } from "../animations";
+import floraLeft from "../../../../assets/startup-flora-left.webp";
+import floraRight from "../../../../assets/startup-flora-right.webp";
+import floraLeftCompact from "../../../../assets/startup-flora-left-compact.webp";
+import floraRightCompact from "../../../../assets/startup-flora-right-compact.webp";
+import floraTopRight from "../../../../assets/startup-flora-top-right.webp";
 import "./StartupScreen.css";
 
 const StartupSnake = lazy(() => import("../startup-snake/StartupSnake").then((module) => ({ default: module.StartupSnake })));
-
-const floraAssetsPromise = Promise.all([
-  import("../../../../assets/startup-flora-left.webp"),
-  import("../../../../assets/startup-flora-right.webp"),
-  import("../../../../assets/startup-flora-left-compact.webp"),
-  import("../../../../assets/startup-flora-right-compact.webp"),
-  import("../../../../assets/startup-flora-top-right.webp"),
-]);
 
 const STATUS_COPY: Record<CoreStatus, { title: string; detail: string }> = {
   starting: { title: "Запускаю Iris", detail: "Подключаю сервисы Iris" },
@@ -31,7 +28,7 @@ const STATUS_COPY: Record<CoreStatus, { title: string; detail: string }> = {
 };
 
 export function StartupScreen({ status, stage = status === "ready" || status === "closing" ? 3 : 1,
-  retrying = false, subdetail, customTitle, progress, onRetry, onRestoreBackup, onReveal, onComplete, revealTarget, onClose,
+  retrying = false, subdetail, customTitle, progress, fastStartup, voiceAction, onRetry, onRestoreBackup, onReveal, onComplete, revealTarget, onClose,
 }: {
   status: CoreStatus;
   stage?: StartupStage;
@@ -39,6 +36,8 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   subdetail?: string;
   customTitle?: string;
   progress?: StartupProgressState;
+  fastStartup?: boolean;
+  voiceAction?: { label: string; onClick: () => void };
   onRetry?: () => void;
   onRestoreBackup?: () => void;
   onReveal?: () => void;
@@ -54,11 +53,15 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   const [finishPhase, setFinishPhase] = useState<"loading" | "finishing" | "preparing" | "revealing">("loading");
   const [revealed, setRevealed] = useState(0);
   const [gameOpen, setGameOpen] = useState(false);
-  const [flora, setFlora] = useState<{ left: string; right: string; leftCompact: string; rightCompact: string; topRight: string } | null>(null);
+  const [compact] = useState(compactStartup);
+  const quickFinish = compact && fastStartup === true;
   const failed = status === "failed" || status === "crashed";
   const closing = status === "closing";
   const canReveal = !failed && !closing && revealed < stage;
   const canFinish = status === "ready" && stage === 3 && revealed === 3;
+  const settling = canFinish && Boolean(onComplete) && !quickFinish
+    && (finishPhase === "loading" || finishPhase === "finishing");
+  const idlePetals = closing ? 3 : failed || settling ? 0 : revealed;
   const revealingInterface = finishPhase === "revealing";
   // Keep the game available through the final logo transition. The screen
   // itself unmounts when the app is ready to appear.
@@ -68,15 +71,6 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   useEffect(() => {
     if (!gameAvailable) setGameOpen(false);
   }, [gameAvailable]);
-
-  useEffect(() => {
-    let active = true;
-    void floraAssetsPromise.then(([left, right, leftCompact, rightCompact, topRight]) => {
-      if (active) setFlora({ left: left.default, right: right.default,
-        leftCompact: leftCompact.default, rightCompact: rightCompact.default, topRight: topRight.default });
-    });
-    return () => { active = false; };
-  }, []);
 
   useEffect(() => {
     const root = screenRef.current;
@@ -95,15 +89,15 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   }, [closing]);
 
   useEffect(() => {
-    if (closing || !flora || isTestEnvironment()) return;
+    if (isTestEnvironment()) return;
     const root = screenRef.current;
     if (!root) return;
     const reduced = prefersReducedMotion();
-    const timeline = createTimeline();
+    const timeline = closing ? null : createTimeline();
     const sway: ReturnType<typeof animate>[] = [];
     root.querySelectorAll<HTMLElement>(".startup-flora").forEach((plant, index) => {
       const sign = index === 0 ? -1 : 1;
-      timeline.add(plant, { opacity: [0, 1], x: reduced ? 0 : [sign * 44, 0],
+      timeline?.add(plant, { opacity: [0, 1], x: reduced ? 0 : [sign * 44, 0],
         duration: reduced ? 160 : 1250, ease: "outCubic" }, reduced ? 0 : index * 120);
       const image = plant.querySelector("img");
       if (image && !reduced) sway.push(animate(image, {
@@ -112,8 +106,8 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
         ease: "inOutSine", loop: true,
       }));
     });
-    return () => { timeline.cancel(); sway.forEach((animation) => animation.cancel()); };
-  }, [closing, flora]);
+    return () => { timeline?.cancel(); sway.forEach((animation) => animation.cancel()); };
+  }, [closing]);
 
   // Advance one contour at a time, even when a warm startup reports all stages
   // in the same frame. A slower stage holds the assembled petals in place.
@@ -134,7 +128,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       setRevealed(revealed + 1);
       return;
     }
-    const reduced = prefersReducedMotion();
+    const reduced = prefersReducedMotion() || quickFinish;
     const fadeOnly = revealed === 0;
     const unfoldDuration = reduced ? 140 : fadeOnly ? 1300 : 1100;
     if (reduced || fadeOnly) path.setAttribute("d", original);
@@ -142,6 +136,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       path.setAttribute("d", original);
       setRevealed(revealed + 1);
     } });
+    if (compact && !reduced) timeline.speed = 2.5;
     // Keep the silhouette above the petal until its full contour has settled.
     if (silhouette) timeline.add(silhouette, {
       opacity: 0, duration: reduced ? 60 : 240, ease: "outCubic",
@@ -158,7 +153,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       duration: reduced ? 140 : fadeOnly ? unfoldDuration : 900, ease: "outCubic",
     }, 0);
     return () => { timeline.cancel(); };
-  }, [canReveal, revealed]);
+  }, [canReveal, revealed, compact, quickFinish]);
 
   useEffect(() => {
     if (!failed) return;
@@ -177,7 +172,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
     const root = screenRef.current;
     if (!root) return;
     setFinishPhase("finishing");
-    if (isTestEnvironment()) {
+    if (isTestEnvironment() || quickFinish) {
       const timer = window.setTimeout(() => setFinishPhase("preparing"), 0);
       return () => window.clearTimeout(timer);
     }
@@ -186,7 +181,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
     const timeline = createTimeline({ onComplete: () => {
       if (active) setFinishPhase("preparing");
     } });
-    if (compactStartup() && !reduced) timeline.speed = 2.5;
+    if (compact && !reduced) timeline.speed = 2.5;
     // Ease out of each petal's actual waiting pose instead of snapping to zero.
     // Keep the full logo visible for the complete closing gesture and pause.
     root.querySelectorAll<SVGGElement>("[data-petal]").forEach((petal, index) => {
@@ -208,7 +203,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
     }, 420);
     timeline.add({ duration: reduced ? 100 : 180 }, reduced ? 120 : 2020);
     return () => { active = false; timeline.cancel(); };
-  }, [canFinish]);
+  }, [canFinish, compact, quickFinish]);
 
   useEffect(() => {
     if (!canFinish || finishPhase !== "preparing") return;
@@ -243,7 +238,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       const timer = window.setTimeout(() => completeRef.current?.(), 0);
       return () => window.clearTimeout(timer);
     }
-    const reduced = prefersReducedMotion();
+    const reduced = prefersReducedMotion() || quickFinish;
     const app = revealTarget?.current;
     let completed = false;
     let active = true;
@@ -252,7 +247,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       completed = true;
       completeRef.current?.();
     } });
-    if (compactStartup() && !reduced) timeline.speed = 2.5;
+    if (compact && !reduced) timeline.speed = 2.5;
     timeline.add(root.querySelector(".startup-copy")!, {
       opacity: [1, 0], duration: reduced ? 120 : 620, ease: "inOutSine",
     }, 0);
@@ -270,15 +265,15 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
         if (app) app.style.opacity = "0";
       }
     };
-  }, [canFinish, finishPhase, revealTarget]);
+  }, [canFinish, finishPhase, revealTarget, compact, quickFinish]);
 
   useEffect(() => {
-    if (closing || isTestEnvironment()) return;
+    if (isTestEnvironment()) return;
     const copy = screenRef.current?.querySelector(".startup-copy");
     if (!copy || revealingInterface) return;
     const reduced = prefersReducedMotion();
     const animation = animate(copy, { opacity: [0.45, 1], y: reduced ? 0 : [5, 0],
-      filter: reduced ? "none" : ["blur(2px)", "blur(0px)"], duration: 440, ease: "outCubic",
+      filter: reduced ? "none" : ["blur(2px)", "blur(0px)"], duration: closing ? 150 : 440, ease: "outCubic",
       onComplete: () => { (copy as HTMLElement).style.filter = ""; },
     });
     return () => { animation.cancel(); };
@@ -289,22 +284,26 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   return (
     <div className="startup-screen" ref={screenRef} data-status={status} data-stage={stage} data-revealed={revealed} data-phase={finishPhase}>
       <div className="startup-flora startup-flora-left" aria-hidden="true">
-        {flora && <picture><source media="(max-width: 700px)" srcSet={flora.leftCompact} /><img src={flora.left} alt="" /></picture>}
+        <picture><source media="(max-width: 700px)" srcSet={floraLeftCompact} /><img src={floraLeft} alt="" decoding="async" /></picture>
       </div>
       <div className="startup-flora startup-flora-right" aria-hidden="true">
-        {flora && <picture><source media="(max-width: 700px)" srcSet={flora.rightCompact} /><img src={flora.right} alt="" /></picture>}
+        <picture><source media="(max-width: 700px)" srcSet={floraRightCompact} /><img src={floraRight} alt="" decoding="async" /></picture>
       </div>
       <div className="startup-flora startup-flora-top-right" aria-hidden="true">
-        {flora && <picture><img src={flora.topRight} alt="" /></picture>}
+        <picture><img src={floraTopRight} alt="" decoding="async" /></picture>
       </div>
       <WindowChrome title="" compact onClose={onClose} />
       <main className={`startup-content is-${status}`}>
-        <div className="startup-mark"><IrisPetals unfolding={!closing} withWordmark withSilhouettes={!failed && !closing} idlePetals={failed || closing || canFinish ? 0 : revealed} settling={canFinish} /></div>
+        <div className="startup-mark"><IrisPetals unfolding={!closing} withWordmark withSilhouettes={!failed && !closing}
+          idlePetals={idlePetals} settling={settling} /></div>
         <div className="startup-copy" role="status" aria-live="polite" aria-atomic="true">
           <h1>{customTitle || (waiting ? "Запускаю Iris" : copy.title)}</h1>
           <p>{subdetail || (waiting ? startupProgress.detail : copy.detail)}</p>
         </div>
         {!closing && <StartupProgress progress={startupProgress} />}
+        {!failed && !closing && !revealingInterface && voiceAction && <MaterialButton
+          materialKey="StartupScreen.voice" className="secondary" type="button" onClick={voiceAction.onClick}
+        >{voiceAction.label}</MaterialButton>}
         {failed && (<>
           <MaterialButton materialKey="StartupScreen.retry" className="primary-button" type="button" onClick={onRetry} disabled={retrying}>
             <IconInterfaceSpirals size={17} aria-hidden="true" />

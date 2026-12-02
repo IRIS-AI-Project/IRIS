@@ -196,4 +196,79 @@ describe("IrisSubtitles Component", () => {
     expect(completedCue).toHaveClass("is-previous", "is-fading-cue");
     expect(completedCue).toHaveAttribute("data-completed-cue", "true");
   });
+
+  it("keeps progressive Zonos3 native chunks synchronized across chunk updates instead of racing through cues in Chunk 0", () => {
+    vi.useFakeTimers();
+    const content = "Первая фраза для синхронизации. Вторая фраза идёт следом. Третья фраза завершает блок.";
+    const cues = splitIntoSubtitleCues(content);
+    expect(cues.length).toBeGreaterThanOrEqual(3);
+    const messages: ChatMessage[] = [{ id: "zonos-1", role: "assistant", content }];
+
+    const { rerender } = render(
+      <IrisSubtitles
+        messages={messages}
+        loading={false}
+        voiceState="speaking"
+        livePlaybackSegment={content}
+        livePlaybackDurationSeconds={0.48}
+        livePlaybackElapsedSeconds={0}
+        livePlaybackTotalDurationSeconds={6}
+        livePlaybackRevision={1}
+      />
+    );
+
+    act(() => vi.advanceTimersByTime(480));
+    expect(screen.getByText(cues[0]).closest("article")).toHaveClass("is-active-cue");
+
+    rerender(
+      <IrisSubtitles
+        messages={messages}
+        loading={false}
+        voiceState="speaking"
+        livePlaybackSegment={content}
+        livePlaybackDurationSeconds={1.6}
+        livePlaybackElapsedSeconds={2.1}
+        livePlaybackTotalDurationSeconds={6}
+        livePlaybackRevision={2}
+      />
+    );
+    act(() => vi.advanceTimersByTime(500));
+    expect(screen.getByText(cues[1]).closest("article")).toHaveClass("is-active-cue");
+
+    rerender(
+      <IrisSubtitles
+        messages={messages}
+        loading={false}
+        voiceState="speaking"
+        livePlaybackSegment={content}
+        livePlaybackDurationSeconds={1.8}
+        livePlaybackElapsedSeconds={4.5}
+        livePlaybackTotalDurationSeconds={6}
+        livePlaybackRevision={3}
+      />
+    );
+    expect(screen.getByText(cues[cues.length - 1]).closest("article")).toHaveClass("is-active-cue");
+    vi.useRealTimers();
+  });
+
+  it("matches spoken subtitle segments even when visible message markdown differs", () => {
+    vi.useFakeTimers();
+    const messages: ChatMessage[] = [
+      { id: "md-1", role: "assistant", content: "Сегодня **6 ноября**, проверяем `API` и идём дальше." },
+    ];
+
+    render(
+      <IrisSubtitles
+        messages={messages}
+        loading={false}
+        voiceState="speaking"
+        livePlaybackSegment="Сегодня 6 ноября, проверяем API и идём дальше."
+        livePlaybackDurationSeconds={3}
+        livePlaybackRevision={1}
+      />
+    );
+
+    expect(screen.getByText(/6 ноября/).closest("article")).toHaveClass("is-active-cue");
+    vi.useRealTimers();
+  });
 });

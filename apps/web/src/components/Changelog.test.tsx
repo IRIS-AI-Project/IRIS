@@ -63,7 +63,7 @@ describe("окно истории обновлений", () => {
     vi.useFakeTimers();
     const onClose = vi.fn();
     render(<ChangelogDialog open onClose={onClose} releases={releases} installedVersion="2.0.0" />);
-    const select = screen.getByRole("button", { name: "2.0.0 · Установлена" });
+    const select = screen.getByRole("button", { name: "Версия" });
     fireEvent.click(select);
     expect(select).toHaveAttribute("aria-expanded", "true");
     fireEvent.keyDown(select, { key: "Escape" });

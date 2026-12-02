@@ -12,7 +12,7 @@ import { CustomSelect } from "../components/CustomSelect";
 import { DictionaryEditor } from "../components/DictionaryEditor";
 
 import { IconInterfaceContentArchive, IconInterfaceAlertAlarmBell2, IconInterfaceSpirals } from "../CustomIcons";
-import { Activity as ViewActivity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Activity as ViewActivity, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IconInterfaceRefresh as RefreshCw } from "../CustomIcons";
 import { ModelManager } from "../components/ModelSettings";
 import { BackupControls } from "../components/BackupControls";
@@ -21,7 +21,7 @@ import { ApiKeysSettings } from "../components/ApiKeysSettings";
 import { useRuntimeSettingsAutosave, type RuntimeSettingsPatch, type AutoSaveStatus } from "../settingsAutosave";
 
 import { getSettings, getPronunciations, getSttTerms, updatePronunciations, updateSttTerms } from "../api";
-import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, EventLevel, PublicSettings, InterfaceLocale } from "../types";
+import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, EventLevel, PublicSettings, InterfaceLocale, VoicePreparationMode } from "../types";
 
 import { getAudioDeviceCatalog, type AudioDeviceCatalog, type AudioDeviceOption } from "../audio-devices";
 import { type MicrophoneProfile } from "../vad";
@@ -41,7 +41,7 @@ import { AppSwitch } from "../components/AppSwitch";
 import { InfoRow } from "../components/InfoRow";
 import { GuidedSttCapture } from "../stt-capture";
 
-import { TokenAnalyticsSettings } from "../components/TokenAnalyticsSettings";
+import { LoadingRing } from "../components/LoadingRing";
 import { notify } from "../notifications";
 
 import { interfaceIntlLocale } from "../i18n";
@@ -117,6 +117,12 @@ function AutoSaveStatus({ status, onRetry }: { status: AutoSaveStatus; onRetry: 
 }
 
 const SettingsSwitch = AppSwitch;
+const TokenAnalyticsSettings = lazy(() => import("../components/TokenAnalyticsSettings")
+  .then(({ TokenAnalyticsSettings }) => ({ default: TokenAnalyticsSettings })));
+const TTS_VOICE_LABELS: Partial<Record<string, string>> = {
+  zonos3_iris: "Голос Ирис (ZONOS3-Mini)",
+  zonos3_test: "ZONOS3-Mini",
+};
 
 function formatSttTerms(entries: Record<string, string[]>): string {
   return Object.entries(entries)
@@ -264,6 +270,7 @@ export function SettingsPage({
   onAvatarOverlayChanged,
   onInterfaceLocaleChange,
   onSettingsChanged,
+  onShowVoicePreparation,
   qaStudioEnabled,
   onToggleQaStudioEnabled,
   onOpenQaStudio,
@@ -281,6 +288,7 @@ export function SettingsPage({
   onAvatarOverlayChanged: (overlay: AvatarOverlaySettings | null) => void;
   onInterfaceLocaleChange: (locale: InterfaceLocale) => void;
   onSettingsChanged: (settings: PublicSettings) => void;
+  onShowVoicePreparation?: () => void;
   qaStudioEnabled?: boolean;
   onToggleQaStudioEnabled?: (enabled: boolean) => void;
   onOpenQaStudio?: () => void;
@@ -290,7 +298,13 @@ export function SettingsPage({
     const initial = normalizeSettingsSection(initialSection ?? navigationRequest?.section ?? "conversation");
     return initial === "events" && !settings?.developer_mode_enabled ? "developer" : initial;
   });
+  const [visitedAnalytics, setVisitedAnalytics] = useState(activeSection === "token-usage");
+  useEffect(() => {
+    if (activeSection === "token-usage") setVisitedAnalytics(true);
+  }, [activeSection]);
   const [interfaceLocale, setInterfaceLocale] = useState<InterfaceLocale>("ru");
+  const [fastStartup, setFastStartup] = useState(settings?.fast_startup_enabled ?? true);
+  const [voicePreparationMode, setVoicePreparationMode] = useState<VoicePreparationMode>(settings?.voice_preparation_mode ?? "background");
   const [developerModeEnabled, setDeveloperModeEnabled] = useState(Boolean(settings?.developer_mode_enabled));
   const [backgroundConversationNotificationsEnabled, setBackgroundConversationNotificationsEnabled] = useState(true);
   const [voiceLanguage, setVoiceLanguage] = useState("ru");
@@ -342,6 +356,8 @@ export function SettingsPage({
   const applyRuntimeFields = useCallback((next: PublicSettings, fields: Array<keyof RuntimeSettingsPatch>) => {
     const setters: Partial<Record<keyof RuntimeSettingsPatch, (value: any) => void>> = {
       interface_locale: value => { setInterfaceLocale(value); onInterfaceLocaleChange(value); },
+      fast_startup_enabled: setFastStartup,
+      voice_preparation_mode: setVoicePreparationMode,
       developer_mode_enabled: setDeveloperModeEnabled,
       background_conversation_notifications_enabled: setBackgroundConversationNotificationsEnabled,
       voice_language: setVoiceLanguage, voice_microphone_profile: setVoiceMicrophoneProfile,
@@ -393,6 +409,8 @@ export function SettingsPage({
 
   const applySettingsToForm = useCallback((nextSettings: PublicSettings) => {
     setInterfaceLocale(nextSettings.interface_locale === "en" ? "en" : "ru");
+    setFastStartup(nextSettings.fast_startup_enabled ?? true);
+    setVoicePreparationMode(nextSettings.voice_preparation_mode ?? "background");
     setDeveloperModeEnabled(Boolean(nextSettings.developer_mode_enabled));
     setBackgroundConversationNotificationsEnabled(nextSettings.background_conversation_notifications_enabled ?? true);
     setVoiceLanguage(nextSettings.voice_language);
@@ -599,7 +617,12 @@ export function SettingsPage({
     );
   }
 
-  const ttsProviderLabel = settings.voice_tts_provider === "teratts" ? "TeraTTSv2" : settings.voice_tts_provider;
+  const ttsProviderLabel =
+    settings.voice_tts_provider === "teratts"
+      ? "TeraTTSv2"
+      : settings.voice_tts_provider === "zonos3"
+        ? "ZONOS3-Mini"
+        : settings.voice_tts_provider;
   const ttsRuntimeLabel = [ttsProviderLabel, settings.voice_tts_device?.toUpperCase()]
     .filter(Boolean)
     .join(" · ");
@@ -762,7 +785,32 @@ export function SettingsPage({
             </label>
           </div>
 
-          {activeSection === "system-interface" && <StartupSpeedSetting />}
+          {activeSection === "system-interface" && <>
+            <section id="settings-fast-startup" tabIndex={-1} className="settings-card settings-section-anchor">
+              <AppSwitch checked={fastStartup} label="Быстрый запуск"
+                description="Интерфейс и аватар открываются, пока голосовые модели ещё готовятся. Вступит в силу при следующем запуске Iris."
+                onChange={checked => {
+                  setFastStartup(checked);
+                  saveRuntimeSetting({ fast_startup_enabled: checked }, () => setFastStartup(fastStartup));
+                }} />
+              <label>
+                Загрузка голосовых моделей
+                <CustomSelect value={voicePreparationMode} onChange={event => {
+                  const mode = event.target.value as VoicePreparationMode;
+                  setVoicePreparationMode(mode);
+                  saveRuntimeSetting({ voice_preparation_mode: mode }, () => setVoicePreparationMode(voicePreparationMode));
+                }}>
+                  <option value="background">После открытия Iris</option>
+                  <option value="startup">При запуске Iris</option>
+                  <option value="ask">Спрашивать при запуске</option>
+                  <option value="dialog">При входе в «Диалог»</option>
+                </CustomSelect>
+              </label>
+              {onShowVoicePreparation && <MaterialButton type="button" materialKey="settings.voice-preparation.show"
+                className="secondary" onClick={onShowVoicePreparation}>Показать статус загрузки</MaterialButton>}
+            </section>
+            <StartupSpeedSetting />
+          </>}
 
           {activeSection === "system-interface" && <section id="settings-system-window" tabIndex={-1} className="settings-section-anchor"><WindowSettings /></section>}
         </div>
@@ -871,13 +919,15 @@ export function SettingsPage({
             settings={{ ...settings, ...environmentValues }}
             developerMode={developerModeEnabled}
             onSaveSetting={saveEnvironmentSetting}
-            onOpenApiKeys={() => openSettingsSection("api-keys", settings.web_search_provider === "tavily" ? "credential-tavily" : "credential-deepseek")}
+            onOpenApiKeys={() => openSettingsSection("api-keys", "credential-deepseek")}
           />
         </div></ViewActivity>
 
-        <ViewActivity mode={activeSection === "token-usage" ? "visible" : "hidden"}><div hidden={activeSection !== "token-usage"}>
-          <TokenAnalyticsSettings />
-        </div></ViewActivity>
+        {(visitedAnalytics || activeSection === "token-usage") && <ViewActivity mode={activeSection === "token-usage" ? "visible" : "hidden"}>
+          <div hidden={activeSection !== "token-usage"}>
+            <Suspense fallback={<LoadingRing className="page-loading" />}><TokenAnalyticsSettings /></Suspense>
+          </div>
+        </ViewActivity>}
 
         <div className="form-grid settings-form" hidden={!["conversation", "voice", "voice-devices", "voice-recognition", "memory", "developer"].includes(activeSection)}>
           {/* VOICE: Synthesis Card */}
@@ -907,7 +957,7 @@ export function SettingsPage({
                 >
                   {settings.available_tts_voices.map((availableVoice) => (
                     <option key={availableVoice} value={availableVoice}>
-                      {availableVoice}
+                      {TTS_VOICE_LABELS[availableVoice] ?? availableVoice}
                     </option>
                   ))}
                 </CustomSelect>
@@ -973,7 +1023,8 @@ export function SettingsPage({
 
             {dictionaryLoadError && <p role="alert">Не удалось загрузить словари. <MaterialButton materialKey="settings.retry-dictionaries-voice" appearance="quiet" onClick={() => void loadDictionaries()}>Повторить</MaterialButton></p>}
             {pronunciationsText !== pronunciationsSaved && <p role="status" className="settings-saved-note">{dictionaryValidation(pronunciationsText) || "Есть несохранённые изменения словаря."}</p>}
-            <DictionaryEditor value={pronunciationsText} onChange={setPronunciationsText} leftLabel="Слово" rightLabel="Как произносить" disabled={saving || !dictionariesReady} /><p className="settings-apply-note">Изменения применяются после сохранения словаря. Пример: Iris → Ирис.</p>
+            <DictionaryEditor value={pronunciationsText} onChange={setPronunciationsText} leftLabel="Слово" rightLabel="Как произносить" disabled={saving || !dictionariesReady} />
+            <p className="settings-apply-note">Для подсказки ударения укажите, например, «звони́т» в правой колонке и сохраните словарь.</p>
             <div className="settings-card-actions">
               <MaterialButton materialKey={"App.button-25"} className="secondary" type="button" onClick={() => void savePronunciations()} disabled={saving || !dictionariesReady || pronunciationsText === pronunciationsSaved || Boolean(dictionaryValidation(pronunciationsText))}>
                 Сохранить словарь

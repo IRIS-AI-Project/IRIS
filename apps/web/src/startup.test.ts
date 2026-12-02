@@ -18,6 +18,21 @@ describe("real startup stages", () => {
     expect(getStartupStage("ready", ready, true)).toBe(2);
     expect(getStartupStage("ready", ready, false)).toBe(3);
   });
+  it("releases fast startup while voice models load and still waits for the avatar", () => {
+    const loading: ReadinessResponse = {
+      ...ready, fast_startup_enabled: true, tts: "loading",
+      voice_preparation: { phase: "loading", mode: "startup", current: "tts", completed: 3, total: 4 },
+    };
+    expect(getStartupStage("ready", loading, false)).toBe(3);
+    expect(getStartupStage("ready", loading, true)).toBe(2);
+    expect(getStartupStage("ready", { ...loading, fast_startup_enabled: false }, false)).toBe(2);
+    expect(getStartupProgress("ready", loading, false).components.find(row => row.id === "tts")?.state).toBe("deferred");
+    const prompting: ReadinessResponse = {
+      ...loading, fast_startup_enabled: false,
+      voice_preparation: { ...loading.voice_preparation!, phase: "waiting", mode: "ask" },
+    };
+    expect(getStartupStage("ready", prompting, false)).toBe(3);
+  });
   it("allows diagnostics when optional services fail or are disabled", () => {
     expect(getStartupStage("ready", { ...ready, phase: "degraded", tts: "failed", stt: "disabled", vad: "fallback" }, false)).toBe(3);
     expect(getStartupStage("ready", { ...ready, phase: "degraded", tts: "failed", stt: "loading" }, false)).toBe(2);

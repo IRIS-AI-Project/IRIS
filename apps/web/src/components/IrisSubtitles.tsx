@@ -111,6 +111,8 @@ export interface IrisSubtitlesProps {
   activeAudio?: HTMLAudioElement | null;
   livePlaybackSegment?: string;
   livePlaybackDurationSeconds?: number;
+  livePlaybackElapsedSeconds?: number;
+  livePlaybackTotalDurationSeconds?: number;
   livePlaybackRevision?: number;
   onOpenMemory?: () => void;
   containerRef?: React.RefObject<HTMLDivElement | null>;
@@ -120,6 +122,65 @@ export interface IrisSubtitlesProps {
   onCueChange?: (text: string) => void;
 }
 
+const SUBTITLE_NORM_STRIP_RE = /[*_`~#«»"'()[\]]/;
+
+function findSegmentRangeInText(
+  fullText: string,
+  segText: string,
+): { startPos: number; endPos: number } | null {
+  const snippet = segText.substring(0, Math.min(30, segText.length));
+  const directStart = fullText.indexOf(snippet);
+  if (directStart >= 0) {
+    return { startPos: directStart, endPos: directStart + segText.length };
+  }
+
+  let normFull = "";
+  const normToRaw: number[] = [];
+  let prevSpace = true;
+  for (let i = 0; i < fullText.length; i++) {
+    const ch = fullText[i];
+    if (SUBTITLE_NORM_STRIP_RE.test(ch)) continue;
+    if (/\s/.test(ch)) {
+      if (!prevSpace) {
+        normFull += " ";
+        normToRaw.push(i);
+        prevSpace = true;
+      }
+      continue;
+    }
+    normFull += ch.toLowerCase();
+    normToRaw.push(i);
+    prevSpace = false;
+  }
+
+  let normSeg = "";
+  let segPrevSpace = true;
+  for (let i = 0; i < segText.length; i++) {
+    const ch = segText[i];
+    if (SUBTITLE_NORM_STRIP_RE.test(ch)) continue;
+    if (/\s/.test(ch)) {
+      if (!segPrevSpace) {
+        normSeg += " ";
+        segPrevSpace = true;
+      }
+      continue;
+    }
+    normSeg += ch.toLowerCase();
+    segPrevSpace = false;
+  }
+  normSeg = normSeg.trim();
+  if (!normSeg) return null;
+
+  const normSnippet = normSeg.substring(0, Math.min(28, normSeg.length));
+  const normStart = normFull.indexOf(normSnippet);
+  if (normStart < 0) return null;
+
+  const startPos = normToRaw[normStart] ?? 0;
+  const normEndIdx = Math.min(normToRaw.length - 1, normStart + normSeg.length - 1);
+  const endPos = Math.max(startPos + 1, (normToRaw[normEndIdx] ?? startPos) + 1);
+  return { startPos, endPos };
+}
+
 export function IrisSubtitles({
   messages,
   loading,
@@ -127,6 +188,8 @@ export function IrisSubtitles({
   activeAudio,
   livePlaybackSegment,
   livePlaybackDurationSeconds = 0,
+  livePlaybackElapsedSeconds = 0,
+  livePlaybackTotalDurationSeconds = 0,
   livePlaybackRevision = 0,
   containerRef,
   compact = false,
@@ -221,8 +284,9 @@ export function IrisSubtitles({
       const segText = livePlaybackSegment.trim();
       if (!segText) return;
 
-      const startPos = fullText.indexOf(segText.substring(0, Math.min(30, segText.length)));
-      if (startPos >= 0) {
+      const matched = findSegmentRangeInText(fullText, segText);
+      if (matched) {
+        const { startPos, endPos: segmentEnd } = matched;
         const cueStarts: number[] = [];
         let charsSoFar = 0;
         let matchedStartIndex = 0;
@@ -241,22 +305,36 @@ export function IrisSubtitles({
         }
         setActiveCueIndex((previous) => Math.max(previous, matchedStartIndex));
 
-        if (livePlaybackDurationSeconds > 0 && segText.length > 0) {
-          const segmentEnd = startPos + segText.length;
+        const totalDuration = livePlaybackTotalDurationSeconds > 0
+          ? livePlaybackTotalDurationSeconds
+          : livePlaybackDurationSeconds;
+        const elapsedSeconds = Math.max(0, livePlaybackElapsedSeconds);
+        const spanLength = Math.max(1, segmentEnd - startPos);
+
+        if (totalDuration > 0 && spanLength > 0) {
           const timers: number[] = [];
+          let caughtUpIndex = matchedStartIndex;
           for (let i = matchedStartIndex + 1; i < cues.length; i++) {
             const cueStart = cueStarts[i];
             if (cueStart >= segmentEnd) break;
-            const progress = Math.min(0.96, Math.max(0, (cueStart - startPos) / segText.length));
-            timers.push(window.setTimeout(() => {
-              setActiveCueIndex((previous) => Math.max(previous, i));
-            }, progress * livePlaybackDurationSeconds * 1000));
+            const progress = Math.min(0.96, Math.max(0, (cueStart - startPos) / spanLength));
+            const delayMs = (progress * totalDuration - elapsedSeconds) * 1000;
+            if (delayMs <= 0) {
+              caughtUpIndex = Math.max(caughtUpIndex, i);
+            } else {
+              timers.push(window.setTimeout(() => {
+                setActiveCueIndex((previous) => Math.max(previous, i));
+              }, delayMs));
+            }
+          }
+          if (caughtUpIndex > matchedStartIndex) {
+            setActiveCueIndex((previous) => Math.max(previous, caughtUpIndex));
           }
           return () => timers.forEach((timer) => window.clearTimeout(timer));
         }
       }
     }
-  }, [livePlaybackSegment, livePlaybackDurationSeconds, livePlaybackRevision, voiceState, loading, hasVoicePending, cues, activeAudio]);
+  }, [livePlaybackSegment, livePlaybackDurationSeconds, livePlaybackElapsedSeconds, livePlaybackTotalDurationSeconds, livePlaybackRevision, voiceState, loading, hasVoicePending, cues, activeAudio]);
 
   // Once playback ends, keep only the final cue as the muted previous line.
   // A newly generated but not-yet-spoken message remains current.

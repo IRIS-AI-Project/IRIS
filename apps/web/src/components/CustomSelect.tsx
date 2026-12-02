@@ -97,7 +97,7 @@ export function CustomSelect({
   const [highlightedIndex, setHighlightedIndex] = useState<number>(-1);
   const instanceId = useId();
   const listboxId = `${instanceId}-listbox`;
-  const triggerId = `${instanceId}-trigger`;
+  const triggerId = id ?? `${instanceId}-trigger`;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -282,18 +282,6 @@ export function CustomSelect({
       onKeyDown={handleKeyDown}
       style={style}
     >
-      {/* Hidden native select for accessibility & automated tests compatibility */}
-      <select
-        value={value}
-        onChange={onChange ?? (() => {})}
-        disabled={disabled}
-        id={id}
-        tabIndex={-1}
-        className="custom-select-native-hidden"
-      >
-        {children}
-      </select>
-
       <button
         ref={triggerRef}
         type="button"
@@ -311,7 +299,8 @@ export function CustomSelect({
       </button>
 
       {popupPresent && (
-        <div ref={popupRef} className={`custom-select-popup placement-${placement}`} inert={!isOpen || undefined} aria-hidden={!isOpen || undefined}>
+        <div ref={popupRef} className={`custom-select-popup placement-${placement}`} inert={!isOpen || undefined} aria-hidden={!isOpen || undefined}
+          onClick={event => event.preventDefault()}>
         <div className="custom-select-reveal">
         <div
           ref={dropdownRef}

@@ -71,6 +71,8 @@ export class PlaybackCoordinator {
 }
 
 export class TTSStreamPlayer {
+  private static readonly NATIVE_PREBUFFER_MS = 120;
+  private static readonly NATIVE_PREBUFFER_SECONDS = 0.75;
   private context: AudioContext | null = null;
   private muted = false;
 
@@ -100,6 +102,7 @@ export class TTSStreamPlayer {
   private prebufferSegments: number;
   private underrunPrebufferSegments = 0;
   private underrunsThisUtterance = 0;
+  private utteranceStreamMode: "native" | "chunked" = "chunked";
   private prebufferMs: number;
   private startLeadMs: number;
   private outputDeviceId: string;
@@ -168,15 +171,19 @@ export class TTSStreamPlayer {
     }
     this.activeUtteranceId = utteranceId;
     this.serverFinished = false;
+    this.utteranceStreamMode = "chunked";
   }
 
   enqueue(
     utteranceId: string,
     segmentId: number,
     data: ArrayBuffer,
-    audio: Pick<VoiceServerEvent, "format" | "sample_rate" | "channels" | "text"> = {},
+    audio: Pick<VoiceServerEvent, "format" | "sample_rate" | "channels" | "text" | "stream_mode" | "provider"> = {},
   ): Promise<void> {
     if (utteranceId !== this.activeUtteranceId) return Promise.resolve();
+    if (audio.stream_mode === "native") {
+      this.utteranceStreamMode = "native";
+    }
     if (segmentId !== this.lastQueuedSegment + 1) {
       const error = new Error(`Unexpected TTS segment order: ${segmentId}`);
       this.onError(error);
@@ -241,6 +248,7 @@ export class TTSStreamPlayer {
     this.activeUtteranceId = null;
     this.lastQueuedSegment = -1;
     this.serverFinished = false;
+    this.utteranceStreamMode = "chunked";
   }
 
   private maybeFinished(): void {
@@ -252,17 +260,18 @@ export class TTSStreamPlayer {
       && this.decodedBySegment.size === 0
     ) {
       this.serverFinished = false;
+      this.utteranceStreamMode = "chunked";
       const finishedUtteranceId = this.activeUtteranceId;
       this.onFinished(finishedUtteranceId);
     }
   }
 
-  private armPrebufferTimer(): void {
-    if (this.prebufferTimer !== null || this.prebufferMs <= 0) return;
+  private armPrebufferTimer(delayMs: number): void {
+    if (this.prebufferTimer !== null || delayMs <= 0) return;
     this.prebufferTimer = globalThis.setTimeout(() => {
       this.prebufferTimer = null;
       this.flushPrebuffer();
-    }, this.prebufferMs);
+    }, delayMs);
   }
 
   private flushDecodedInOrder(): void {
@@ -272,19 +281,24 @@ export class TTSStreamPlayer {
       this.nextDecodedSegment += 1;
       if (!this.started) {
         this.readyBuffers.push(decoded);
-        this.armPrebufferTimer();
-        // `prebufferMs === 0` means "no time-based prebuffer at all". Comparing
-        // against it unguarded made `bufferedSeconds >= 0` trivially true, so
-        // playback always started on the first segment and both the configured
-        // and the underrun-adaptive segment thresholds were dead code.
-        const targetSegments = Math.max(this.prebufferSegments, this.underrunPrebufferSegments);
         const bufferedSeconds = this.readyBuffers.reduce((sum, item) => sum + item.buffer.duration, 0);
-        if (
-          this.readyBuffers.length >= targetSegments
-          || (this.prebufferMs > 0 && bufferedSeconds >= this.prebufferMs / 1000)
-          || this.serverFinished
-        ) {
-          this.flushPrebuffer();
+        if (this.utteranceStreamMode === "native") {
+          // Let the next block catch up, with a short cap on added latency.
+          if (this.serverFinished || bufferedSeconds >= TTSStreamPlayer.NATIVE_PREBUFFER_SECONDS) {
+            this.flushPrebuffer();
+          } else {
+            this.armPrebufferTimer(TTSStreamPlayer.NATIVE_PREBUFFER_MS);
+          }
+        } else {
+          this.armPrebufferTimer(this.prebufferMs);
+          const targetSegments = Math.max(this.prebufferSegments, this.underrunPrebufferSegments);
+          if (
+            this.readyBuffers.length >= targetSegments
+            || (this.prebufferMs > 0 && bufferedSeconds >= this.prebufferMs / 1000)
+            || this.serverFinished
+          ) {
+            this.flushPrebuffer();
+          }
         }
       } else {
         this.scheduleBuffer(decoded);
@@ -319,10 +333,12 @@ export class TTSStreamPlayer {
     const gapMs = this.started ? Math.max(0, (context.currentTime - this.scheduledUntil) * 1000) : 0;
     if (gapMs > 50) {
       this.underrunsThisUtterance += 1;
-      this.underrunPrebufferSegments = Math.min(
-        3,
-        Math.max(this.prebufferSegments, this.underrunPrebufferSegments) + 1,
-      );
+      if (this.utteranceStreamMode !== "native") {
+        this.underrunPrebufferSegments = Math.min(
+          3,
+          Math.max(this.prebufferSegments, this.underrunPrebufferSegments) + 1,
+        );
+      }
       this.onUnderrun(Math.round(gapMs));
     }
     const source = context.createBufferSource();
@@ -335,7 +351,13 @@ export class TTSStreamPlayer {
     } catch {
       // Analyzer connection must never fail speech playback
     }
-    const startAt = Math.max(context.currentTime + this.startLeadMs / 1000, this.scheduledUntil);
+    const leadMs = this.utteranceStreamMode === "native" ? Math.min(this.startLeadMs, 30) : this.startLeadMs;
+    const leadSeconds = leadMs / 1000;
+    // Apply start lead only for the initial segment or after playback has already
+    // run out; pushing future chunks forward by leadMs mid-stream creates micro-gaps.
+    const startAt = this.started && this.scheduledUntil > context.currentTime
+      ? this.scheduledUntil
+      : Math.max(context.currentTime + leadSeconds, this.scheduledUntil);
     this.scheduledUntil = startAt + buffer.duration;
     this.sources.add(source);
     const gen = this.generation;

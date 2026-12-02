@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   IconInterfaceArrowRight as ArrowRight,
   IconInterfaceBookOpen as BookOpen,
@@ -11,9 +11,8 @@ import {
 } from "../CustomIcons";
 import { animate, isTestEnvironment, prefersReducedMotion } from "../animations/core";
 import { APP_VERSION, availableReleases, releaseDate } from "../changelog/catalog";
-import { acknowledgeChangelog, CHANGELOG_NOTICE_ID, openChangelog, watchChangelogNotice } from "../changelog/notice";
+import { openChangelog } from "../changelog/notice";
 import type { ReleaseImage, ReleaseNote } from "../changelog/types";
-import { notify } from "../notifications";
 import { AppDialog } from "./AppDialog";
 import { CustomSelect } from "./CustomSelect";
 import { MaterialButton } from "./MaterialButton";
@@ -101,18 +100,6 @@ export function ChangelogDialog({ open, onClose, releases = availableReleases, i
   return <AppDialog className="changelog-dialog" open={open} onClose={onClose} title="Что нового" headerContent={heading} variant="info" size="wide" presentation="spotlight" container={container} showRim={!container}>
     {open && <ChangelogContent releases={releases} installedVersion={installedVersion} selected={selected} onSelect={setSelected} />}
   </AppDialog>;
-}
-
-export function ChangelogController({ enabled, open, onOpen, onClose }: { enabled: boolean; open: boolean; onOpen: () => void; onClose: () => void }) {
-  useEffect(() => { if (enabled) return watchChangelogNotice(); }, [enabled]);
-  useEffect(() => {
-    window.addEventListener("iris-open-changelog", onOpen);
-    return () => window.removeEventListener("iris-open-changelog", onOpen);
-  }, [onOpen]);
-  useEffect(() => {
-    if (open) { acknowledgeChangelog(); notify.dismiss(CHANGELOG_NOTICE_ID); }
-  }, [open]);
-  return <ChangelogDialog open={open} onClose={onClose} />;
 }
 
 export function ChangelogSettingsCard() {

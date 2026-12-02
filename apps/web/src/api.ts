@@ -142,8 +142,12 @@ export function getStatus(): Promise<StatusResponse> {
   return requestJson<StatusResponse>("/status");
 }
 
-export function getReadiness(): Promise<ReadinessResponse> {
-  return requestJson<ReadinessResponse>("/readiness");
+export function getReadiness(includeModels = true): Promise<ReadinessResponse> {
+  return requestJson<ReadinessResponse>(includeModels ? "/readiness" : "/readiness?include_models=false");
+}
+
+export function controlVoicePreparation(action: "interface" | "dialog" | "start" | "stop") {
+  return requestJson<import("./types").VoicePreparation>(`/voice/preparation/${action}`, { method: "POST" });
 }
 
 export function getSettings(): Promise<PublicSettings> {
@@ -181,6 +185,8 @@ export function getConversationSession(): Promise<{ session_id: string; created:
 }
 
 export function updateRuntimeSettings(payload: {
+  fast_startup_enabled?: boolean;
+  voice_preparation_mode?: PublicSettings["voice_preparation_mode"];
   personality?: string;
   interface_locale?: PublicSettings["interface_locale"];
   background_conversation_notifications_enabled?: boolean;

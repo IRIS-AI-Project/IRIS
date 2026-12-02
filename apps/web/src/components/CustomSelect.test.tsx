@@ -194,7 +194,7 @@ describe("CustomSelect", () => {
     expect(screen.getByRole("button", { name: "Первый" })).toBeDisabled();
   });
 
-  it("скрытый нативный select синхронизируется и доступен для автоматических тестов", () => {
+  it("связывает подпись с фирменным списком без нативного select", () => {
     function ControlledTest() {
       const [val, setVal] = useState("one_to_one");
       return (
@@ -208,12 +208,14 @@ describe("CustomSelect", () => {
       );
     }
 
-    render(<ControlledTest />);
-    const nativeSelect = screen.getByLabelText("Участники");
-    expect(nativeSelect).toHaveValue("one_to_one");
-
-    fireEvent.change(nativeSelect, { target: { value: "group" } });
-    expect(nativeSelect).toHaveValue("group");
-    expect(screen.getByRole("button", { name: "Несколько собеседников" })).toBeInTheDocument();
+    const { container } = render(<ControlledTest />);
+    const trigger = screen.getByRole("button", { name: "Участники" });
+    expect(container.querySelector("select")).toBeNull();
+    expect(trigger).toHaveTextContent("Один на один");
+    fireEvent.click(screen.getByText("Участники"));
+    fireEvent.click(screen.getByRole("option", { name: "Несколько собеседников" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveTextContent("Несколько собеседников");
+    expect(trigger).toHaveFocus();
   });
 });

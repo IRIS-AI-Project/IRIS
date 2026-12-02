@@ -84,6 +84,7 @@ export type VoiceServerEvent = {
   type: string;
   session_id: string;
   utterance_id: string;
+  audio_enabled?: boolean;
   segment_id?: number;
   format?: string;
   sample_rate?: number;
@@ -103,6 +104,11 @@ export type VoiceServerEvent = {
   emphasis?: "none" | "light";
   pause_after_ms?: number;
   provider?: string;
+  stream_mode?: string;
+  part_id?: number;
+  part_chunk_index?: number;
+  part_final?: boolean;
+  spoken_text_length?: number;
   duration_seconds?: number;
   generation?: number;
   memory_updates?: MemoryUpdate[];
@@ -132,13 +138,25 @@ export type StatusResponse = {
   database: string;
 };
 
+export type VoicePreparationMode = "background" | "startup" | "ask" | "dialog";
+
+export type VoicePreparation = {
+  phase: "waiting" | "loading" | "stopping" | "paused" | "ready" | "failed" | "disabled";
+  mode: VoicePreparationMode;
+  current: "runtime" | "vad" | "smart_turn" | "stt" | "tts" | null;
+  completed: number;
+  total: number;
+};
+
 export type ReadinessResponse = {
   models?: ManagedModel[];
   api_key_configured?: boolean;
+  fast_startup_enabled?: boolean;
+  voice_preparation?: VoicePreparation;
   phase: "starting" | "text_ready" | "ready" | "degraded";
   text_chat: "loading" | "ready" | "failed";
-  stt: "loading" | "ready" | "failed" | "disabled";
-  tts: "loading" | "ready" | "failed" | "disabled";
+  stt: "loading" | "ready" | "failed" | "disabled" | "deferred";
+  tts: "loading" | "ready" | "failed" | "disabled" | "deferred";
   vad: "loading" | "ready" | "fallback" | "failed";
   live_ready: boolean;
   errors: string[];
@@ -206,6 +224,8 @@ export type AvatarQuality = "low" | "medium" | "high";
 export type InterfaceLocale = "ru" | "en";
 
 export type PublicSettings = {
+  fast_startup_enabled?: boolean;
+  voice_preparation_mode?: VoicePreparationMode;
   provider: string;
   model: string;
   personality: string;

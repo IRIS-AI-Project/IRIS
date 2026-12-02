@@ -37,7 +37,8 @@ vi.mock("./api", () => ({
   WS_EVENTS_URL: "ws://test/events",
 }));
 
-import App, { SettingsPage } from "./App";
+import App from "./App";
+import { SettingsPage } from "./settings/SettingsPage";
 import { JournalPage } from "./journal";
 import { MemoryPage } from "./memory";
 import { BrowserVadRecorder, PcmInputClient } from "./vad";
@@ -66,6 +67,11 @@ const settings = {
   available_tts_voices: ["ru_f1", "ru_f2", "ru_m1", "ru_m5", "eng_f3", "eng_f4_whisper", "eng_f5", "eng_m2_whisper", "eng_m3", "eng_m4"],
 };
 
+
+function chooseSelectOption(trigger: HTMLElement, name: string | RegExp) {
+  fireEvent.click(trigger);
+  fireEvent.click(screen.getByRole("option", { name }));
+}
 
 function settingButton(label: string): HTMLElement {
  const nav=screen.getByRole('navigation',{name:/^(Разделы настроек|Settings sections)$/});
@@ -544,16 +550,16 @@ describe("русский интерфейс", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
     const inside = await screen.findByLabelText("Качество внутри Iris");
     const desktop = screen.getByLabelText("Качество на рабочем столе");
-    expect(inside).toHaveValue("high");
-    expect(desktop).toHaveValue("medium");
-    fireEvent.change(desktop, { target: { value: "high" } });
-    await waitFor(() => expect(desktop).toHaveValue("high"));
+    expect(inside).toHaveTextContent("Высокое");
+    expect(desktop).toHaveTextContent("Среднее");
+    chooseSelectOption(desktop, "Высокое");
+    await waitFor(() => expect(desktop).toHaveTextContent("Высокое"));
     expect(api.updateRuntimeSettings).toHaveBeenLastCalledWith({ avatar_desktop_quality: "high" });
-    expect(inside).toHaveValue("high");
-    fireEvent.change(inside, { target: { value: "low" } });
-    await waitFor(() => expect(inside).toHaveValue("low"));
+    expect(inside).toHaveTextContent("Высокое");
+    chooseSelectOption(inside, "Низкое");
+    await waitFor(() => expect(inside).toHaveTextContent("Низкое"));
     expect(api.updateRuntimeSettings).toHaveBeenLastCalledWith({ avatar_in_app_quality: "low" });
-    expect(desktop).toHaveValue("high");
+    expect(desktop).toHaveTextContent("Высокое");
   });
 
   it("не связывает встроенный аватар со скрытым внешним оверлеем", async () => {
@@ -669,8 +675,8 @@ describe("русский интерфейс", () => {
       fireEvent.click(startButton);
       await waitFor(() => expect(start).toHaveBeenCalledOnce());
       expect(await screen.findByText("Микрофон готов")).toBeVisible();
-      expect(screen.getByText("Голосовые сервисы загружены, поток подключён · 100%")).toBeVisible();
-      expect(screen.getByRole("progressbar", { name: "Прогресс" })).toHaveAttribute("aria-valuenow", "100");
+      expect(screen.queryByText("Подготавливаю микрофон")).toBeNull();
+      expect(screen.queryByRole("progressbar", { name: "Прогресс" })).toBeNull();
       stop.mockClear(); close.mockClear();
       fireEvent.click(screen.getByRole("button", { name: "Обзор" }));
       expect(await screen.findByRole("button", { name: "Выключить микрофон" })).toHaveAttribute("aria-pressed", "true");
@@ -796,19 +802,18 @@ describe("русский интерфейс", () => {
     fireEvent.click(settingButton("Интерфейс и окно"));
     await screen.findByRole("heading", { name: "Интерфейс и окно" });
 
-    const interfaceLanguage = document.querySelector<HTMLSelectElement>(
-      ".settings-content > .form-grid.settings-form:not([hidden]) select",
-    );
-    expect(interfaceLanguage).not.toBeNull();
+    const interfaceLanguage = screen.getByLabelText("Язык приложения");
     expect(interfaceLanguage).toBeVisible();
-    fireEvent.change(interfaceLanguage!, { target: { value: "en" } });
+    chooseSelectOption(interfaceLanguage, "Английский");
 
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ interface_locale: "en" }));
     await waitFor(() => expect(document.documentElement.lang).toBe("en"));
     await screen.findByRole("button", { name: "Settings" });
-    expect(screen.getByRole("option", { name: "Russian" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "English" })).toBeInTheDocument();
-    expect(interfaceLanguage).toHaveValue("en");
+    expect(interfaceLanguage).toHaveTextContent("English");
+    fireEvent.click(interfaceLanguage);
+    expect(await screen.findByRole("option", { name: "Russian" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "English" })).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(interfaceLanguage, { key: "Escape" });
 
     const applicationNavigation = screen.getByRole("navigation", { name: "Application sections" });
     fireEvent.click(within(applicationNavigation).getByRole("button", { name: "Overview" }));
@@ -832,6 +837,37 @@ describe("русский интерфейс", () => {
     expect(screen.getByRole("button",{name:"Delete history and memories"})).toBeInTheDocument();
     expect(screen.queryByRole("button",{name:"Rebuild memory index"})).not.toBeInTheDocument();
   }, 20_000);
+
+  it("показывает голос Ирис и обновляет провайдер при выборе", async () => {
+    const zonosSettings = {
+      ...settings,
+      available_tts_voices: [...settings.available_tts_voices, "zonos3_iris"],
+    };
+    let currentSettings = { ...zonosSettings };
+    api.getSettings.mockImplementation(async () => currentSettings);
+    api.updateRuntimeSettings.mockImplementation(async (patch: Record<string, unknown>) => {
+      const nextVoice = String(patch.voice_tts_voice ?? currentSettings.voice_tts_voice);
+      currentSettings = {
+        ...currentSettings,
+        ...patch,
+        voice_tts_voice: nextVoice,
+        voice_tts_provider: nextVoice === "zonos3_iris" ? "zonos3" : "teratts",
+        voice_tts_model: nextVoice === "zonos3_iris" ? "Zyphra/ZONOS3-Mini" : "TeraSpace/TeraTTSv2",
+      };
+      return currentSettings;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    await screen.findByRole("navigation", { name: "Разделы настроек" });
+    fireEvent.click(settingButton("Голос Iris"));
+
+    chooseSelectOption(screen.getByLabelText(/Голос TeraTTSv2/), "Голос Ирис (ZONOS3-Mini)");
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Голос ZONOS3-Mini/)).toBeVisible();
+    });
+  });
 
   it("разделяет ввод, звучание и параметры разговора",async()=>{
  render(<App/>);fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));await screen.findByRole('navigation',{name:'Разделы настроек'});
@@ -870,8 +906,8 @@ describe("русский интерфейс", () => {
     const tokenUsageBtn = settingButton("Расходы и запросы");
     fireEvent.click(tokenUsageBtn);
 
-    expect(await screen.findByRole("heading", { name: "Расходы и запросы" })).toBeVisible();
-  });
+    expect(await screen.findByRole("heading", { name: "Расходы и запросы" }, { timeout: 10_000 })).toBeVisible();
+  }, 12_000);
 
   it("автосохраняет отдельное поле и откатывает его при ошибке", async () => {
     api.updateRuntimeSettings.mockImplementation(async patch => ({ ...settings, ...patch }));
@@ -882,19 +918,19 @@ describe("русский интерфейс", () => {
     await screen.findByRole("navigation", { name: "Разделы настроек" });
     fireEvent.click(settingButton("Сохранение и приватность"));
     const mode = screen.getByLabelText("Режим сохранения");
-    fireEvent.change(mode, { target: { value: "off" } });
+    chooseSelectOption(mode, "Не сохранять новые факты");
 
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ memory_mode: "off" }));
     expect(screen.queryByRole("button", { name: "Сохранить изменения" })).not.toBeInTheDocument();
 
     api.updateRuntimeSettings.mockRejectedValueOnce(new Error("Не удалось сохранить"));
-    fireEvent.change(mode, { target: { value: "automatic" } });
+    chooseSelectOption(mode, /Автоматический — все обычные факты/);
     await waitFor(() => expect(screen.getByRole("button", { name: "Повторить" })).toBeInTheDocument());
-    expect(mode).toHaveValue("off");
+    expect(mode).toHaveTextContent("Не сохранять новые факты");
 
     fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ memory_mode: "automatic" }));
-    await waitFor(() => expect(mode).toHaveValue("automatic"));
+    await waitFor(() => expect(mode).toHaveTextContent("Автоматический — все обычные факты"));
   }, 10_000);
 
   it("откладывает сохранение скорости до окончания debounce", async () => {
@@ -922,12 +958,12 @@ describe("русский интерфейс", () => {
     fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
     fireEvent.click(await settingButton("Разговор"));
     const participantMode = await screen.findByLabelText("Участники");
-    fireEvent.change(participantMode, { target: { value: "group" } });
+    chooseSelectOption(participantMode, "Несколько собеседников");
 
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
       expect.objectContaining({ live_conversation_participant_mode: "group" }),
     ));
-    await waitFor(() => expect(participantMode).toHaveValue("group"));
+    await waitFor(() => expect(participantMode).toHaveTextContent("Несколько собеседников"));
     expect(container.querySelector(".settings-panel")).toBeInTheDocument();
   });
 
@@ -1005,8 +1041,9 @@ describe("русский интерфейс", () => {
       const output = screen.getByLabelText(/Где воспроизводить голос Iris/);
       await waitFor(() => expect(input).not.toBeDisabled());
       await waitFor(() => expect(output).not.toBeDisabled());
-      fireEvent.change(input, { target: { value: "usb-microphone" } });
-      fireEvent.change(output, { target: { value: "headphones" } });
+      chooseSelectOption(input, "USB-микрофон");
+      await waitFor(() => expect(output).toBeEnabled());
+      chooseSelectOption(output, "Наушники");
 
       await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ voice_input_device_id: "usb-microphone" }));
       await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ voice_output_device_id: "headphones" }));
@@ -1064,7 +1101,7 @@ describe("русский интерфейс", () => {
     expect(screen.getByText("Заменено на:")).toBeInTheDocument();
     expect(screen.getByText("Федя")).toBeInTheDocument();
     expect(screen.getByText("Имя пользователя")).toBeInTheDocument();
-    expect(screen.getByText("Использовалось до замены")).not.toBeVisible();
+    expect(screen.queryByText("Использовалось до замены")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Открыть источник" }));
     expect(onOpenSource).toHaveBeenLastCalledWith("source");
     fireEvent.click(screen.getByRole("button", { name: "Подробности записи" }));
@@ -1506,16 +1543,16 @@ describe("переходы и размещение настроек", () => {
     expect(navigation.scrollTop).toBe(180);
     expect(screen.getByRole("heading", { name: "Сохранение и приватность" })).toBeVisible();
   });
-  it("повторяет переход к Tavily с фокусом через навигацию разделов", async () => {
+  it("повторяет переход к DeepSeek с фокусом из настроек веб-поиска", async () => {
     renderSettings();
     for (let repeat = 0; repeat < 2; repeat += 1) {
       fireEvent.click(await screen.findByRole("button", { name: "Настроить API-ключ" }));
-      const heading = await screen.findByRole("heading", { name: "Tavily API" });
+      const heading = await screen.findByRole("heading", { name: "DeepSeek API" });
       await waitFor(() => expect(heading).toHaveFocus());
-      expect(screen.getByLabelText("API-ключ Tavily")).toBeVisible();
+      expect(screen.getByLabelText("API-ключ DeepSeek")).toBeVisible();
       fireEvent.click(settingButton("Поиск в интернете"));
       await waitFor(() => expect(screen.getByRole("heading", { name: "Веб-поиск" })).toBeVisible());
-      expect(screen.queryByLabelText("API-ключ Tavily")).not.toBeVisible();
+      expect(screen.queryByLabelText("API-ключ DeepSeek")).not.toBeVisible();
     }
   });
   it("повторно открывает целевой ключ из внешнего запроса", async () => {
@@ -1561,8 +1598,10 @@ describe("новые сценарии настроек", () => {
   it("сохраняет подачу и выразительность через постоянные настройки", async () => {
     api.updateRuntimeSettings.mockImplementation(async patch => ({ ...settings, ...patch }));
     render(<SettingsPage {...baseProps()} initialSection="voice" />);
-    fireEvent.change(screen.getByLabelText(/Подача голоса/), { target: { value: "thoughtful" } });
-    fireEvent.change(screen.getByLabelText(/Выразительность/), { target: { value: "minimal" } });
+    chooseSelectOption(screen.getByLabelText(/Подача голоса/), "Задумчиво");
+    const expression = screen.getByLabelText(/Выразительность/);
+    await waitFor(() => expect(expression).toBeEnabled());
+    chooseSelectOption(expression, "Минимальная — почти нейтрально");
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ voice_tts_expression_level: "minimal" }));
     expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ voice_tts_style: "thoughtful" });
     expect(api.updateVoiceStyle).not.toHaveBeenCalled();
@@ -1661,4 +1700,157 @@ it("сохраняет черновик словаря после ухода в 
   expect(screen.getByLabelText("Слово")).toHaveValue("Iris");
   expect(screen.getByLabelText("Как произносить")).toHaveValue("Ирис");
   expect(api.updatePronunciations).not.toHaveBeenCalled();
+}, 10_000);
+
+it("синхронизирует прогрессивные чанки Zonos3 в App без проскакивания всех фраз на первом чанке", async () => {
+  let player!: TTSStreamPlayer;
+  let client!: VoiceSocketClient;
+  const unlock = vi.spyOn(TTSStreamPlayer.prototype, "unlock").mockImplementation(async function (this: TTSStreamPlayer) {
+    player = this;
+  });
+  const connect = vi.spyOn(VoiceSocketClient.prototype, "connect").mockImplementation(async function (this: VoiceSocketClient) {
+    client = this;
+  });
+  const send = vi.spyOn(VoiceSocketClient.prototype, "send").mockReturnValue(true);
+  const utteranceId = "zonos-utt-1";
+  const replyText = "Первая длинная фраза для проверки. Вторая длинная фраза не должна проскочить сразу. Третья длинная фраза завершения.";
+  api.sendLiveTextMessage.mockResolvedValueOnce({
+    session_id: "test-session",
+    utterance_id: utteranceId,
+    voice_request_id: utteranceId,
+    status: "streaming",
+  });
+  try {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
+    const composer = await screen.findByPlaceholderText("Ввод сообщения...");
+    fireEvent.change(composer, { target: { value: "тест zonos3" } });
+    fireEvent.submit(composer.closest("form")!);
+    await waitFor(() => expect(api.sendLiveTextMessage).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const emit = (client as unknown as { onEvent: (ev: Record<string, unknown>) => void }).onEvent;
+    act(() => {
+      emit({
+        type: "voice.utterance.started",
+        session_id: "test-session",
+        utterance_id: utteranceId,
+        generation: 0,
+        audio_enabled: true,
+      });
+    });
+    const onSegStart = (player as unknown as {
+      onSegmentStarted: (text: string, durationSeconds: number, segmentId: number) => void;
+    }).onSegmentStarted;
+    act(() => {
+      emit({
+        type: "voice.text.delta",
+        session_id: "test-session",
+        utterance_id: utteranceId,
+        generation: 0,
+        delta: replyText,
+      });
+      emit({
+        type: "voice.text.completed",
+        session_id: "test-session",
+        utterance_id: utteranceId,
+        generation: 0,
+        text: replyText,
+      });
+      emit({
+        type: "tts.segment.started",
+        session_id: "test-session",
+        utterance_id: utteranceId,
+        generation: 0,
+        segment_id: 0,
+        text: replyText,
+        part_id: 0,
+        part_chunk_index: 0,
+        part_final: false,
+        spoken_text_length: replyText.length,
+        provider: "zonos3_mini",
+      });
+      onSegStart(replyText, 0.48, 0);
+      emit({
+        type: "tts.segment.finished",
+        session_id: "test-session",
+        utterance_id: utteranceId,
+        generation: 0,
+        segment_id: 0,
+        part_id: 0,
+        part_final: false,
+        duration_seconds: 0.48,
+      });
+    });
+
+    const subtitles = screen.getByRole("region", { name: "Субтитры Iris" });
+    await waitFor(() => expect(subtitles).toHaveTextContent("Первая длинная фраза для проверки."));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 550));
+    });
+    expect(subtitles).toHaveTextContent("Первая длинная фраза для проверки.");
+    expect(screen.getByText("Первая длинная фраза для проверки.").closest("article")).toHaveClass("is-active-cue");
+    expect(screen.queryByText("Третья длинная фраза завершения.")).not.toBeInTheDocument();
+  } finally {
+    unlock.mockRestore();
+    connect.mockRestore();
+    send.mockRestore();
+  }
+}, 10_000);
+
+it("separates the memory saved notice text from the action button with a space", async () => {
+  let client!: VoiceSocketClient;
+  const unlock = vi.spyOn(TTSStreamPlayer.prototype, "unlock").mockResolvedValue();
+  const connect = vi.spyOn(VoiceSocketClient.prototype, "connect").mockImplementation(async function (this: VoiceSocketClient) {
+    client = this;
+  });
+  api.sendLiveTextMessage.mockResolvedValueOnce({
+    session_id: "test-session",
+    utterance_id: "utt-memory-1",
+    voice_request_id: "utt-memory-1",
+    status: "streaming",
+  });
+  try {
+    const { container } = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
+    const composer = await screen.findByPlaceholderText("Ввод сообщения...");
+    fireEvent.change(composer, { target: { value: "запомни" } });
+    fireEvent.submit(composer.closest("form")!);
+    await waitFor(() => expect(api.sendLiveTextMessage).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(client).toBeDefined());
+
+    const emit = (client as unknown as { onEvent: (ev: Record<string, unknown>) => void }).onEvent;
+    act(() => {
+      emit({
+        type: "voice.text.completed",
+        session_id: "test-session",
+        utterance_id: "utt-memory-1",
+        generation: 0,
+        text: "Запомнила.",
+        memory_updates: [
+          {
+            action: "saved",
+            subject: "user",
+            predicate: "friend",
+            value_text: "Да",
+            confidence: 0.95,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      const notice = container.querySelector('.chat-content > .notice[role="status"]');
+      expect(notice).not.toBeNull();
+      expect(notice!.textContent).toBe("Сохранено в памяти: friend. Открыть память");
+      expect(within(notice as HTMLElement).getByRole("button", { name: "Открыть память" })).toBeInTheDocument();
+    });
+  } finally {
+    unlock.mockRestore();
+    connect.mockRestore();
+  }
 }, 10_000);

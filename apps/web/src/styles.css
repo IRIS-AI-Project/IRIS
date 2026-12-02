@@ -12450,3 +12450,20 @@ button.journal-header-tokens:hover {
     padding-inline: 12px !important;
   }
 }
+
+.chat-content > .notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 16px;
+  margin-bottom: 10px;
+}
+
+.chat-content > .notice .text-button {
+  min-height: 0;
+  padding: 2px 0;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}

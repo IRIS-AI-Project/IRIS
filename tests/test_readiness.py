@@ -1,10 +1,12 @@
 import asyncio
 
+import pytest
 from fastapi.testclient import TestClient
 from types import SimpleNamespace
 
 from apps.backend import main as backend_main
 from apps.backend.app.core.config import Settings
+from apps.backend.app.runtime.settings import RuntimeSettings, RuntimeSettingsStore
 
 
 class FailingTtsService:
@@ -39,9 +41,8 @@ def test_safe_mode_skips_all_voice_model_initialization_and_finishes_readiness(m
     monkeypatch.setattr(backend_main, "LocalE5EmbeddingProvider", load_embedding)
     app = backend_main.create_app()
     with TestClient(app) as client:
-        async def settle():
-            await app.state.voice_preload_task
-        client.portal.call(settle)
+        assert client.post("/voice/preparation/start").json()["phase"] == "disabled"
+        assert app.state.voice_preparation.task is None
         readiness = client.get("/readiness").json()
         assert readiness["stt"] == "disabled" and readiness["tts"] == "disabled"
         assert readiness["vad"] == "fallback"
@@ -118,7 +119,7 @@ def test_readiness_degrades_voice_without_blocking_text(monkeypatch, tmp_path) -
 
     with TestClient(backend_main.create_app()) as client:
         async def wait_for_voice():
-            await asyncio.wait_for(asyncio.shield(client.app.state.voice_preload_task), timeout=10)
+            await asyncio.wait_for(asyncio.shield(client.app.state.voice_preparation.task), timeout=10)
         client.portal.call(wait_for_voice)
         readiness = client.get("/readiness").json()
 
@@ -150,8 +151,101 @@ def test_managed_vad_is_verified_and_becomes_ready(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr("apps.backend.app.model_manager.service.require_managed_model", verify)
     with TestClient(backend_main.create_app()) as client:
         async def wait_for_voice():
-            await asyncio.wait_for(asyncio.shield(client.app.state.voice_preload_task), timeout=10)
+            await asyncio.wait_for(asyncio.shield(client.app.state.voice_preparation.task), timeout=10)
         client.portal.call(wait_for_voice)
         readiness = client.get("/readiness").json()
     assert readiness["vad"] == "ready"
     assert "silero-vad" in verified
+
+
+@pytest.mark.parametrize("mode", ["background", "startup"])
+def test_desktop_prepares_voice_at_the_selected_time_and_stops_before_the_next_model(monkeypatch, tmp_path, mode):
+    settings = Settings(
+        _env_file=None, desktop_auth_token="desktop-test", app_data_dir=str(tmp_path),
+        sqlite_path=str(tmp_path / "data.sqlite3"), log_to_file=False, avatar_enabled=False,
+        voice_stt_provider="mock", voice_tts_provider="mock", voice_vad_provider="energy",
+    )
+    RuntimeSettingsStore(settings.app_data_path / "settings.json").save(RuntimeSettings(voice_preparation_mode=mode))
+    runtime_started = asyncio.Event()
+    release_runtime = asyncio.Event()
+    calls = []
+
+    async def hold_runtime(function, *args, **kwargs):
+        if function is backend_main.configure_torch_threads:
+            calls.append("runtime")
+            runtime_started.set()
+            await release_runtime.wait()
+            return {}
+        if getattr(function, "__name__", "") == "run_storage_migrations" and mode == "startup":
+            await asyncio.wait_for(runtime_started.wait(), timeout=5)
+        return await original_to_thread(function, *args, **kwargs)
+
+    original_to_thread = asyncio.to_thread
+    monkeypatch.setattr(backend_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(asyncio, "to_thread", hold_runtime)
+    monkeypatch.setattr(backend_main, "SmartTurnDetector", lambda *_: SimpleNamespace(ready=True))
+    monkeypatch.setattr("apps.backend.app.model_manager.service.require_managed_model", lambda *_: None)
+    app = backend_main.create_app()
+    with TestClient(app, headers={"X-NeuroAsist-Token": "desktop-test"}) as client:
+        initial = client.get("/readiness", params={"include_models": False}).json()
+        assert "models" not in initial
+        assert initial["fast_startup_enabled"]
+        assert initial["text_chat"] == "ready"
+        if mode == "background":
+            assert initial["voice_preparation"]["phase"] == "waiting"
+            assert calls == []
+        else:
+            assert initial["voice_preparation"]["phase"] == "loading"
+            assert calls == ["runtime"]
+        assert client.post("/voice/preparation/interface").json()["phase"] == "loading"
+        async def wait_for_runtime():
+            await asyncio.wait_for(runtime_started.wait(), timeout=5)
+
+        client.portal.call(wait_for_runtime)
+        assert client.post("/voice/preparation/stop").json()["phase"] == "stopping"
+
+        async def settle(release=False):
+            if release:
+                release_runtime.set()
+            await asyncio.wait_for(asyncio.shield(app.state.voice_preparation.task), timeout=5)
+
+        client.portal.call(settle, True)
+        paused = client.get("/readiness").json()["voice_preparation"]
+        assert paused["phase"] == "paused"
+        assert paused["completed"] == 1
+        assert client.post("/voice/preparation/interface").json()["phase"] == "paused"
+        assert client.post("/voice/preparation/start").json()["phase"] == "loading"
+        client.portal.call(settle)
+        assert client.get("/readiness").json()["voice_preparation"]["phase"] == "ready"
+        assert app.state.voice_reply_ready(app.state.runtime_settings.voice_tts_voice)
+        assert not app.state.voice_reply_ready("another-voice")
+        assert calls == ["runtime"]
+
+
+def test_voice_policy_is_persisted_and_only_matching_triggers_start(monkeypatch, tmp_path):
+    settings = Settings(
+        _env_file=None, app_data_dir=str(tmp_path), sqlite_path=str(tmp_path / "data.sqlite3"),
+        log_to_file=False, avatar_enabled=False, voice_stt_provider="mock",
+        voice_tts_provider="mock", voice_vad_provider="energy",
+    )
+    store = RuntimeSettingsStore(settings.app_data_path / "settings.json")
+    store.save(RuntimeSettings(voice_preparation_mode="ask"))
+    monkeypatch.setattr(backend_main, "get_settings", lambda: settings)
+    monkeypatch.setattr(backend_main, "configure_torch_threads", lambda *_: {})
+    monkeypatch.setattr(backend_main, "SmartTurnDetector", lambda *_: SimpleNamespace(ready=True))
+    monkeypatch.setattr("apps.backend.app.model_manager.service.require_managed_model", lambda *_: None)
+    with TestClient(backend_main.create_app()) as client:
+        assert client.post("/voice/preparation/interface").json()["phase"] == "waiting"
+        assert client.post("/voice/preparation/dialog").json()["phase"] == "waiting"
+        assert not client.app.state.voice_reply_ready(client.app.state.runtime_settings.voice_tts_voice)
+        response = client.patch("/settings/runtime", json={
+            "fast_startup_enabled": False, "voice_preparation_mode": "dialog",
+        })
+        assert response.status_code == 200
+        assert response.json()["fast_startup_enabled"] is False
+        assert client.get("/readiness").json()["fast_startup_enabled"] is True
+        assert client.post("/voice/preparation/interface").json()["phase"] == "waiting"
+        assert client.post("/voice/preparation/dialog").json()["phase"] in {"loading", "ready"}
+    restored = store.load(RuntimeSettings())
+    assert restored.fast_startup_enabled is False
+    assert restored.voice_preparation_mode == "dialog"

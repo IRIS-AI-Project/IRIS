@@ -15,6 +15,7 @@ from apps.backend.app.llm.models import (
     SUPPORTED_DEEPSEEK_MODELS,
     canonical_deepseek_model,
 )
+from apps.backend.app.voice.preparation import VoicePreparationMode
 
 
 _STORE_LOCKS_GUARD = Lock()
@@ -129,6 +130,8 @@ class RuntimeSettings:
     text_editor_enabled: bool = False
     text_editor_revision: int = 0
     text_editor_quick_actions: list[QuickTextAction] = field(default_factory=lambda: list(DEFAULT_QUICK_TEXT_ACTIONS))
+    fast_startup_enabled: bool = True
+    voice_preparation_mode: VoicePreparationMode = "background"
 
 
 class RuntimeSettingsStore:
@@ -188,6 +191,8 @@ class RuntimeSettingsStore:
             values["voice_tts_expression_level"] = coerce_voice_expression_level(values.get("voice_tts_expression_level", defaults.voice_tts_expression_level)).value
             if values.get("interface_locale") not in {None, "ru", "en"}:
                 values["interface_locale"] = defaults.interface_locale
+            if values.get("voice_preparation_mode") not in (None, *get_args(VoicePreparationMode)):
+                values["voice_preparation_mode"] = defaults.voice_preparation_mode
             if values.get("web_search_provider") not in {None, "deepseek", "free", "brave", "tavily", "serper"}:
                 values["web_search_provider"] = defaults.web_search_provider
             if values.get("avatar_placement") not in {None, "desktop_overlay", "in_app"}:

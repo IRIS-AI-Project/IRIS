@@ -82,12 +82,20 @@ def get_public_settings(request: Request) -> PublicSettingsResponse:
     settings = request.app.state.settings
     runtime_settings = request.app.state.runtime_settings
     tts_provider = request.app.state.voice_service.tts_provider
-    tts_metadata = dict(getattr(tts_provider, "metadata", {}))
+    active_voice = runtime_settings.voice_tts_voice or settings.voice_tts_default_voice
+    metadata_for_voice = getattr(tts_provider, "metadata_for_voice", None)
+    tts_metadata = (
+        dict(metadata_for_voice(active_voice))
+        if callable(metadata_for_voice)
+        else dict(getattr(tts_provider, "metadata", {}))
+    )
 
     return PublicSettingsResponse(
         provider="deepseek",
         model=settings.deepseek_model,
         personality=runtime_settings.personality,
+        fast_startup_enabled=runtime_settings.fast_startup_enabled,
+        voice_preparation_mode=runtime_settings.voice_preparation_mode,
         interface_locale=runtime_settings.interface_locale,
         background_conversation_notifications_enabled=runtime_settings.background_conversation_notifications_enabled,
         developer_mode_enabled=runtime_settings.developer_mode_enabled,
@@ -175,6 +183,11 @@ async def patch_runtime_settings(
     runtime_settings = replace(runtime_snapshot)
     settings = request.app.state.settings
     event_bus = request.app.state.event_bus
+
+    if payload.fast_startup_enabled is not None:
+        runtime_settings.fast_startup_enabled = payload.fast_startup_enabled
+    if payload.voice_preparation_mode is not None:
+        runtime_settings.voice_preparation_mode = payload.voice_preparation_mode
 
     if payload.personality is not None:
         if payload.personality not in AVAILABLE_PERSONALITIES:
@@ -396,8 +409,13 @@ async def patch_runtime_settings(
         request.app.state.voice_tts_style = live_runtime_settings.voice_tts_style
     if payload.voice_tts_expression_level is not None:
         request.app.state.voice_tts_expression_level = live_runtime_settings.voice_tts_expression_level
-        request.app.state.voice_service.set_tts_expression_level(live_runtime_settings.voice_tts_expression_level)
+        set_tts_expression = getattr(request.app.state.voice_service, "set_tts_expression_level", None)
+        if callable(set_tts_expression):
+            set_tts_expression(live_runtime_settings.voice_tts_expression_level)
 
+    sync_voice_preparation = getattr(request.app.state, "sync_voice_preparation", None)
+    if sync_voice_preparation is not None and changes.keys() & {"voice_preparation_mode", "voice_tts_voice"}:
+        sync_voice_preparation()
 
     # A selected output is rendered by the WebView because it can target a
     # concrete Windows device. Unity keeps decoding the same stream for lip

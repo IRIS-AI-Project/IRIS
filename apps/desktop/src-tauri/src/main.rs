@@ -64,7 +64,8 @@ const CORE_STARTUP_DELAY: Duration = Duration::from_millis(150);
 // healthy graceful shutdown while the backend is still flushing state.
 const CORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
 const CORE_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(40);
-const CLOSING_SCREEN_MIN_DURATION: Duration = Duration::from_millis(500);
+const CLOSING_SCREEN_MIN_DURATION: Duration = Duration::from_millis(160);
+const CORE_SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 // A cold Unity start loads Mono, D3D and the VRM scene before it creates the
 // player HWND. On the target machine this takes about fourteen seconds; five
 // seconds caused the desktop shell to kill a healthy player before it could
@@ -167,6 +168,7 @@ struct DesktopState {
     avatar_error: Mutex<Option<String>>,
     crash_restarts: Mutex<u8>,
     core_generation: AtomicU64,
+    closing_requested: AtomicBool,
     maintenance: Mutex<()>,
 }
 
@@ -214,6 +216,7 @@ impl DesktopState {
             avatar_error: Mutex::new(None),
             crash_restarts: Mutex::new(0),
             core_generation: AtomicU64::new(0),
+            closing_requested: AtomicBool::new(false),
             maintenance: Mutex::new(()),
         }
     }
@@ -257,7 +260,7 @@ impl DesktopState {
         if let Ok(mut runtime) = self.runtime.lock() { runtime.core_error = None; }
         let result = self.try_start_core(app);
         if let Err(error) = &result {
-            if self.runtime().core_status != "closing" {
+            if !self.closing_requested.load(Ordering::SeqCst) {
                 self.stop_core();
                 if let Ok(mut runtime) = self.runtime.lock() {
                     record_core_failure(&mut runtime, error);
@@ -269,7 +272,7 @@ impl DesktopState {
     }
 
     fn try_start_core(&self, app: &AppHandle) -> Result<(), String> {
-        if self.runtime().core_status == "closing" { return Err("Iris is closing".into()); }
+        if self.closing_requested.load(Ordering::SeqCst) { return Err("Iris is closing".into()); }
         if self
             .core
             .lock()
@@ -349,6 +352,9 @@ impl DesktopState {
         *self.core.lock().map_err(|_| "core mutex poisoned")? = Some(process);
 
         for attempt in 0..CORE_STARTUP_ATTEMPTS {
+            if self.closing_requested.load(Ordering::SeqCst) {
+                return Err("Iris is closing".into());
+            }
             if core_health_is_ready(&runtime) {
                 self.set_core_status(app, "ready");
                 self.watch_core(app.clone(), generation);
@@ -424,7 +430,9 @@ impl DesktopState {
     }
 
     fn core_watch_is_current(&self, generation: u64) -> bool {
-        self.core_generation.load(Ordering::SeqCst) == generation && self.runtime().core_status != "closing"
+        !self.closing_requested.load(Ordering::SeqCst)
+            && self.core_generation.load(Ordering::SeqCst) == generation
+            && self.runtime().core_status != "closing"
     }
 
     fn restart_core(&self, app: &AppHandle) -> Result<DesktopRuntime, String> {
@@ -440,24 +448,29 @@ impl DesktopState {
 
     fn stop_core(&self) {
         self.core_generation.fetch_add(1, Ordering::SeqCst);
+        let Some(CoreProcess::Native(mut child)) =
+            self.core.lock().ok().and_then(|mut core| core.take())
+        else {
+            return;
+        };
         let runtime = self.runtime();
-        let _ = core_shutdown_request(&runtime);
-        let child = self.core.lock().ok().and_then(|mut core| core.take());
-        if let Some(child) = child {
-            match child {
-                CoreProcess::Native(mut child) => {
-                    let deadline = Instant::now() + CORE_SHUTDOWN_TIMEOUT;
-                    while Instant::now() < deadline {
-                        if child.try_wait().ok().flatten().is_some() {
-                            return;
-                        }
-                        thread::sleep(CORE_SHUTDOWN_POLL_INTERVAL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+        let deadline = Instant::now() + CORE_SHUTDOWN_TIMEOUT;
+        let mut retry_at = Instant::now();
+        let mut acknowledged = false;
+        while Instant::now() < deadline {
+            if child.try_wait().ok().flatten().is_some() {
+                return;
             }
+            // During startup the sidecar may still be opening its database
+            // and have no listener. Try again as soon as it can accept shutdown.
+            if !acknowledged && Instant::now() >= retry_at {
+                acknowledged = core_shutdown_request(&runtime).is_ok();
+                retry_at = Instant::now() + CORE_SHUTDOWN_RETRY_INTERVAL;
+            }
+            thread::sleep(CORE_SHUTDOWN_POLL_INTERVAL);
         }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     fn avatar_executable(&self, app: &AppHandle) -> Option<PathBuf> {
@@ -1072,9 +1085,13 @@ impl DesktopState {
     }
 
     fn shutdown(&self) {
+        self.closing_requested.store(true, Ordering::SeqCst);
         // Finish stopped-core maintenance before exiting; do not orphan a restore worker.
         let _maintenance = self.maintenance.lock().ok();
-        if let Ok(mut runtime) = self.runtime.lock() { runtime.core_status = "closing".into(); }
+        if let Ok(mut runtime) = self.runtime.lock() {
+            if runtime.core_status == "closing" { return; }
+            runtime.core_status = "closing".into();
+        }
         self.stop_avatar();
         self.stop_core();
     }
@@ -1088,7 +1105,7 @@ fn start_avatar_with_retries(app: AppHandle, placement: AvatarPlacement) {
     for attempt in 0..5 {
         let outcome = {
             let Ok(_guard) = state.maintenance.lock() else { break; };
-            if state.runtime().core_status == "closing" { break; }
+            if state.closing_requested.load(Ordering::SeqCst) { break; }
             state.start_avatar(&app, placement)
         };
         match outcome {
@@ -1109,8 +1126,10 @@ fn start_avatar_with_retries(app: AppHandle, placement: AvatarPlacement) {
 }
 
 #[tauri::command]
-fn restart_core(app: AppHandle) -> Result<DesktopRuntime, String> {
-    app.state::<DesktopState>().restart_core(&app)
+async fn restart_core(app: AppHandle) -> Result<DesktopRuntime, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<DesktopState>().restart_core(&app))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn run_maintenance(app: &AppHandle, option: &str, value: &str, stop: bool) -> Result<serde_json::Value, String> {
@@ -2217,6 +2236,9 @@ mod tests {
         state.core_generation.fetch_add(1, Ordering::SeqCst);
         assert!(!state.core_watch_is_current(0));
         assert!(state.core_watch_is_current(1));
+        state.closing_requested.store(true, Ordering::SeqCst);
+        assert!(!state.core_watch_is_current(1));
+        state.closing_requested.store(false, Ordering::SeqCst);
         state.runtime.lock().unwrap().core_status = "closing".into();
         assert!(!state.core_watch_is_current(1));
     }

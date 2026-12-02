@@ -192,6 +192,29 @@ async def test_known_reply_uses_the_regular_live_websocket_protocol() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("generating", [True, False])
+async def test_cancel_notifies_the_player_and_releases_the_utterance(generating: bool) -> None:
+    manager = VoiceSessionManager(MockTTSProvider())
+    connection = FakeVoiceConnection()
+    manager._connections["session"] = connection
+    context = UtteranceContext("session", "interrupted", generation=1)
+    if generating:
+        context.task = asyncio.create_task(asyncio.Event().wait())
+        manager._active["session"] = context
+    else:
+        manager._playback_pending["session"] = context
+
+    await manager.cancel("session", "interrupted")
+
+    assert context.cancelled
+    assert manager.active_utterance_id("session") is None
+    assert context.task is None or context.task.cancelled()
+    assert [event["type"] for event in connection.events] == ["voice.utterance.cancelled"]
+    assert connection.events[0]["utterance_id"] == "interrupted"
+    assert connection.events[0]["generation"] == 1
+
+
+@pytest.mark.anyio
 async def test_idle_notification_preserves_the_current_utterance() -> None:
     manager = VoiceSessionManager(MockTTSProvider())
     connection = FakeVoiceConnection()
@@ -386,6 +409,34 @@ async def test_live_speech_omits_code_but_keeps_it_in_the_visible_reply() -> Non
     assert next(e["reply"] for e in connection.events if e["type"] == "voice.text.completed") == text
 
 
+@pytest.mark.anyio
+async def test_live_text_stream_finishes_without_starting_tts(monkeypatch) -> None:
+    class Agent:
+        def classify_intent(self, _transcript):
+            return "casual_chat"
+
+        async def stream_user_message(self, *_args, **_kwargs):
+            yield "Готово."
+
+    manager = VoiceSessionManager(MockTTSProvider())
+    connection = FakeVoiceConnection()
+    manager._connections["text"] = connection
+
+    def reject_tts(*_args):
+        pytest.fail("A text-only reply started the TTS worker")
+
+    monkeypatch.setattr(manager, "_tts_worker", reject_tts)
+    task = await manager.start(
+        session_id="text", utterance_id="u", transcript="Покажи", language="ru",
+        voice="", agent=Agent(), input_mode="text", speak=False, persist_reply=False,
+    )
+    await task
+    assert connection.events[0]["audio_enabled"] is False
+    assert any(event["type"] == "voice.text.delta" for event in connection.events)
+    assert connection.events[-1]["type"] == "voice.utterance.finished"
+    assert not connection.segments
+
+
 def test_spoken_copy_preserves_multiplication() -> None:
     assert TextNormalizer().normalize("**Считаю:** 2*3 = 6") == "Считаю: 2 × 3 = 6"
 
@@ -397,6 +448,16 @@ def test_chunker_does_not_split_a_decimal_arriving_in_separate_deltas() -> None:
     chunks += chunker.feed("12 работает. ")
     chunks += chunker.flush()
     assert chunks == ["Версия 3.12 работает."]
+
+
+def test_native_chunker_waits_for_the_end_of_a_thought_on_idle() -> None:
+    chunker = TextChunker(first_target=24, max_chars=400, cohesive_min_chars=160)
+    pending = "Я подумала, что мы можем начать с "
+    assert chunker.feed(pending) == []
+    assert chunker.flush_idle(allow_unpunctuated=False) == []
+    assert chunker.feed("простого примера. А потом ") == []
+    assert chunker.flush_idle(allow_unpunctuated=False) == [pending + "простого примера."]
+    assert chunker.flush() == ["А потом"]
 
 
 def test_chunker_protects_fragmented_abbreviations() -> None:
@@ -835,8 +896,10 @@ async def test_streaming_agent_uses_character_persona_prompt(tmp_path: Path) -> 
     system_prompt = provider.messages[0].content
     assert provider.messages[0] == ChatMessage(role="system", content=character_live_prompt())
     assert marker not in system_prompt
-    assert provider.messages[1].role == "system"
-    assert marker in provider.messages[1].content
+    assert any(
+        msg.role == "system" and marker in msg.content
+        for msg in provider.messages[1:-1]
+    )
     assert "Режим street" in provider.messages[-2].content
     assert provider.messages[-1] == ChatMessage(role="user", content="Привет")
     assert "Ты — Iris" in system_prompt

@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import gc
 import logging
 import os
 import re
@@ -75,6 +74,7 @@ from apps.backend.app.voice.audio import Pcm16Audio
 from apps.backend.app.voice.live import VoiceSessionManager
 from apps.backend.app.voice.input import SileroVadProvider, VadProvider, VoiceInputSessionManager
 from apps.backend.app.voice.runtime import configure_torch_threads
+from apps.backend.app.voice.preparation import VoicePreparation, VoicePreparationAction
 from apps.backend.app.voice.orchestrator import SpeechOrchestrator
 from apps.backend.app.agents.character.agent import CharacterAgent
 from apps.backend.app.agents.character.dialogue_style import DialogueStyleService
@@ -159,9 +159,8 @@ def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings)
     # Torch and local voice models are intentionally not touched while the
-    # ASGI application graph is being built.  The first paint only needs the
-    # text stack; voice preparation starts after migrations make that stack
-    # usable.
+    # ASGI application graph is being built. The startup voice policy starts
+    # preparation in the lifespan, alongside storage initialization.
     torch_threading: dict[str, int] | None = None
 
     if not settings.llm_api_key:
@@ -369,7 +368,9 @@ def create_app() -> FastAPI:
     if conversation_service is not None:
         conversation_service.bind_turn_coordinator(turn_coordinator)
     voice_service = VoiceService(settings)
-    voice_service.set_tts_expression_level(runtime_settings.voice_tts_expression_level)
+    set_tts_expression = getattr(voice_service, "set_tts_expression_level", None)
+    if callable(set_tts_expression):
+        set_tts_expression(runtime_settings.voice_tts_expression_level)
     available_tts_voices = voice_service.available_tts_voices()
     if runtime_settings.voice_tts_voice not in available_tts_voices:
         runtime_settings.voice_tts_voice = (
@@ -443,11 +444,12 @@ def create_app() -> FastAPI:
 
     def speak_coding_notification(session_id: str, text: str) -> NotificationSpeechDelivery | None:
         """Deliver Coding Agent notices through normal Iris live output first."""
-        if not settings.voice_tts_enabled or not text.strip():
+        active_voice = selected_voice()
+        if not settings.voice_tts_enabled or not text.strip() or not voice_reply_ready(active_voice):
             return None
         voice = voice_service.resolve_tts_voice(
             runtime_settings.voice_language,
-            runtime_settings.voice_tts_voice,
+            active_voice,
         )
         utterance_id = voice_session_manager.enqueue_reply(
             session_id=session_id,
@@ -945,7 +947,6 @@ def create_app() -> FastAPI:
     )
     tts_audio_cleanup_task: asyncio.Task[None] | None = None
     storage_maintenance_task: asyncio.Task[None] | None = None
-    voice_preload_task: asyncio.Task[None] | None = None
     avatar_start_task: asyncio.Task[None] | None = None
     reflection_worker_task: asyncio.Task[None] | None = None
     summary_worker_task: asyncio.Task[None] | None = None
@@ -1130,16 +1131,15 @@ def create_app() -> FastAPI:
         ))
         return events
 
+    safe_mode = os.getenv("NEUROASIST_SAFE_MODE") == "1"
+    preload_stt_enabled = settings.voice_preload_stt_model and not safe_mode
+    preload_tts_enabled = settings.voice_preload_tts_model and settings.voice_tts_enabled and not safe_mode
     readiness: dict[str, Any] = {
         "phase": "starting",
         "text_chat": "loading",
-        "stt": "loading" if settings.voice_preload_stt_model else "disabled",
-        "tts": (
-            "loading"
-            if settings.voice_preload_tts_model and settings.voice_tts_enabled
-            else "disabled"
-        ),
-        "vad": "fallback" if settings.voice_vad_provider == "silero" else "ready",
+        "stt": "deferred" if preload_stt_enabled else "disabled",
+        "tts": "deferred" if preload_tts_enabled else "disabled",
+        "vad": "fallback" if safe_mode or settings.voice_vad_provider == "silero" else "ready",
         "live_ready": False,
         "errors": [],
     }
@@ -1170,6 +1170,9 @@ def create_app() -> FastAPI:
             readiness["phase"] = "ready"
         else:
             readiness["phase"] = "text_ready"
+
+    def clear_readiness_error(component: str) -> None:
+        readiness["errors"] = [error for error in readiness["errors"] if not error.startswith(f"{component}:")]
 
     storage_maintenance_ready = asyncio.Event()
     app.state.storage_maintenance_ready = storage_maintenance_ready
@@ -1210,9 +1213,9 @@ def create_app() -> FastAPI:
         finally:
             storage_maintenance_ready.set()
 
-    async def preload_stt() -> None:
-        if not settings.voice_preload_stt_model:
-            return
+    async def preload_stt() -> bool:
+        clear_readiness_error("stt")
+        update_readiness("stt", "loading")
         try:
             await voice_service.preload_stt()
             update_readiness("stt", "ready")
@@ -1228,6 +1231,7 @@ def create_app() -> FastAPI:
                     **dict(getattr(voice_service.stt_provider, "metadata", {})),
                 },
             )
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1239,23 +1243,42 @@ def create_app() -> FastAPI:
                 "Voice STT preload failed; first request will retry lazy load",
                 {"provider": settings.voice_stt_provider, "model": settings.voice_stt_model},
             )
+            return False
 
-    async def preload_tts() -> None:
-        if not settings.voice_preload_tts_model or not settings.voice_tts_enabled:
-            return
-        tts_metadata = dict(getattr(voice_service.tts_provider, "metadata", {}))
-        tts_metadata.setdefault("provider", voice_service.tts_provider.name)
-        event_bus.publish(
-            "voice.tts_preloading_started",
-            "info",
-            "Voice TTS model preloading started",
-            tts_metadata,
-        )
-        preload_started = time.perf_counter()
+    def selected_voice() -> str:
+        return runtime_settings.voice_tts_voice or settings.voice_tts_default_voice
+
+    prepared_tts_voice: str | None = None
+
+    def voice_reply_ready(voice: str) -> bool:
+        return readiness["tts"] == "ready" and voice == prepared_tts_voice
+
+    app.state.voice_reply_ready = voice_reply_ready
+
+    async def preload_tts() -> bool:
+        nonlocal prepared_tts_voice
+        clear_readiness_error("tts")
+        update_readiness("tts", "loading")
+        active_tts_voice = selected_voice()
         try:
-            await voice_service.preload_tts()
+            metadata_for_voice = getattr(voice_service.tts_provider, "metadata_for_voice", None)
+            tts_metadata = (
+                dict(metadata_for_voice(active_tts_voice))
+                if callable(metadata_for_voice)
+                else dict(getattr(voice_service.tts_provider, "metadata", {}))
+            )
+            tts_metadata.setdefault("provider", voice_service.tts_provider.name)
+            event_bus.publish("voice.tts_preloading_started", "info", "Voice TTS model preloading started", tts_metadata)
+            preload_started = time.perf_counter()
+            preload_voice_fn = getattr(voice_service, "preload_tts_voice", None)
+            if callable(preload_voice_fn):
+                await preload_voice_fn(active_tts_voice)
+            else:
+                await voice_service.preload_tts()
             duration_ms = int((time.perf_counter() - preload_started) * 1000)
-            update_readiness("tts", "ready")
+            if active_tts_voice == selected_voice():
+                prepared_tts_voice = active_tts_voice
+                update_readiness("tts", "ready")
             event_bus.publish(
                 "voice.tts_preloaded",
                 "info",
@@ -1269,24 +1292,23 @@ def create_app() -> FastAPI:
                     "Voice TTS model warmed up",
                     {**tts_metadata, "duration_ms": duration_ms},
                 )
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Voice TTS preload failed", exc_info=True)
-            update_readiness("tts", "failed", f"tts: {type(exc).__name__}: {exc}")
-            failed_metadata = dict(getattr(voice_service.tts_provider, "metadata", {}))
-            failed_metadata.update({"error_type": type(exc).__name__, "error_message": str(exc)})
+            if active_tts_voice == selected_voice():
+                update_readiness("tts", "failed", f"tts: {type(exc).__name__}: {exc}")
             event_bus.publish(
                 "voice.tts_preload_failed",
                 "warning",
                 "Voice TTS preload failed; browser speech fallback remains available",
-                failed_metadata,
+                {"voice": active_tts_voice, "error_type": type(exc).__name__, "error_message": str(exc)},
             )
+            return False
 
-    async def preload_vad() -> None:
-        if settings.voice_vad_provider != "silero":
-            update_readiness("vad", "ready")
-            return
+    async def preload_vad() -> bool:
+        clear_readiness_error("vad")
         try:
             from apps.backend.app.model_manager.service import require_managed_model
             await asyncio.to_thread(require_managed_model, "silero-vad", Path(vad_model_path))
@@ -1295,6 +1317,7 @@ def create_app() -> FastAPI:
                 voice_input_session_manager.set_vad_provider(provider)
                 update_readiness("vad", "ready")
                 event_bus.publish("voice.vad_ready", "info", "Silero VAD is ready", voice_input_session_manager.vad_status)
+                return True
             else:
                 reason = provider.error or "Silero VAD is unavailable"
                 update_readiness("vad", "fallback", f"vad: {reason}")
@@ -1305,8 +1328,10 @@ def create_app() -> FastAPI:
             logger.warning("Silero VAD preload failed", exc_info=True)
             update_readiness("vad", "fallback", f"vad: {type(exc).__name__}: {exc}")
             event_bus.publish("voice.vad_fallback", "warning", "Energy VAD fallback is active", {"reason": str(exc)})
+        return False
 
-    async def preload_turn_detector() -> None:
+    async def preload_turn_detector() -> bool:
+        clear_readiness_error("smart_turn")
         try:
             from apps.backend.app.model_manager.service import require_managed_model
             await asyncio.to_thread(require_managed_model, "smart-turn-v3.2", model_manager.path_for("smart-turn-v3.2"))
@@ -1325,54 +1350,65 @@ def create_app() -> FastAPI:
                     {"error": detector.error},
                 )
                 readiness["errors"].append(f"smart_turn: {detector.error}")
+            return detector.ready
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Smart Turn preload failed", exc_info=True)
             readiness["errors"].append(f"smart_turn: {type(exc).__name__}: {exc}")
+            return False
 
-    async def preload_voice_runtime() -> None:
+    async def prepare_voice_runtime() -> bool:
         nonlocal torch_threading
-        if os.getenv("NEUROASIST_SAFE_MODE") == "1":
-            # Safe Mode must also skip Torch, VAD and Smart Turn. Disabling
-            # only STT/TTS preloads still initialized the other model runtimes.
-            update_readiness("stt", "disabled")
-            update_readiness("tts", "disabled")
-            update_readiness("vad", "fallback")
-            event_bus.publish("voice.safe_mode", "info", "Voice model preload skipped in Safe Mode", {})
-            return
-        async def configure_torch() -> None:
-            nonlocal torch_threading
-            try:
-                torch_threading = await asyncio.to_thread(
-                    configure_torch_threads,
-                    settings.voice_torch_cpu_threads,
-                    settings.voice_torch_interop_threads,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("Voice Torch threading setup failed", exc_info=True)
-                readiness["errors"].append(f"torch: {type(exc).__name__}: {exc}")
+        clear_readiness_error("torch")
+        try:
+            torch_threading = await asyncio.to_thread(
+                configure_torch_threads,
+                settings.voice_torch_cpu_threads,
+                settings.voice_torch_interop_threads,
+            )
+        except Exception as exc:
+            logger.warning("Voice Torch threading setup failed", exc_info=True)
+            readiness["errors"].append(f"torch: {type(exc).__name__}: {exc}")
+            return False
+        return True
 
-        # Configure torch threading before heavy model initialization begins.
-        await configure_torch()
-        # Light models (VAD and Turn Detector) load quickly without high CPU strain.
-        await asyncio.gather(
-            preload_vad(),
-            preload_turn_detector(),
-        )
-        # Preload heavy neural models sequentially to avoid multi-thread CPU saturation
-        # and concurrent memory allocation spikes during initial JIT/ONNX graph compilation.
-        await preload_stt()
-        await preload_tts()
-        gc.collect()
+    voice_steps = {"runtime": prepare_voice_runtime}
+    if settings.voice_vad_provider == "silero":
+        voice_steps["vad"] = preload_vad
+    voice_steps["smart_turn"] = preload_turn_detector
+    if preload_stt_enabled:
+        voice_steps["stt"] = preload_stt
+    if preload_tts_enabled:
+        voice_steps["tts"] = preload_tts
+    voice_preparation = VoicePreparation(
+        voice_steps,
+        lambda: runtime_settings.voice_preparation_mode,
+        fast_startup=runtime_settings.fast_startup_enabled,
+        disabled=safe_mode,
+        on_change=lambda: event_bus.publish("voice.preparation_changed", "info", "Voice preparation updated", {}),
+    )
+    app.state.voice_preparation = voice_preparation
+    previous_voice = selected_voice()
+
+    def sync_voice_preparation() -> None:
+        nonlocal previous_voice
+        voice = selected_voice()
+        voice_changed = voice != previous_voice
+        previous_voice = voice
+        if voice_changed and preload_tts_enabled:
+            clear_readiness_error("tts")
+            update_readiness("tts", "deferred")
+        voice_preparation.preferences_changed(voice_changed=voice_changed)
+
+    app.state.sync_voice_preparation = sync_voice_preparation
 
     async def startup() -> None:
-        nonlocal tts_audio_cleanup_task, storage_maintenance_task, voice_preload_task, avatar_start_task
+        nonlocal tts_audio_cleanup_task, storage_maintenance_task, avatar_start_task
         nonlocal summary_worker_task, semantic_sync_worker_task, memory_extraction_worker_task, reflection_worker_task, coding_worker_task
         nonlocal conversation_usage_task
 
+        voice_preparation.preferences_changed()
         try:
             if timeline_store is not None and settings.database_path.exists():
                 with sqlite3.connect(settings.database_path) as migration_connection:
@@ -1434,11 +1470,9 @@ def create_app() -> FastAPI:
             "Backend startup complete",
             {"version": app.version},
         )
-        logger.info("Backend text stack ready; voice preparation continues in background")
+        logger.info("Backend text stack ready")
 
         storage_maintenance_task = asyncio.create_task(run_storage_maintenance())
-        voice_preload_task = asyncio.create_task(preload_voice_runtime())
-        app.state.voice_preload_task = voice_preload_task
 
         async def start_avatar_after_ui() -> None:
             try:
@@ -1449,6 +1483,11 @@ def create_app() -> FastAPI:
                 logger.warning("Avatar service startup failed", exc_info=True)
 
         avatar_start_task = asyncio.create_task(start_avatar_after_ui())
+        if safe_mode:
+            event_bus.publish("voice.safe_mode", "info", "Voice model preload skipped in Safe Mode", {})
+        if not settings.desktop_auth_token:
+            # A standalone core can serve clients without the desktop startup screen.
+            voice_preparation.command("interface")
         tts_audio_cleanup_task = asyncio.create_task(cleanup_tts_audio_forever())
         if summary_worker is not None:
             summary_worker_task = asyncio.create_task(
@@ -1481,7 +1520,7 @@ def create_app() -> FastAPI:
 
     async def shutdown() -> None:
         await coding_image_preparation.close()
-        for task in (storage_maintenance_task, voice_preload_task, avatar_start_task):
+        for task in (storage_maintenance_task, voice_preparation.task, avatar_start_task):
             if task is not None and not task.done():
                 task.cancel()
                 with contextlib.suppress(BaseException):
@@ -1551,9 +1590,14 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # Same ordering contract the deprecated on_event handlers had: a failed
-        # startup propagates and shutdown does not run.
-        await startup()
+        try:
+            await startup()
+        except BaseException:
+            voice_task = voice_preparation.task
+            if voice_task is not None:
+                voice_task.cancel()
+                await asyncio.gather(voice_task, return_exceptions=True)
+            raise
         reminder_task = asyncio.create_task(reminder_service.run()) if reminder_service is not None else None
         try:
             yield
@@ -1573,8 +1617,8 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/readiness")
-    def readiness_status() -> dict[str, Any]:
-        return {
+    async def readiness_status(include_models: bool = True) -> dict[str, Any]:
+        snapshot = {
             "phase": readiness["phase"],
             "text_chat": readiness["text_chat"],
             "stt": readiness["stt"],
@@ -1582,9 +1626,18 @@ def create_app() -> FastAPI:
             "vad": readiness["vad"],
             "live_ready": readiness["live_ready"],
             "errors": list(readiness["errors"]),
-            "models": model_manager.states(),
             "api_key_configured": bool(settings.llm_api_key),
+            "fast_startup_enabled": voice_preparation.fast_startup,
+            "voice_preparation": voice_preparation.snapshot(),
         }
+        if include_models:
+            snapshot["models"] = await asyncio.to_thread(model_manager.states)
+        return snapshot
+
+    @app.post("/voice/preparation/{action}")
+    async def control_voice_preparation(action: VoicePreparationAction) -> dict[str, object]:
+        voice_preparation.command(action)
+        return voice_preparation.snapshot()
 
     app.state.settings = settings
     app.state.history = history

@@ -61,21 +61,6 @@
 .placement-top .custom-select-reveal { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
 .custom-select-reveal > .custom-select-dropdown { border-radius: 0 !important; }
 
-/* Hidden native select for accessibility & automated tests */
-.custom-select-native-hidden {
-  position: absolute !important;
-  width: 1px !important;
-  height: 1px !important;
-  padding: 0 !important;
-  margin: -1px !important;
-  overflow: hidden !important;
-  clip: rect(0, 0, 0, 0) !important;
-  white-space: nowrap !important;
-  border: 0 !important;
-  opacity: 0 !important;
-  pointer-events: none !important;
-}
-
 /* Preserve the field geometry; depth comes from the shared graphite material. */
 .custom-select-trigger {
   --field-surface: var(--surface-select-field);

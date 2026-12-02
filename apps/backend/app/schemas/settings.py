@@ -1,8 +1,11 @@
 from pydantic import BaseModel, ConfigDict, Field
 from apps.backend.app.avatar.schemas import AvatarQuality
+from apps.backend.app.voice.preparation import VoicePreparationMode
 
 
 class PublicSettingsResponse(BaseModel):
+    fast_startup_enabled: bool = True
+    voice_preparation_mode: VoicePreparationMode = "background"
     provider: str
     model: str
     personality: str
@@ -81,6 +84,8 @@ class PublicSettingsResponse(BaseModel):
 
 
 class RuntimeSettingsPatch(BaseModel):
+    fast_startup_enabled: bool | None = None
+    voice_preparation_mode: VoicePreparationMode | None = None
     model_config = ConfigDict(extra="forbid")
 
     personality: str | None = None

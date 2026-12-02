@@ -39,10 +39,12 @@ export function getStartupProgress(
     { id: "tts", label: "Голос Iris", state: state(snapshot?.tts), activity: "Подготавливаю голос Iris" },
     { id: "vad", label: "Определение речи", state: state(snapshot?.vad), activity: "Подготавливаю определение речи" },
   ];
+  const voiceInBackground = snapshot?.fast_startup_enabled === true;
   const components: StartupComponent[] = [
     { id: "core", label: "Службы Iris", state: failed ? "failed" : coreStatus === "ready" ? "ready" : "loading", activity: "Подключаю сервисы Iris" },
     { id: "text", label: "Диалог", state: state(snapshot?.text_chat), activity: "Подготавливаю диалог" },
-    ...voice,
+    ...voice.map(component => voiceInBackground && ["loading", "unknown"].includes(component.state)
+      ? { ...component, state: "deferred" as const } : component),
   ];
   if (waitingForAvatar || (avatar?.placement === "in_app" && avatar.visible)) {
     components.push({ id: "avatar", label: "3D-аватар", state: avatar?.phase === "failed" || avatar?.phase === "not_configured" ? "failed"
@@ -59,7 +61,11 @@ export function getStartupProgress(
   if (coreStatus === "ready") {
     if (stage === 1) value = 1 / 6;
     else if (stage === 2) {
-      const voiceFraction = snapshot ? voice.filter(component => isSettled(component.state)).length / voice.length : 1;
+      const preparation = snapshot?.voice_preparation;
+      const voiceFraction = voiceInBackground || !snapshot ? 1
+        : preparation && preparation.total > 0 && ["loading", "stopping"].includes(preparation.phase)
+          ? preparation.completed / preparation.total
+          : voice.filter(component => isSettled(component.state)).length / voice.length;
       value = (1 + voiceFraction) / 3;
     } else if (snapshot) value = 1;
   }
@@ -68,11 +74,14 @@ export function getStartupProgress(
   else if (coreStatus === "ready") {
     if (!snapshot && !readinessUnavailable) detail = "Проверяю готовность сервисов";
     else if (snapshot?.text_chat === "loading") detail = "Подготавливаю диалог";
+    else if (stage === 2 && snapshot?.voice_preparation?.phase === "stopping") detail = "Завершаю загрузку текущей модели";
+    else if (stage === 2 && !waitingForAvatar && snapshot?.voice_preparation?.phase === "loading") detail = "Подготавливаю голосовые сервисы";
     else if (active.length > 1) detail = active.some(component => component.id === "avatar")
       ? "Подготавливаю голос и аватар" : "Подготавливаю голосовые сервисы";
     else if (active.length === 1) detail = active[0].activity;
     else if (!snapshot) detail = "Iris запущена · сведения о сервисах недоступны";
     else if (components.some(component => component.state === "failed")) detail = "Iris готова · часть функций недоступна";
+    else if (snapshot.voice_preparation && snapshot.voice_preparation.phase !== "ready") detail = "Интерфейс Iris готов";
     else detail = "Всё готово к разговору";
   }
   return { components, settled, complete, failed, detail, value };
@@ -89,6 +98,12 @@ export function getStartupStage(
   if (coreStatus !== "ready") return 1;
   if (!readiness && !readinessUnavailable) return 1;
   if (readiness?.text_chat === "loading") return 1;
-  if (waitingForAvatar || (readiness && [readiness.stt, readiness.tts, readiness.vad].includes("loading"))) return 2;
+  if (waitingForAvatar) return 2;
+  if (readiness && !readiness.fast_startup_enabled) {
+    const voiceLoading = readiness.voice_preparation
+      ? ["loading", "stopping"].includes(readiness.voice_preparation.phase) && readiness.voice_preparation.mode === "startup"
+      : [readiness.stt, readiness.tts, readiness.vad].includes("loading");
+    if (voiceLoading) return 2;
+  }
   return 3;
 }

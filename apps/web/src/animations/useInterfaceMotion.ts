@@ -8,18 +8,21 @@ export function useInterfaceMotion(ref: RefObject<HTMLElement | null>, view: str
   const positions = useRef(new Map<string, number>());
   useLayoutEffect(() => {
     const root = ref.current;
+    if (root && ready) return installSmoothWheel(root.ownerDocument.body);
+  }, [ref, ready]);
+  useLayoutEffect(() => {
+    const root = ref.current;
     if (!root || !ready) return;
     const workspace = root.querySelector<HTMLElement>(".workspace");
     if (workspace) workspace.scrollTop = positions.current.get(view) ?? 0;
     const remember = () => { if (workspace) positions.current.set(view, workspace.scrollTop); };
     workspace?.addEventListener("scroll", remember, { passive: true });
     const entry = workspace ? animatePageEnter(workspace) : null;
-    const stopScroll = installSmoothWheel(root.ownerDocument.body);
     const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
     const preference = () => { if (media?.matches) entry?.complete(); };
     media?.addEventListener("change", preference);
     return () => {
-      entry?.revert(); stopScroll();
+      entry?.revert();
       workspace?.removeEventListener("scroll", remember);
       media?.removeEventListener("change", preference);
     };

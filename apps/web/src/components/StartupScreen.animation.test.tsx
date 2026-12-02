@@ -43,6 +43,15 @@ function paintFrame() {
 }
 
 describe("startup completion choreography", () => {
+  it("keeps all petals moving while native shutdown is pending", () => {
+    const { unmount } = render(<StartupScreen status="closing" />);
+    const loops = motion.create.mock.calls.flatMap(([options], index) =>
+      options?.loop ? [motion.create.mock.results[index].value] : []);
+    expect(loops).toHaveLength(3);
+    unmount();
+    loops.forEach(loop => expect(loop.cancel).toHaveBeenCalledOnce());
+  });
+
   it.each([false, true])("plays the finale before mounting the interface even if ready on first render (reduced=%s)", (reduced) => {
     motion.reduced.mockReturnValue(reduced);
     const target = createRef<HTMLDivElement>();
@@ -59,6 +68,7 @@ describe("startup completion choreography", () => {
     act(() => finale.complete());
     expect(onReveal).toHaveBeenCalledOnce();
     expect(container.querySelector(".startup-screen")?.getAttribute("data-phase")).toBe("preparing");
+    if (!reduced) expect(motion.create.mock.calls.filter(([options]) => options?.loop)).toHaveLength(5);
     paintFrame();
     expect(nextCompletedTimeline()).toBe(finale);
     target.current = document.createElement("div");

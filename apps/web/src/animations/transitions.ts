@@ -47,7 +47,7 @@ export function animateStaggerCards(
   if (!root) return null;
   cardMotions.get(root)?.revert();
   cardMotions.delete(root);
-  if (root.closest("[hidden]") || !root.getClientRects().length) return null;
+  if (root.closest("[hidden]") || enteringAncestor(root) || !root.getClientRects().length) return null;
   const targets: HTMLElement[] = [];
   for (const element of root.querySelectorAll<HTMLElement>(itemSelector)) {
     if (element.closest("[hidden]") || revealedCards.has(element)) continue;
@@ -57,7 +57,6 @@ export function animateStaggerCards(
   }
   if (!targets.length) return null;
   targets.forEach(element => revealedCards.add(element));
-  if (enteringAncestor(root)) return null;
   const reduced = prefersReducedMotion();
   const motion = animate(targets, {
     opacity: [.5, 1],

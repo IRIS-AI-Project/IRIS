@@ -205,6 +205,9 @@ async def websocket_voice_input(websocket: WebSocket, session_id: str, version: 
                     raise ValueError("voice input protocol v3 is required")
                 if "mode" in payload:
                     raise ValueError("voice.input.start no longer accepts mode")
+                preparation = getattr(websocket.app.state, "voice_preparation", None)
+                if preparation is not None:
+                    preparation.command("dialog")
                 await manager.start(
                     session_id,
                     sample_rate=int(payload.get("sample_rate", 16000)),

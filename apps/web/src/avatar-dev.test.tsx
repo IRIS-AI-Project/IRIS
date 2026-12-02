@@ -43,7 +43,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { fireEvent } from "@testing-library/react";
-import { SettingsPage } from "./App";
+import { SettingsPage } from "./settings/SettingsPage";
 import { openQaStudioWindow, closeQaStudioWindow } from "./desktop";
 
 describe("AvatarDevStudioStandalonePage", () => {

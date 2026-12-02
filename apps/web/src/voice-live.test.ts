@@ -353,6 +353,87 @@ describe("TTSStreamPlayer", () => {
     await pending;
     expect(decoded).not.toHaveBeenCalled();
   });
+
+  it("gives native ZONOS3 streams a small buffer with a capped wait", async () => {
+    vi.useFakeTimers();
+    const player = new TTSStreamPlayer(vi.fn(), vi.fn(), vi.fn(), {
+      prebufferSegments: 3,
+      prebufferMs: 700,
+    });
+    player.begin("utterance-native");
+    const first = player.enqueue("utterance-native", 0, audio(), {
+      provider: "zonos3",
+      stream_mode: "native",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const context = FakeAudioContext.instance;
+    context.deferred[0].resolve(buffer(0.25));
+    await first;
+    vi.advanceTimersByTime(119);
+    expect(context.createBufferSource).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(context.createBufferSource).toHaveBeenCalledTimes(1);
+    expect(context.sources[0].start.mock.calls[0][0]).toBeCloseTo(1.03);
+  });
+
+  it("starts native audio early when the next block arrives and flushes short replies on completion", async () => {
+    vi.useFakeTimers();
+    const player = new TTSStreamPlayer(vi.fn(), vi.fn(), vi.fn());
+    player.begin("long");
+    const options = { stream_mode: "native" as const };
+    const first = player.enqueue("long", 0, audio(), options);
+    await vi.advanceTimersByTimeAsync(0);
+    const context = FakeAudioContext.instance;
+    context.deferred[0].resolve(buffer(0.45));
+    await first;
+    expect(context.createBufferSource).not.toHaveBeenCalled();
+
+    const second = player.enqueue("long", 1, audio(), options);
+    await vi.advanceTimersByTimeAsync(0);
+    context.deferred[1].resolve(buffer(0.5));
+    await second;
+    expect(context.sources[1].start.mock.calls[0][0]).toBeCloseTo(1.48);
+
+    player.begin("short");
+    const only = player.enqueue("short", 0, audio(), options);
+    await vi.advanceTimersByTimeAsync(0);
+    context.deferred[2].resolve(buffer(0.45));
+    await only;
+    expect(context.createBufferSource).toHaveBeenCalledTimes(2);
+    player.finish("short");
+    expect(context.createBufferSource).toHaveBeenCalledTimes(3);
+  });
+
+  it("schedules subsequent streaming chunks seamlessly at scheduledUntil without leadMs micro-gaps", async () => {
+    vi.useFakeTimers();
+    const player = new TTSStreamPlayer(vi.fn(), vi.fn(), vi.fn(), {
+      startLeadMs: 30,
+    });
+    player.begin("utterance-gapless");
+    const first = player.enqueue("utterance-gapless", 0, audio(), {
+      provider: "zonos3",
+      stream_mode: "native",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const context = FakeAudioContext.instance;
+    context.deferred[0].resolve(buffer(0.5));
+    await first;
+    vi.advanceTimersByTime(120);
+    // First chunk starts at currentTime(1.0) + 0.03 = 1.03, ending at 1.53
+    expect(context.sources[0].start.mock.calls[0][0]).toBeCloseTo(1.03);
+
+    // Next chunk decodes just 15ms before previous finishes: 1.53 - 1.515 = 15ms < startLeadMs(30ms)
+    context.currentTime = 1.515;
+    const second = player.enqueue("utterance-gapless", 1, audio(), {
+      provider: "zonos3",
+      stream_mode: "native",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    context.deferred[1].resolve(buffer(0.9));
+    await second;
+    // Must chain directly at scheduledUntil (1.53), never 1.515 + 0.03 = 1.545!
+    expect(context.sources[1].start.mock.calls[0][0]).toBeCloseTo(1.53);
+  });
 });
 
 afterEach(() => {

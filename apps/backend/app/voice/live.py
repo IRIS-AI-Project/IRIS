@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import contextvars
 import io
 import logging
 import re
@@ -10,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from apps.backend.app.agents.character.agent import CharacterAgent
 from apps.backend.app.agents.character.protocol import metadata_frame
@@ -75,6 +76,7 @@ class UtteranceContext:
     voice_style: VoiceStyle = VoiceStyle.AUTO
     base_pace: SpeechPace = SpeechPace.NORMAL
     playback_rate: float = 1.0
+    voice: str = ""
     started_at: float = field(default_factory=time.perf_counter)
     tracks_end_of_speech: bool = False
     avatar_segment_texts: dict[int, str] = field(default_factory=dict)
@@ -152,6 +154,97 @@ class VoiceSessionManager:
         self._event_publisher = event_publisher
         self._character_state_service = character_state_service
         self._text_completed_handler: TextCompletedHandler | None = None
+
+    def _provider_name_for_voice(self, voice: str | None = None) -> str:
+        meta_reader = getattr(self._tts_provider, "metadata_for_voice", None)
+        if callable(meta_reader):
+            meta = meta_reader(voice)
+            if isinstance(meta, dict) and meta.get("provider"):
+                return str(meta["provider"])
+        resolver = getattr(self._tts_provider, "provider_for_voice", None)
+        provider = resolver(voice) if callable(resolver) else self._tts_provider
+        return getattr(
+            provider,
+            "name",
+            provider.__class__.__name__.removesuffix("Provider").lower(),
+        )
+
+    def _sample_rate_for_voice(self, voice: str | None = None) -> int:
+        reader = getattr(self._tts_provider, "sample_rate_for_voice", None)
+        if callable(reader):
+            return int(reader(voice))
+        resolver = getattr(self._tts_provider, "provider_for_voice", None)
+        provider = resolver(voice) if callable(resolver) else self._tts_provider
+        return int(getattr(provider, "sample_rate", 24000))
+
+    def _live_streaming_profile_for_voice(self, voice: str | None = None) -> dict[str, Any] | None:
+        checker = getattr(self._tts_provider, "supports_native_streaming", None)
+        if not (callable(checker) and checker(voice)):
+            return None
+        profile_reader = getattr(self._tts_provider, "live_streaming_profile", None)
+        profile = profile_reader(voice) if callable(profile_reader) else None
+        return dict(profile) if isinstance(profile, dict) else {"native_streaming": True}
+
+    def _make_live_chunker(self, profile: dict[str, Any] | None) -> TextChunker:
+        if not profile:
+            return TextChunker(**self._chunker_options)
+        return TextChunker(
+            first_target=int(profile.get("first_segment_chars", 180)),
+            next_target=int(profile.get("next_segment_chars", 240)),
+            max_chars=int(profile.get("max_segment_chars", 320)),
+            max_words=int(profile.get("max_segment_words", 52)),
+            cohesive_min_chars=int(profile.get("cohesive_min_chars", 110)),
+            first_cohesive_min_chars=profile.get("first_cohesive_min_chars"),
+        )
+
+    def _build_spoken_segment(
+        self,
+        text: str,
+        *,
+        sequence: int,
+        context: UtteranceContext,
+        directive: VoiceDirective | None,
+        forced_clause_split: bool,
+        profile: dict[str, Any] | None,
+        fallback_emotion: str | None = None,
+        fallback_intensity: float | None = None,
+    ) -> SpeechSegment:
+        segment = make_speech_segment(
+            text,
+            sequence=sequence,
+            base_pace=context.base_pace,
+            directive=directive,
+            forced_clause_split=forced_clause_split,
+        )
+        effective_emotion = segment.emotion or fallback_emotion
+        effective_intensity = (
+            segment.emotion_intensity if segment.emotion_intensity is not None else fallback_intensity
+        )
+        if profile and profile.get("preserve_uniform_tempo", True):
+            return SpeechSegment(
+                text=segment.text,
+                pace=SpeechPace.NORMAL,
+                tempo=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, context.playback_rate)),
+                emphasis=SpeechEmphasis.NONE,
+                pause_before_ms=segment.pause_before_ms,
+                pause_after_ms=segment.pause_after_ms,
+                sequence=segment.sequence,
+                motion_gesture=segment.motion_gesture,
+                emotion=effective_emotion,
+                emotion_intensity=effective_intensity,
+            )
+        return SpeechSegment(
+            text=segment.text,
+            pace=segment.pace,
+            tempo=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, segment.tempo * context.playback_rate)),
+            emphasis=segment.emphasis,
+            pause_before_ms=segment.pause_before_ms,
+            pause_after_ms=segment.pause_after_ms,
+            sequence=segment.sequence,
+            motion_gesture=segment.motion_gesture,
+            emotion=effective_emotion,
+            emotion_intensity=effective_intensity,
+        )
 
     def bind_avatar_service(self, avatar_service) -> None:
         self._avatar_service = avatar_service
@@ -379,6 +472,7 @@ class VoiceSessionManager:
         owner_is_current: Callable[[], bool] | None = None,
         response_mode: str = "normal",
         room_context: str | None = None,
+        speak: bool = True,
     ) -> asyncio.Task[None]:
         if owner_is_current is not None and not owner_is_current():
             raise asyncio.CancelledError
@@ -400,6 +494,7 @@ class VoiceSessionManager:
             voice_style=coerce_voice_style(style_override),
             base_pace=self._pace_for_style(style_override),
             playback_rate=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, float(playback_rate))),
+            voice=voice,
             started_at=pipeline_started_at or time.perf_counter(),
             tracks_end_of_speech=pipeline_started_at is not None,
             owner_is_current=owner_is_current,
@@ -415,7 +510,7 @@ class VoiceSessionManager:
             self._run(
                 context, transcript, language, voice, agent, input_mode, source_message, state_context, presentation_cue,
                 persist_reply, on_assistant_completed, on_assistant_interrupted,
-                raw_transcript, transcript_corrections, response_mode, room_context,
+                raw_transcript, transcript_corrections, response_mode, room_context, speak,
             ),
             name=f"voice-{utterance_id}",
         )
@@ -467,6 +562,7 @@ class VoiceSessionManager:
             voice_style=coerce_voice_style(style_override),
             base_pace=self._pace_for_style(style_override),
             playback_rate=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, float(playback_rate))),
+            voice=voice,
         )
         if only_if_idle:
             self._active[session_id] = context
@@ -491,18 +587,22 @@ class VoiceSessionManager:
             if tracked.session_id == session_id and (utterance_id is None or tracked_id == utterance_id):
                 tracked.latency_trace.finish("cancelled")
                 self._latency_contexts.pop(tracked_id, None)
-        context = self._active.get(session_id)
-        if context is None or (utterance_id and context.utterance_id != utterance_id):
+        context = self._active.get(session_id) or self._playback_pending.get(session_id)
+        if context is None or context.cancelled or (utterance_id and context.utterance_id != utterance_id):
             return
         context.cancelled = True
         self._avatar_playback.pop(context.utterance_id, None)
         if notify:
-            await self._send(context, "voice.utterance.cancelled")
+            connection = self._connections.get(session_id)
+            if connection is not None:
+                # The normal send guard blocks audio from a cancelled context.
+                with contextlib.suppress(WebSocketDisconnect, OSError, RuntimeError):
+                    await connection.json({**self._event(context), "type": "voice.utterance.cancelled"})
             if self._avatar_service is not None:
                 await self._avatar_service.stop(
                     session_id=session_id, utterance_id=context.utterance_id
                 )
-        if context.task and context.task is not asyncio.current_task():
+        if context.task and not context.task.done() and context.task is not asyncio.current_task():
             context.task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await context.task
@@ -590,38 +690,38 @@ class VoiceSessionManager:
             # from appearing twice in the chat when Events and WebSocket race.
             await self._send(context, "voice.text.delta", delta=reply)
             normalizer = TextNormalizer()
-            chunker = TextChunker(**self._chunker_options)
+            streaming_profile = self._live_streaming_profile_for_voice(voice)
+            chunker = self._make_live_chunker(streaming_profile)
             sequence = 0
             for raw_segment in [*chunker.feed(normalizer.normalize(reply, preserve_newlines=True)), *chunker.flush()]:
                 text = normalizer.normalize(raw_segment)
                 if not text:
                     continue
-                segment = make_speech_segment(
+                segment = self._build_spoken_segment(
                     text,
                     sequence=sequence,
-                    base_pace=context.base_pace,
+                    context=context,
                     directive=VoiceDirective(
                         gesture=directive.gesture if sequence == 0 else "none",
                         emotion=directive.emotion.value,
                         emotion_intensity=directive.intensity,
                     ),
                     forced_clause_split=text.rstrip().endswith((",", ";", ":")),
+                    profile=streaming_profile,
                 )
-                segment = SpeechSegment(
-                    text=segment.text,
-                    pace=segment.pace,
-                    tempo=max(
-                        MIN_SPEECH_TEMPO,
-                        min(MAX_SPEECH_TEMPO, segment.tempo * context.playback_rate),
-                    ),
-                    emphasis=segment.emphasis,
-                    pause_before_ms=segment.pause_before_ms,
-                    pause_after_ms=segment.pause_after_ms,
-                    sequence=segment.sequence,
-                    motion_gesture=directive.gesture if sequence == 0 and directive.gesture != "auto" else segment.motion_gesture,
-                    emotion=directive.emotion.value,
-                    emotion_intensity=directive.intensity,
-                )
+                if sequence == 0 and directive.gesture != "auto":
+                    segment = SpeechSegment(
+                        text=segment.text,
+                        pace=segment.pace,
+                        tempo=segment.tempo,
+                        emphasis=segment.emphasis,
+                        pause_before_ms=segment.pause_before_ms,
+                        pause_after_ms=segment.pause_after_ms,
+                        sequence=segment.sequence,
+                        motion_gesture=directive.gesture,
+                        emotion=directive.emotion.value,
+                        emotion_intensity=directive.intensity,
+                    )
                 if sequence == 0:
                     self._publish_latency(
                         context,
@@ -631,7 +731,12 @@ class VoiceSessionManager:
                         ),
                         text_length=len(segment.text),
                     )
-                await self._enqueue_tts_segment(queue, worker, segment)
+                await self._enqueue_tts_segment(
+                    queue,
+                    worker,
+                    segment,
+                    streaming_profile=streaming_profile,
+                )
                 sequence += 1
             await self._send(
                 context,
@@ -691,15 +796,19 @@ class VoiceSessionManager:
         transcript_corrections: tuple[dict[str, object], ...],
         response_mode: str = "normal",
         room_context: str | None = None,
+        speak: bool = True,
     ) -> None:
         started = time.perf_counter()
         queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue(self._queue_size)
-        worker = asyncio.create_task(self._tts_worker(context, queue, language, voice))
+        worker = asyncio.create_task(self._tts_worker(context, queue, language, voice)) if speak else None
         reply_parts: list[str] = []
-        chunker = TextChunker(**self._chunker_options)
+        streaming_profile = self._live_streaming_profile_for_voice(voice) if speak else None
+        chunker = self._make_live_chunker(streaming_profile)
         normalizer = TextNormalizer()
         code_filter = FencedCodeFilter()
         pending: asyncio.Task | None = None
+        stream: Any = None
+        stream_context: contextvars.Context | None = None
         first_delta_seen = False
         directive_parser = LiveDirectiveParser(user_text=transcript)
         voice_directive_parser = LiveVoiceDirectiveParser()
@@ -760,14 +869,23 @@ class VoiceSessionManager:
             if self._avatar_service is not None:
                 if not self._is_active(context):
                     raise asyncio.CancelledError
-                await self._avatar_service.stream_metadata(
-                    session_id=context.session_id,
-                    utterance_id=context.utterance_id,
-                    emotion=directive.emotion.value,
-                    gesture=directive.gesture,
-                    gesture_intensity=directive.intensity,
-                    intensity=directive.intensity,
-                )
+                if speak:
+                    await self._avatar_service.stream_metadata(
+                        session_id=context.session_id,
+                        utterance_id=context.utterance_id,
+                        emotion=directive.emotion.value,
+                        gesture=directive.gesture,
+                        gesture_intensity=directive.intensity,
+                        intensity=directive.intensity,
+                    )
+                else:
+                    await self._avatar_service.set_emotion(
+                        session_id=context.session_id, emotion=directive.emotion.value, intensity=directive.intensity,
+                    )
+                    if directive.gesture not in {"none", "auto"}:
+                        await self._avatar_service.gesture(
+                            session_id=context.session_id, gesture=directive.gesture, intensity=directive.intensity,
+                        )
                 if not self._is_active(context):
                     await self._avatar_service.stop(
                         session_id=context.session_id,
@@ -786,31 +904,35 @@ class VoiceSessionManager:
 
         async def enqueue_spoken_segment(raw_segment: str) -> None:
             nonlocal pending_voice_directive, speech_sequence
+            if worker is None:
+                return
             segment_text = normalizer.normalize(raw_segment)
             if not segment_text:
                 return
-            segment = make_speech_segment(
+            paragraph_pause = "\n\n" in raw_segment
+            segment = self._build_spoken_segment(
                 segment_text,
                 sequence=speech_sequence,
-                base_pace=context.base_pace,
+                context=context,
                 directive=pending_voice_directive,
                 forced_clause_split=segment_text.rstrip().endswith((",", ";", ":")),
+                profile=streaming_profile,
+                fallback_emotion=active_emotion,
+                fallback_intensity=active_emotion_intensity,
             )
-            paragraph_pause = max(180, segment.pause_after_ms) if "\n\n" in raw_segment else segment.pause_after_ms
-            effective_emotion = segment.emotion or active_emotion
-            effective_intensity = segment.emotion_intensity if segment.emotion_intensity is not None else active_emotion_intensity
-            segment = SpeechSegment(
-                text=segment.text,
-                pace=segment.pace,
-                tempo=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, segment.tempo * context.playback_rate)),
-                emphasis=segment.emphasis,
-                pause_before_ms=segment.pause_before_ms,
-                pause_after_ms=paragraph_pause,
-                sequence=segment.sequence,
-                motion_gesture=segment.motion_gesture,
-                emotion=effective_emotion,
-                emotion_intensity=effective_intensity,
-            )
+            if paragraph_pause:
+                segment = SpeechSegment(
+                    text=segment.text,
+                    pace=segment.pace,
+                    tempo=segment.tempo,
+                    emphasis=segment.emphasis,
+                    pause_before_ms=segment.pause_before_ms,
+                    pause_after_ms=max(180, segment.pause_after_ms),
+                    sequence=segment.sequence,
+                    motion_gesture=segment.motion_gesture,
+                    emotion=segment.emotion,
+                    emotion_intensity=segment.emotion_intensity,
+                )
             if speech_sequence == 0:
                 self._publish_latency(
                     context,
@@ -822,7 +944,12 @@ class VoiceSessionManager:
                 )
             pending_voice_directive = None
             speech_sequence += 1
-            await self._enqueue_tts_segment(queue, worker, segment)
+            await self._enqueue_tts_segment(
+                queue,
+                worker,
+                segment,
+                streaming_profile=streaming_profile,
+            )
 
         async def consume_spoken(parts: list[str]) -> None:
             nonlocal pending_voice_directive
@@ -831,7 +958,8 @@ class VoiceSessionManager:
                     continue
                 for item in voice_directive_parser.feed(spoken):
                     if isinstance(item, VoiceDirective):
-                        if chunker.has_pending_text:
+                        min_directive_flush = int(streaming_profile.get("cohesive_min_chars", 110)) if streaming_profile else 0
+                        if chunker.has_pending_text and (not streaming_profile or chunker.pending_text_length >= min_directive_flush):
                             for raw_segment in chunker.flush():
                                 await enqueue_spoken_segment(raw_segment)
                         pending_voice_directive = item
@@ -852,9 +980,9 @@ class VoiceSessionManager:
                         await enqueue_spoken_segment(raw_segment)
 
         try:
-            await self._send(context, "voice.utterance.started")
+            await self._send(context, "voice.utterance.started", audio_enabled=speak)
             intent = agent.classify_intent(transcript)
-            if self._avatar_service is not None:
+            if self._avatar_service is not None and speak:
                 if not self._is_active(context):
                     raise asyncio.CancelledError
                 # Avatar startup is independent of LLM preparation. Keep the
@@ -891,24 +1019,29 @@ class VoiceSessionManager:
                     raw_user_text=raw_transcript,
                     voice_corrections=transcript_corrections,
                 )
+            stream_context = contextvars.copy_context()
             iterator = stream.__aiter__()
-            pending = asyncio.create_task(anext(iterator))
+            pending = asyncio.create_task(anext(iterator), context=stream_context)
             while True:
                 if not self._is_active(context):
                     raise asyncio.CancelledError
-                idle_timeout = (
-                    self._next_idle_flush_seconds
-                    if chunker.emitted
-                    else self._first_idle_flush_seconds
-                )
-                done, _ = await asyncio.wait({pending}, timeout=idle_timeout)
+                if streaming_profile is not None:
+                    idle_timeout = max(0.5, float(streaming_profile.get("idle_flush_ms", 2500)) / 1000.0)
+                else:
+                    idle_timeout = (
+                        self._next_idle_flush_seconds
+                        if chunker.emitted
+                        else self._first_idle_flush_seconds
+                    )
+                done, _ = await asyncio.wait({pending}, timeout=idle_timeout if speak else None)
                 if not done:
-                    for raw_segment in chunker.flush_idle():
+                    for raw_segment in chunker.flush_idle(allow_unpunctuated=streaming_profile is None):
                         await enqueue_spoken_segment(raw_segment)
                     continue
                 try:
                     delta = pending.result()
                 except StopAsyncIteration:
+                    pending = None
                     break
                 if not self._is_active(context):
                     raise asyncio.CancelledError
@@ -926,14 +1059,15 @@ class VoiceSessionManager:
                 if directive is not None:
                     await apply_directive(directive)
                 await consume_spoken(spoken)
-                pending = asyncio.create_task(anext(iterator))
+                pending = asyncio.create_task(anext(iterator), context=stream_context)
             directive, spoken = directive_parser.finish()
             if directive is not None:
                 await apply_directive(directive)
             await consume_spoken(spoken)
             for item in voice_directive_parser.finish():
                 if isinstance(item, VoiceDirective):
-                    if chunker.has_pending_text:
+                    min_directive_flush = int(streaming_profile.get("cohesive_min_chars", 110)) if streaming_profile else 0
+                    if chunker.has_pending_text and (not streaming_profile or chunker.pending_text_length >= min_directive_flush):
                         for raw_segment in chunker.flush():
                             await enqueue_spoken_segment(raw_segment)
                     pending_voice_directive = item
@@ -987,10 +1121,11 @@ class VoiceSessionManager:
                 usage=tokens_usage,
             )
             context.text_completed = True
-            await self._enqueue(queue, worker, None)
-            await worker
+            if worker is not None:
+                await self._enqueue(queue, worker, None)
+                await worker
             await self._send(context, "voice.utterance.finished")
-            if self._avatar_service is not None and self._is_active(context):
+            if speak and self._avatar_service is not None and self._is_active(context):
                 await self._avatar_service.stream_end(
                     session_id=context.session_id, utterance_id=context.utterance_id
                 )
@@ -1003,9 +1138,10 @@ class VoiceSessionManager:
                 avatar_start_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await avatar_start_task
-            worker.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await worker
+            if worker is not None:
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
             raise
         except Exception as exc:
             if on_assistant_interrupted is not None:
@@ -1013,20 +1149,30 @@ class VoiceSessionManager:
             if avatar_start_task is not None:
                 with contextlib.suppress(Exception):
                     await avatar_start_task
-            worker.cancel()
-            # The original failure may have come from the worker itself.  Do
-            # not let awaiting that already-failed task replace the controlled
-            # voice.error below, otherwise the client stays in "typing".
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await worker
-            tts_failed = worker.done() and not worker.cancelled() and worker.exception() is not None
+            tts_failed = False
+            if worker is not None:
+                worker.cancel()
+                # Preserve the controlled error event when the worker already failed.
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await worker
+                tts_failed = not worker.cancelled() and worker.exception() is not None
             if context.latency_trace is not None:
                 context.latency_trace.finish("error", error_type=type(exc).__name__)
             code = "provider_unavailable" if context.text_completed or tts_failed else "llm_error"
             await self._send(context, "voice.error", code=code, message=str(exc))
         finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
+            if pending is not None:
+                if not pending.done():
+                    pending.cancel()
+                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                    await pending
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    if stream_context is not None:
+                        await asyncio.create_task(aclose(), context=stream_context)
+                    else:
+                        await aclose()
             if self._active.get(context.session_id) is context:
                 self._active.pop(context.session_id, None)
 
@@ -1036,10 +1182,16 @@ class VoiceSessionManager:
         emit_job_index = 0
         input_finished = False
         jobs: dict[int, TTSJob] = {}
+        profile = self._live_streaming_profile_for_voice(voice)
+        job_concurrency = (
+            max(1, min(self._tts_concurrency, int(profile.get("tts_concurrency", 1))))
+            if profile is not None
+            else self._tts_concurrency
+        )
 
         async def fill_jobs(*, block: bool = False) -> None:
             nonlocal input_finished, next_job_index
-            while not input_finished and len(jobs) < self._tts_concurrency:
+            while not input_finished and len(jobs) < job_concurrency:
                 if block:
                     segment = await queue.get()
                     block = False
@@ -1130,7 +1282,7 @@ class VoiceSessionManager:
         self,
         context: UtteranceContext,
         segment_id: int,
-        part: tuple[SpeechSegment, bytes, str, float, int, int],
+        part: tuple[Any, ...],
         *,
         queue_depth: int,
         synth_ms: int,
@@ -1143,7 +1295,10 @@ class VoiceSessionManager:
             or active_context is not context
         ):
             raise asyncio.CancelledError
-        if len(part) == 5:
+        part_meta: dict[str, Any] | None = None
+        if len(part) >= 7:
+            part_text, audio, audio_format, duration, attempts, tempo_processing_ms, part_meta = part[:7]
+        elif len(part) == 5:
             part_text, audio, audio_format, duration, attempts = part
             tempo_processing_ms = 0
         else:
@@ -1152,7 +1307,11 @@ class VoiceSessionManager:
             part_text = make_speech_segment(part_text, sequence=segment_id)
         context.avatar_segment_texts[segment_id] = part_text.text
         self._avatar_playback[context.utterance_id] = context
-        base = self._event(context, segment_id=segment_id, format=audio_format)
+        resolved_voice = context.voice or None
+        provider_name = self._provider_name_for_voice(resolved_voice)
+        sample_rate = self._sample_rate_for_voice(resolved_voice)
+        streaming_profile = self._live_streaming_profile_for_voice(resolved_voice)
+        base = self._event(context, segment_id=segment_id, format=audio_format, sample_rate=sample_rate)
         started = {
             **base,
             "type": "tts.segment.started",
@@ -1165,11 +1324,9 @@ class VoiceSessionManager:
             "tempo": part_text.tempo,
             "emphasis": part_text.emphasis.value,
             "pause_after_ms": part_text.pause_after_ms,
-            "provider": getattr(
-                self._tts_provider,
-                "name",
-                self._tts_provider.__class__.__name__.removesuffix("Provider").lower(),
-            ),
+            "provider": provider_name,
+            **({"stream_mode": "native"} if streaming_profile is not None else {}),
+            **(part_meta if isinstance(part_meta, dict) else {}),
             "tempo_processing_ms": tempo_processing_ms,
         }
         finished = {
@@ -1178,6 +1335,14 @@ class VoiceSessionManager:
             "audio_bytes": len(audio),
             "duration_seconds": duration,
             "synth_ms": synth_ms,
+            **(
+                {
+                    "part_id": part_meta["part_id"],
+                    "part_final": part_meta["part_final"],
+                }
+                if isinstance(part_meta, dict) and "part_id" in part_meta
+                else {}
+            ),
         }
         sent_started = time.perf_counter()
         if segment_id == 0 and context.tracks_end_of_speech:
@@ -1200,7 +1365,7 @@ class VoiceSessionManager:
                     sequence=segment_id,
                     audio=audio,
                     duration_seconds=duration,
-                    sample_rate=getattr(self._tts_provider, "sample_rate", 24000),
+                    sample_rate=sample_rate,
                     is_final=False,
                     motion=StreamMotionCuePayload(
                         gesture=part_text.motion_gesture,
@@ -1273,8 +1438,74 @@ class VoiceSessionManager:
             pause_before_ms=segment.pause_before_ms,
             pause_after_ms=segment.pause_after_ms,
         )
+        profile = self._live_streaming_profile_for_voice(voice)
         last_error: Exception | None = None
         for attempt in range(1, self._retry_count + 2):
+            if profile is not None:
+                yielded_any = False
+                try:
+                    stream_fn = getattr(self._tts_provider, "stream_live", None)
+                    provider_stream = (
+                        stream_fn(request) if callable(stream_fn) else self._tts_provider.stream(request)
+                    )
+                    latency_mark("tts.semaphore_requested")
+                    async with self._tts_semaphore:
+                        latency_mark("tts.semaphore_acquired")
+                        iterator = provider_stream.__aiter__()
+                        part_chunk_index = 0
+                        try:
+                            while True:
+                                try:
+                                    chunk = await asyncio.wait_for(
+                                        iterator.__anext__(), timeout=self._tts_timeout,
+                                    )
+                                except StopAsyncIteration:
+                                    break
+                                if not chunk.data:
+                                    continue
+                                chunk_format = chunk.format or "wav"
+                                chunk_tempo_ms = int((chunk.metadata or {}).get("tempo_processing_ms", 0))
+                                spoken_text = str((chunk.metadata or {}).get("text") or segment.text)
+                                duration = await asyncio.to_thread(
+                                    self._validate_audio,
+                                    chunk.data,
+                                    chunk_format,
+                                    text,
+                                    False,
+                                )
+                                yielded_any = True
+                                part_meta = {
+                                    "part_id": segment.sequence,
+                                    "part_chunk_index": part_chunk_index,
+                                    "part_final": bool(chunk.is_final),
+                                    "spoken_text_length": len(spoken_text),
+                                }
+                                part_chunk_index += 1
+                                yield (
+                                    segment,
+                                    chunk.data,
+                                    chunk_format,
+                                    duration,
+                                    attempt,
+                                    chunk_tempo_ms,
+                                    part_meta,
+                                )
+                        finally:
+                            aclose = getattr(provider_stream, "aclose", None)
+                            if callable(aclose):
+                                with contextlib.suppress(Exception):
+                                    await aclose()
+                    if not yielded_any:
+                        raise RuntimeError("Live TTS provider returned empty audio stream")
+                    return
+                except Exception as exc:
+                    last_error = exc
+                    if yielded_any:
+                        raise
+                    if attempt <= self._retry_count:
+                        await asyncio.sleep(0.1)
+                    continue
+
             chunks: list[bytes] = []
             audio_format = "mp3"
             tempo_processing_ms = 0
@@ -1367,16 +1598,30 @@ class VoiceSessionManager:
                 right_task.cancel()
             await asyncio.gather(right_task, return_exceptions=True)
 
-    def _split_tts_jobs(self, text: str) -> list[str]:
+    def _split_tts_jobs(
+        self,
+        text: str,
+        *,
+        max_words: int | None = None,
+        safe_words: int | None = None,
+    ) -> list[str]:
         text = self._SPACE_RE.sub(" ", text).strip()
         if not text:
             return []
         # `max_segment_words` is configurable, so the split bounds have to track
-        # it. They used to be hardcoded to its default, which silently ignored
-        # any other configured value everywhere except the early-return below.
-        max_words = int(self._chunker_options["max_words"])
+        # it. Native streaming profiles can override the ceiling to keep multi-
+        # sentence thoughts in one cohesive synthesis call.
+        resolved_max_words = max(
+            1,
+            int(max_words if max_words is not None else self._chunker_options["max_words"]),
+        )
+        resolved_safe_words = (
+            max(1, int(safe_words))
+            if safe_words is not None
+            else self._safe_segment_words
+        )
         words = text.split()
-        if len(words) <= min(max_words, self._safe_segment_words or max_words):
+        if len(words) <= min(resolved_max_words, resolved_safe_words or resolved_max_words):
             return [self._cleanup_tts_job_text(text, keep_final_punctuation=True)]
 
         jobs: list[str] = []
@@ -1384,21 +1629,21 @@ class VoiceSessionManager:
         first = True
         while remaining:
             remaining_words = remaining.split()
-            if len(remaining_words) <= max_words:
+            if len(remaining_words) <= resolved_max_words:
                 jobs.append(self._cleanup_tts_job_text(remaining, keep_final_punctuation=True))
                 break
             # A seven-word opening is quick, but makes ordinary conversational
             # sentences sound like independently stitched fragments.  Keep a
             # complete thought whenever possible; only use the shorter split
             # after a genuine provider recovery path requires it.
-            opening_words = min(14, max_words)
+            opening_words = min(14, resolved_max_words)
             target = (
-                min(opening_words, self._safe_segment_words or opening_words)
+                min(opening_words, resolved_safe_words or opening_words)
                 if first
-                else (self._safe_segment_words or max_words)
+                else (resolved_safe_words or resolved_max_words)
             )
             split_at = self._preferred_split_offset(
-                remaining, target_words=target, max_words=max_words
+                remaining, target_words=target, max_words=resolved_max_words
             )
             left = self._cleanup_tts_job_text(
                 remaining[:split_at],
@@ -1416,7 +1661,7 @@ class VoiceSessionManager:
 
         if len(jobs) >= 2 and len(jobs[-1].split()) <= 3:
             candidate = f"{jobs[-2]} {jobs[-1]}"
-            if len(candidate.split()) <= max_words:
+            if len(candidate.split()) <= resolved_max_words:
                 jobs[-2] = candidate
                 jobs.pop()
         return jobs or [text]
@@ -1597,8 +1842,19 @@ class VoiceSessionManager:
         queue: asyncio.Queue,
         worker: asyncio.Task,
         segment: SpeechSegment,
+        *,
+        streaming_profile: dict[str, Any] | None = None,
     ) -> None:
-        jobs = self._split_tts_jobs(segment.text)
+        profile_max_words = None
+        if streaming_profile is not None:
+            raw_limit = streaming_profile.get("max_segment_words")
+            if raw_limit is not None and int(raw_limit) > 0:
+                profile_max_words = int(raw_limit)
+        jobs = self._split_tts_jobs(
+            segment.text,
+            max_words=profile_max_words,
+            safe_words=profile_max_words,
+        )
         for index, text in enumerate(jobs):
             is_first = index == 0
             is_last = index == len(jobs) - 1
