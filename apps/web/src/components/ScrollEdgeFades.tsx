@@ -4,7 +4,7 @@ import { observeScrollEdgeFade } from "./useScrollEdgeFade";
 // Actual content viewports, including body portals and responsive workspaces.
 // Keep shells and editable controls out: their material/focus must stay intact.
 export const scrollEdgeFadeSelector = [
-  ".workspace", ".app-shell > .sidebar", ".message-list", ".search-results",
+  ".workspace", ".sidebar", ".message-list", ".search-results",
   ".history-list", ".journal-messages-container", ".avatar-dev-content-pane",
   ".settings-navigation-scroll", ".settings-content", ".setup-page", ".changelog-article",
   ".state-sidebar-panels", ".state-timeline-scroll", ".mood-causes ul",
@@ -20,27 +20,50 @@ export const scrollEdgeFadeSelector = [
 
 export function installScrollEdgeFades(root: HTMLElement) {
   const attached = new Map<HTMLElement, () => void>();
+  const added = new Set<Element>();
+  const changed = new Set<Element>();
+  let removed = false;
   let frame: number | undefined;
-  const refresh = () => {
-    frame = undefined;
-    const current = new Set(root.querySelectorAll<HTMLElement>(scrollEdgeFadeSelector));
-    if (root.matches(scrollEdgeFadeSelector)) current.add(root);
-    for (const [viewport, dispose] of attached) {
-      if (!current.has(viewport)) { dispose(); attached.delete(viewport); }
-    }
-    for (const viewport of current) {
-      if (!attached.has(viewport)) attached.set(viewport, observeScrollEdgeFade(viewport));
+  const reconcile = (element: Element) => {
+    if (!(element instanceof HTMLElement)) return;
+    if (element.matches(scrollEdgeFadeSelector) && root.contains(element)) {
+      if (!attached.has(element)) attached.set(element, observeScrollEdgeFade(element));
+    } else if (attached.has(element)) {
+      attached.get(element)?.();
+      attached.delete(element);
     }
   };
-  const mutations = new MutationObserver(records => {
-    // Hover/material class changes inside a row do not require rediscovery.
-    if (records.some(record => record.type === "childList" ||
-      (record.target instanceof HTMLElement && (attached.has(record.target) || record.target.matches(scrollEdgeFadeSelector))))) {
-      frame ??= requestAnimationFrame(refresh);
+  const scan = (element: Element) => {
+    if (!root.contains(element)) return;
+    reconcile(element);
+    element.querySelectorAll(scrollEdgeFadeSelector).forEach(reconcile);
+  };
+  const refresh = () => {
+    frame = undefined;
+    if (removed) {
+      for (const [viewport, dispose] of attached) {
+        if (!root.contains(viewport)) { dispose(); attached.delete(viewport); }
+      }
     }
+    for (const element of added) scan(element);
+    for (const element of changed) reconcile(element);
+    added.clear();
+    changed.clear();
+    removed = false;
+  };
+  const mutations = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === "childList") {
+        record.addedNodes.forEach(node => { if (node instanceof Element) added.add(node); });
+        removed ||= Array.from(record.removedNodes).some(node => node instanceof Element);
+      } else if (record.target instanceof HTMLElement) {
+        if (attached.has(record.target) || record.target.matches(scrollEdgeFadeSelector)) changed.add(record.target);
+      }
+    }
+    if (removed || added.size || changed.size) frame ??= requestAnimationFrame(refresh);
   });
   mutations.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
-  refresh();
+  scan(root);
   return () => {
     mutations.disconnect();
     if (frame !== undefined) cancelAnimationFrame(frame);

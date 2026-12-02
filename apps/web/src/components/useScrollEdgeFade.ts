@@ -16,6 +16,8 @@ export function observeScrollEdgeFade(viewport: HTMLElement) {
   let entry = viewports.get(viewport);
   if (!entry) {
     let frame: number | undefined;
+    let previousTop = -1;
+    let previousBottom = -1;
     const measure = () => {
       frame = undefined;
       // Responsive workspaces can switch between scrolling and a fixed shell.
@@ -23,6 +25,9 @@ export function observeScrollEdgeFade(viewport: HTMLElement) {
       const overflow = getComputedStyle(viewport).overflowY;
       const scrolls = overflow === "auto" || overflow === "scroll";
       const fade = scrolls ? scrollEdgeFade(viewport.scrollTop, viewport.clientHeight, viewport.scrollHeight) : { top: 0, bottom: 0 };
+      if (fade.top === previousTop && fade.bottom === previousBottom) return;
+      previousTop = fade.top;
+      previousBottom = fade.bottom;
       viewport.toggleAttribute("data-scroll-edge-fade", fade.top > 0 || fade.bottom > 0);
       viewport.style.setProperty("--scroll-fade-top", `${fade.top}px`);
       viewport.style.setProperty("--scroll-fade-bottom", `${fade.bottom}px`);
@@ -36,7 +41,7 @@ export function observeScrollEdgeFade(viewport: HTMLElement) {
       for (const child of viewport.children) resize?.observe(child);
     };
     const mutations = new MutationObserver(records => {
-      if (records.some(record => record.type === "childList")) observeContent();
+      if (records.some(record => record.type === "childList" && record.target === viewport)) observeContent();
       schedule();
     });
     mutations.observe(viewport, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["hidden", "open", "class"] });

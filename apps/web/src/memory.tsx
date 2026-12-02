@@ -37,7 +37,7 @@ import {
   IconInterfaceMore as MoreHorizontal,
   IconInterfaceCross as X,
 } from "./CustomIcons";
-import { startTransition, useEffect, useId, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { startTransition, useEffect, useId, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
 
 import {
   deleteMemory,
@@ -69,7 +69,7 @@ import {
   prefersReducedMotion,
   useAnimeScope,
 } from "./animations";
-import { currentInterfaceLocale, interfaceIntlLocale } from "./i18n";
+import { currentInterfaceLocale, interfaceDateFormat, interfaceIntlLocale } from "./i18n";
 
 type MemorySection = "all" | "active" | "topics" | "commitments" | "archive" | "diagnostics" | "memes" | "opinions";
 
@@ -225,10 +225,13 @@ function MemoryRecordFooter({ memory, archived, onOpenSource }: {
   const sourceIds = [...new Set(memory.source_message_ids ?? [])];
   const sourceCount = memory.source_count ?? sourceIds.length;
   const createdAt = formatMemoryDate(memory.created_at, memory.id);
+  const formatPrecise = interfaceDateFormat({ dateStyle: "long", timeStyle: "short" });
   const preciseDate = (value: string) => {
     const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? undefined : date.toLocaleString(interfaceIntlLocale(), { dateStyle: "long", timeStyle: "short" });
+    return Number.isNaN(date.getTime()) ? undefined : formatPrecise.format(date);
   };
+  const preciseCreatedAt = createdAt ? preciseDate(memory.created_at) : undefined;
+  const preciseUpdatedAt = expanded && memory.updated_at ? preciseDate(memory.updated_at) : undefined;
   useEffect(() => {
     if (!expanded || !detailsRef.current || prefersReducedMotion()) return;
     const motion = animate(detailsRef.current, { opacity: [0, 1], translateY: [-4, 0], duration: 180, ease: "outQuad" });
@@ -237,7 +240,7 @@ function MemoryRecordFooter({ memory, archived, onOpenSource }: {
 
   return <div className="memory-record-footer">
     <div className="memory-record-meta">
-      {createdAt && <time dateTime={memory.created_at || undefined} title={preciseDate(memory.created_at)} data-i18n-skip>
+      {createdAt && <time dateTime={memory.created_at || undefined} title={preciseCreatedAt} data-i18n-skip>
         <Clock3 size={14} aria-hidden="true" />{createdAt}
       </time>}
       <span><MessagesSquare size={14} aria-hidden="true" />{sourceCount > 0 ? <span data-i18n-skip>{memorySourceCount(sourceCount)}</span> : "Источник не указан"}</span>
@@ -251,18 +254,20 @@ function MemoryRecordFooter({ memory, archived, onOpenSource }: {
       </DisclosureTrigger>
     </div>
     <div className="memory-record-details" id={detailsId} ref={detailsRef} hidden={!expanded} role="region" aria-label="Подробности записи">
-      <dl className="memory-record-facts">
-        {createdAt && <div><dt>Создана</dt><dd data-i18n-skip>{preciseDate(memory.created_at) || createdAt}</dd></div>}
-        {memory.updated_at && preciseDate(memory.updated_at) !== preciseDate(memory.created_at) && <div><dt>Обновлена</dt><dd data-i18n-skip>{preciseDate(memory.updated_at) || formatMemoryDate(memory.updated_at)}</dd></div>}
-        <div><dt>{archived ? "Использовалось до замены" : "Использовано"}</dt><dd>{memory.access_count ?? 0}</dd></div>
-      </dl>
-      {archived && <p className="memory-archive-reason">{memory.status === "superseded" ? "Прежний факт заменён более новым." : memory.status === "rejected" ? "Предложение отклонено пользователем." : "Запись перенесена в архив и не используется как текущий факт."}</p>}
-      {expanded && sourceIds.length > 1 && onOpenSource && <div className="memory-record-sources">
-        <h4>Источники</h4>
-        <div>{sourceIds.map((id, index) => <MaterialButton materialKey={`memory.source.${memory.id}.${id}`} className="secondary" type="button" key={id} onClick={() => onOpenSource(id)}>
-          <MessagesSquare size={14} aria-hidden="true" /><span data-i18n-skip>{currentInterfaceLocale() === "en" ? `Message ${index + 1}` : `Сообщение ${index + 1}`}</span><ArrowUpRight size={14} aria-hidden="true" />
-        </MaterialButton>)}</div>
-      </div>}
+      {expanded && <>
+        <dl className="memory-record-facts">
+          {createdAt && <div><dt>Создана</dt><dd data-i18n-skip>{preciseCreatedAt || createdAt}</dd></div>}
+          {memory.updated_at && preciseUpdatedAt !== preciseCreatedAt && <div><dt>Обновлена</dt><dd data-i18n-skip>{preciseUpdatedAt || formatMemoryDate(memory.updated_at)}</dd></div>}
+          <div><dt>{archived ? "Использовалось до замены" : "Использовано"}</dt><dd>{memory.access_count ?? 0}</dd></div>
+        </dl>
+        {archived && <p className="memory-archive-reason">{memory.status === "superseded" ? "Прежний факт заменён более новым." : memory.status === "rejected" ? "Предложение отклонено пользователем." : "Запись перенесена в архив и не используется как текущий факт."}</p>}
+        {sourceIds.length > 1 && onOpenSource && <div className="memory-record-sources">
+          <h4>Источники</h4>
+          <div>{sourceIds.map((id, index) => <MaterialButton materialKey={`memory.source.${memory.id}.${id}`} className="secondary" type="button" key={id} onClick={() => onOpenSource(id)}>
+            <MessagesSquare size={14} aria-hidden="true" /><span data-i18n-skip>{currentInterfaceLocale() === "en" ? `Message ${index + 1}` : `Сообщение ${index + 1}`}</span><ArrowUpRight size={14} aria-hidden="true" />
+          </MaterialButton>)}</div>
+        </div>}
+      </>}
     </div>
   </div>;
 }
@@ -286,6 +291,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
   const focused = useRef("");
   const requestRevision = useRef(0);
   const loadedSection = useRef<MemorySection | null>(null);
+  const lastRefresh = useRef(-Infinity);
   const [items, setItems] = useState<MemoryItem[]>([]);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -334,6 +340,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
 
   const refresh = async (searchQuery = query) => {
     const revision = ++requestRevision.current;
+    lastRefresh.current = -Infinity;
     setLoadingMore(false);
     setNextOffset(null);
     if (loadedSection.current !== section) setLoading(true);
@@ -343,6 +350,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
         const response = await getMemoryTopics(searchQuery || undefined);
         if (revision !== requestRevision.current) return;
         loadedQuery.current = searchQuery;
+        lastRefresh.current = performance.now();
         setTopics(response.items);
         setMessage(null);
         return;
@@ -351,6 +359,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
         const response = await getMemoryCommitments(undefined, searchQuery || undefined);
         if (revision !== requestRevision.current) return;
         loadedQuery.current = searchQuery;
+        lastRefresh.current = performance.now();
         setCommitments(response.items);
         setMessage(null);
         return;
@@ -358,6 +367,8 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
       if (section === "diagnostics") {
         const [conflictData, diagnosticData] = await Promise.all([getMemoryConflicts(), getMemoryDiagnostics()]);
         if (revision !== requestRevision.current) return;
+        loadedQuery.current = searchQuery;
+        lastRefresh.current = performance.now();
         setConflicts(conflictData.items);
         setDiagnostics(diagnosticData);
         setMessage(null);
@@ -370,8 +381,11 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
       if (revision !== requestRevision.current) return;
       const nextItems = result.items.filter(item => section === "archive" ? item.status !== "active" : item.status === "active");
       loadedQuery.current = searchQuery;
-      setNextOffset(result.next_offset ?? null);
-      startTransition(() => setItems(current => JSON.stringify(current) === JSON.stringify(nextItems) ? current : nextItems));
+      lastRefresh.current = performance.now();
+      startTransition(() => {
+        setItems(nextItems);
+        setNextOffset(result.next_offset ?? null);
+      });
       setMessage(null);
     } catch (error) {
       if (revision === requestRevision.current) setMessage(error instanceof Error ? error.message : "Память недоступна");
@@ -397,7 +411,11 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
   };
 
   useEffect(() => {
-    void refresh();
+    if (loadedSection.current === section && loadedQuery.current === query && performance.now() - lastRefresh.current < 2_000) {
+      setLoadingMore(false);
+    } else {
+      void refresh();
+    }
     return () => { requestRevision.current += 1; };
   }, [section, focusApplied]);
 
@@ -415,7 +433,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
     }
   };
 
-  const sortedItems = [...items].sort((a, b) => {
+  const sortedItems = useMemo(() => [...items].sort((a, b) => {
     if (sortOrder === "date-desc") return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
     if (sortOrder === "date-asc") return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
     const aLabel = memoryLabel(a).toLowerCase();
@@ -423,9 +441,9 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
     if (sortOrder === "alpha-asc") return aLabel.localeCompare(bLabel);
     if (sortOrder === "alpha-desc") return bLabel.localeCompare(aLabel);
     return 0;
-  });
+  }), [items, sortOrder]);
 
-  const sortedTopics = [...topics].sort((a, b) => {
+  const sortedTopics = useMemo(() => [...topics].sort((a, b) => {
     if (sortOrder === "date-desc") {
       return (b as any).created_at && (a as any).created_at
         ? new Date((b as any).created_at).getTime() - new Date((a as any).created_at).getTime()
@@ -439,9 +457,9 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
     if (sortOrder === "alpha-asc") return a.title.localeCompare(b.title);
     if (sortOrder === "alpha-desc") return b.title.localeCompare(a.title);
     return 0;
-  });
+  }), [topics, sortOrder]);
 
-  const sortedCommitments = [...commitments].sort((a, b) => {
+  const sortedCommitments = useMemo(() => [...commitments].sort((a, b) => {
     if (sortOrder === "date-desc") {
       return (b as any).created_at && (a as any).created_at
         ? new Date((b as any).created_at).getTime() - new Date((a as any).created_at).getTime()
@@ -455,7 +473,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
     if (sortOrder === "alpha-asc") return a.title.localeCompare(b.title);
     if (sortOrder === "alpha-desc") return b.title.localeCompare(a.title);
     return 0;
-  });
+  }), [commitments, sortOrder]);
 
   return (
     <section className="memory-panel" ref={containerRef}>

@@ -1040,6 +1040,13 @@ const bySourceLength = ([left]: TranslationPair, [right]: TranslationPair) => ri
 const orderedPairs = [...RU_TO_EN].sort(bySourceLength);
 const orderedReversePairs = [...new Map(RU_TO_EN.map(([ru, en]) => [en, ru])).entries()]
   .sort(bySourceLength) as TranslationPair[];
+const translationSources = (pairs: readonly TranslationPair[]) => new RegExp(
+  pairs.map(([source]) => source.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"),
+);
+const translations = {
+  en: { pairs: orderedPairs, containsSource: translationSources(orderedPairs), cache: new Map<string, string>() },
+  ru: { pairs: orderedReversePairs, containsSource: translationSources(orderedReversePairs), cache: new Map<string, string>() },
+};
 
 // The legacy JSX keeps Russian copy as its source.  Several Russian forms
 // legitimately share one English translation (for example, "Сбалансированная"
@@ -1055,7 +1062,16 @@ function replaceAll(value: string, pairs: readonly TranslationPair[]): string {
 }
 
 export function translateInterfaceText(value: string, locale: InterfaceLocale): string {
-  return locale === "en" ? replaceAll(value, orderedPairs) : replaceAll(value, orderedReversePairs);
+  const { pairs, containsSource, cache } = translations[locale];
+  const cached = cache.get(value);
+  if (cached !== undefined) return cached;
+  if (!containsSource.test(value)) return value;
+  const result = replaceAll(value, pairs);
+  if (value.length < 240) {
+    if (cache.size >= 512) cache.delete(cache.keys().next().value!);
+    cache.set(value, result);
+  }
+  return result;
 }
 
 export function initialInterfaceLocale(): InterfaceLocale {
@@ -1075,6 +1091,18 @@ export function interfaceIntlLocale(): "ru-RU" | "en-US" {
   return currentInterfaceLocale() === "en" ? "en-US" : "ru-RU";
 }
 
+const dateFormats = new Map<string, Intl.DateTimeFormat>();
+
+export function interfaceDateFormat(options: Intl.DateTimeFormatOptions, locale = interfaceIntlLocale()): Intl.DateTimeFormat {
+  const key = `${locale}:${JSON.stringify(options)}`;
+  let format = dateFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, options);
+    dateFormats.set(key, format);
+  }
+  return format;
+}
+
 export function setInterfaceLocalePreference(locale: InterfaceLocale): void {
   try {
     window.localStorage.setItem(INTERFACE_LOCALE_STORAGE_KEY, locale);
@@ -1091,12 +1119,12 @@ function isSkipped(node: Node): boolean {
 }
 
 const LOCALIZED_ATTRIBUTES = ["aria-label", "aria-roledescription", "aria-valuetext", "title", "placeholder", "alt"];
+const LOCALIZED_ELEMENTS = LOCALIZED_ATTRIBUTES.map(attribute => `[${attribute}]`).join(", ");
 
 function localizeTextNode(node: Text, locale: InterfaceLocale): void {
   if (isSkipped(node)) return;
   const saved = originalTextByNode.get(node);
-  const englishSaved = saved ? translateInterfaceText(saved, "en") : undefined;
-  const source = !saved || (node.data !== saved && node.data !== englishSaved)
+  const source = !saved || (node.data !== saved && node.data !== translateInterfaceText(saved, "en"))
     ? node.data
     : saved;
   originalTextByNode.set(node, source);
@@ -1112,8 +1140,7 @@ function localizeAttributes(element: Element, locale: InterfaceLocale): void {
     const value = element.getAttribute(attribute);
     if (!value) return;
     const saved = savedAttributes.get(attribute);
-    const englishSaved = saved ? translateInterfaceText(saved, "en") : undefined;
-    const source = !saved || (value !== saved && value !== englishSaved) ? value : saved;
+    const source = !saved || (value !== saved && value !== translateInterfaceText(saved, "en")) ? value : saved;
     savedAttributes.set(attribute, source);
     const next = translateInterfaceText(source, locale);
     if (next !== value) element.setAttribute(attribute, next);
@@ -1128,8 +1155,8 @@ function localizeRoot(root: ParentNode, locale: InterfaceLocale): void {
   while (walker.nextNode()) textNodes.push(walker.currentNode as Text);
   textNodes.forEach((node) => localizeTextNode(node, locale));
 
-  if (root instanceof Element) localizeAttributes(root, locale);
-  root.querySelectorAll?.("*").forEach((element) => {
+  if (root instanceof Element && root.matches(LOCALIZED_ELEMENTS)) localizeAttributes(root, locale);
+  root.querySelectorAll?.(LOCALIZED_ELEMENTS).forEach((element) => {
     localizeAttributes(element, locale);
   });
 }
@@ -1152,12 +1179,17 @@ export function useInterfaceLocale(locale: InterfaceLocale): void {
     const root = document.body;
     localizeRoot(root, locale);
     const pendingNodes = new Set<Node>();
+    const pendingAttributes = new Set<Element>();
     let scheduled = false;
     let active = true;
     const applyPending = () => {
       scheduled = false;
-      if (active) pendingNodes.forEach((node) => { if (node.isConnected) localizeAddedNode(node, locale); });
+      if (active) {
+        pendingNodes.forEach(node => { if (node.isConnected) localizeAddedNode(node, locale); });
+        pendingAttributes.forEach(element => { if (element.isConnected && !pendingNodes.has(element)) localizeAttributes(element, locale); });
+      }
       pendingNodes.clear();
+      pendingAttributes.clear();
     };
     const observer = new MutationObserver((records) => {
       records.forEach((record) => {
@@ -1165,8 +1197,8 @@ export function useInterfaceLocale(locale: InterfaceLocale): void {
           record.addedNodes.forEach((node) => pendingNodes.add(node));
         } else if (record.type === "characterData") {
           pendingNodes.add(record.target);
-        } else if (record.type === "attributes") {
-          pendingNodes.add(record.target);
+        } else if (record.target instanceof Element) {
+          pendingAttributes.add(record.target);
         }
       });
       if (scheduled) return;
@@ -1174,6 +1206,6 @@ export function useInterfaceLocale(locale: InterfaceLocale): void {
       queueMicrotask(applyPending);
     });
     observer.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: LOCALIZED_ATTRIBUTES });
-    return () => { active = false; pendingNodes.clear(); observer.disconnect(); };
+    return () => { active = false; pendingNodes.clear(); pendingAttributes.clear(); observer.disconnect(); };
   }, [locale]);
 }

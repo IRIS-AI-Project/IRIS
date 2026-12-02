@@ -54,6 +54,13 @@
 .memory-fact-card .memory-card-main > .memory-fact-value { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.55; }
 .memory-fact-card > .memory-actions { position: absolute; top: 22px; right: 24px; margin: 0; }
 .memory-record-footer { display: grid; gap: 16px; margin-top: 20px; }
+.memory-fact-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 142px;
+}
+.memory-fact-card:is(:focus-within, .search-focus-target, :has(.memory-action-menu[open])) {
+  content-visibility: visible;
+}
 .memory-record-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--color-text-muted); font-size: 12px; line-height: 1.5; }
 .memory-record-meta > :is(time, span) { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .memory-record-meta svg { flex-shrink: 0; opacity: .75; }

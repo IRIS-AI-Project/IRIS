@@ -74,8 +74,12 @@ export const MaterialButton = forwardRef<HTMLButtonElement, Props>(function Mate
     let squircle: boolean | undefined;
     const measure = (width: number, height: number) => {
       if (!width || !height) return;
-      squircle ??= getComputedStyle(element).getPropertyValue("corner-shape").includes("squircle") || /\b(icon-button|dock-icon-btn)\b/.test(className);
-      const square = String(mode !== "joined" && Math.abs(width - height) < 1 && squircle);
+      const squareBounds = mode !== "joined" && Math.abs(width - height) < 1;
+      if (squareBounds && squircle === undefined) {
+        squircle = /\b(icon-button|dock-icon-btn)\b/.test(className)
+          || getComputedStyle(element).getPropertyValue("corner-shape").includes("squircle");
+      }
+      const square = String(squareBounds && squircle === true);
       const compact = String(height <= 80 && width / height <= 3);
       if (element.dataset.materialSquare !== square) element.dataset.materialSquare = square;
       if (element.dataset.materialCompact !== compact) element.dataset.materialCompact = compact;

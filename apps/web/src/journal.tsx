@@ -21,7 +21,7 @@ import {
   IconShoppingBusinessTarget,
   type CustomIconComponent,
 } from "./CustomIcons";
-import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Fragment, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { deleteTimelineEpisode, getTimelineJournal, getTimelineMessages, searchTimeline } from "./api";
 import type { TimelineJournalItem, TimelineMessage, TokenMetadata } from "./types";
@@ -45,7 +45,7 @@ import {
 } from "./CustomIcons";
 import { TokenDialogContent } from "./components/TokenBadge";
 import { notify } from "./notifications";
-import { currentInterfaceLocale, interfaceIntlLocale } from "./i18n";
+import { currentInterfaceLocale, interfaceDateFormat, interfaceIntlLocale } from "./i18n";
 import { animateButtonPress, animatePageEnter, animateStaggerCards, useAnimeScope } from "./animations";
 
 function formatDate(value?: string | null): string {
@@ -53,7 +53,7 @@ function formatDate(value?: string | null): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? value
-    : new Intl.DateTimeFormat(interfaceIntlLocale(), { day: "numeric", month: "long", year: "numeric" }).format(date);
+    : interfaceDateFormat({ day: "numeric", month: "long", year: "numeric" }).format(date);
 }
 
 function memoryContextCount(value: unknown) { return Array.isArray(value) ? value.length : 0; }
@@ -70,14 +70,14 @@ function formatTime(value?: string | null): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? value
-    : date.toLocaleTimeString(interfaceIntlLocale(), { hour: "2-digit", minute: "2-digit" });
+    : interfaceDateFormat({ hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
 function formatShortDate(value?: string | null): string {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat(interfaceIntlLocale(), { day: "numeric", month: "short" }).format(date);
+  return interfaceDateFormat({ day: "numeric", month: "short" }).format(date);
 }
 
 function shouldShowDateSeparator(prevDate?: string | null, currDate?: string | null): boolean {
@@ -99,7 +99,7 @@ function formatDateSeparatorLabel(value?: string | null): string {
   const diffDays = Math.round((todayStr - dateDayTime) / 86400000);
   if (diffDays === 0) return "Сегодня";
   if (diffDays === 1) return "Вчера";
-  return new Intl.DateTimeFormat(interfaceIntlLocale(), {
+  return interfaceDateFormat({
     day: "numeric",
     month: "long",
     year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
@@ -508,6 +508,11 @@ export function JournalPage({
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<TimelineJournalItem[]>([]);
   const [selectedEpisode, setSelectedEpisode] = useState<TimelineJournalItem | null>(null);
+  const selectedEpisodeRef = useRef<TimelineJournalItem | null>(null);
+  const updateSelectedEpisode = useCallback((episode: TimelineJournalItem | null) => {
+    selectedEpisodeRef.current = episode;
+    setSelectedEpisode(episode);
+  }, []);
   const [messages, setMessages] = useState<TimelineMessage[]>([]);
   const [expandedMessageIds, setExpandedMessageIds] = useState<Set<string>>(() => new Set());
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -540,6 +545,8 @@ export function JournalPage({
   const lastEpisodeRequest = useRef("");
   const activeRequestIdRef = useRef(0);
   const searchRequestIdRef = useRef(0);
+  const lastRefresh = useRef(-Infinity);
+  const refreshRevision = useRef(0);
   useEffect(() => () => {
     activeRequestIdRef.current++;
     searchRequestIdRef.current++;
@@ -571,7 +578,7 @@ export function JournalPage({
   const onSelectEpisode = useCallback(async (episode: TimelineJournalItem) => {
     searchContextRef.current = false;
     const requestId = ++activeRequestIdRef.current;
-    setSelectedEpisode(episode);
+    updateSelectedEpisode(episode);
     setExpandedMessageIds(new Set());
     setLoadingMessages(true);
     setLoadingMoreMessages(false);
@@ -596,36 +603,38 @@ export function JournalPage({
         setLoadingMessages(false);
       }
     }
-  }, []);
+  }, [updateSelectedEpisode]);
 
   const refresh = useCallback(async () => {
+    const revision = ++refreshRevision.current;
     try {
       const response = await getTimelineJournal();
-      setItems(response.items);
-      setError(null);
-      setSelectedEpisode((current) => {
-        if (current && response.items.length > 0) {
-          const updated = response.items.find(
-            (item) => (item.id && item.id === current.id) || (!item.id && item.day === current.day),
-          );
-          if (updated) {
-            if (!searchContextRef.current && (updated.message_count !== current.message_count || !updated.ended_at)) {
-              void onSelectEpisode(updated);
-            }
-            return updated;
+      if (revision !== refreshRevision.current) return;
+      lastRefresh.current = performance.now();
+      const current = selectedEpisodeRef.current;
+      const updated = current && response.items.find(
+        item => (item.id && item.id === current.id) || (!item.id && item.day === current.day),
+      );
+      startTransition(() => {
+        setItems(response.items);
+        setError(null);
+        if (current && updated) {
+          if (!searchContextRef.current && (updated.message_count !== current.message_count || !updated.ended_at)) {
+            void onSelectEpisode(updated);
+          } else {
+            updateSelectedEpisode(updated);
           }
         }
-        return current;
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "История недоступна");
+      if (revision === refreshRevision.current) setError(cause instanceof Error ? cause.message : "История недоступна");
     } finally {
-      setLoading(false);
+      if (revision === refreshRevision.current) startTransition(() => setLoading(false));
     }
-  }, [onSelectEpisode]);
+  }, [onSelectEpisode, updateSelectedEpisode]);
 
   useEffect(() => {
-    if (isActive) {
+    if (isActive && performance.now() - lastRefresh.current >= 2_000) {
       void refresh();
     }
   }, [isActive, refresh]);
@@ -646,7 +655,7 @@ export function JournalPage({
     setResults(null); setQuery(""); setLoadingMessages(true); setMessagesError(null);
     void requestJson<{ items: TimelineMessage[]; episode: TimelineJournalItem; next_offset: number | null }>(`/timeline/messages/${encodeURIComponent(focusRequest.id)}/context`).then(response => {
       if (revision !== activeRequestIdRef.current) return;
-      setSelectedEpisode(response.episode); setMessages(response.items);
+      updateSelectedEpisode(response.episode); setMessages(response.items);
       setMessageOffset(response.next_offset); setHasMoreMessages(response.next_offset !== null);
     }).catch(cause => { if (revision === activeRequestIdRef.current) { const message = cause instanceof Error ? cause.message : "Не удалось открыть сообщение"; setMessagesError(message); setError(message); } }).finally(() => { if (revision === activeRequestIdRef.current) setLoadingMessages(false); });
   }, [focusRequest, isActive]);
@@ -678,7 +687,7 @@ export function JournalPage({
 
   const onBack = () => {
     activeRequestIdRef.current++;
-    setSelectedEpisode(null);
+    updateSelectedEpisode(null);
     setMessages([]);
     setExpandedMessageIds(new Set());
     setMessagesError(null);
@@ -1068,7 +1077,7 @@ export function JournalPage({
                   selectedEpisode.id === pendingDelete.id
                 ) {
                   activeRequestIdRef.current++;
-                  setSelectedEpisode(null);
+                  updateSelectedEpisode(null);
                   setMessages([]);
                   setMessagesError(null);
                 }

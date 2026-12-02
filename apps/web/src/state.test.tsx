@@ -87,7 +87,7 @@ describe("StatePage", () => {
   it("shows human-readable state, scoped reset, and reflection toggle", async () => {
     render(<StatePage />);
     expect(await screen.findByRole("heading", { name: "События и заметки" })).toBeInTheDocument();
-    expect(screen.getByText("Что влияет на настроение")).toBeInTheDocument();
+    expect(await screen.findByText("Что влияет на настроение")).toBeInTheDocument();
     expect(screen.getByText("Резкость / Защита границ")).toBeInTheDocument();
     expect(screen.queryByText("insult")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Сбросить настроение" }));

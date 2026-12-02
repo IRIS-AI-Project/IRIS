@@ -4,10 +4,10 @@ import { SlidingSegments } from "./components/SlidingSegments";
 import { LoadingRing } from "./components/LoadingRing";
 import { ButtonMaterialLayers, MaterialButton } from "./components/MaterialButton";
 import { buttonSeed, materialStyle } from "./components/buttonMaterial";
-import { Fragment, useCallback, useEffect, useId, useRef, useState, useMemo, type ReactNode } from "react";
+import { Fragment, startTransition, useCallback, useEffect, useId, useRef, useState, useMemo, type ReactNode } from "react";
 import { deleteCharacterReflection, getCharacterReflections, getCharacterState, getCharacterStateEvents, getReflectionSettings, resetCharacterState, updateReflectionSettings } from "./api";
 import type { CharacterReflection, CharacterStateEvent, CharacterStateView } from "./types";
-import { interfaceIntlLocale } from "./i18n";
+import { interfaceDateFormat } from "./i18n";
 import { animateButtonPress, animateCardRemove, animatePageEnter, animateStaggerCards, useAnimeScope } from "./animations";
 import { IrisMoodOrb } from "./components/IrisMoodOrb";
 import { getMoodVisuals } from './mood-visuals';
@@ -47,13 +47,13 @@ function formatTimelineDay(timestamp: number) {
   yesterday.setDate(today.getDate() - 1);
   if (date.toDateString() === today.toDateString()) return "Сегодня";
   if (date.toDateString() === yesterday.toDateString()) return "Вчера";
-  return date.toLocaleDateString(interfaceIntlLocale(), { day: "numeric", month: "long", ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
+  return interfaceDateFormat({ day: "numeric", month: "long", ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) }).format(date);
 }
 
 function formatTimelineTime(dateStr: string) {
   const date = new Date(dateStr);
   if (isNaN(date.getTime())) return dateStr;
-  return date.toLocaleTimeString(interfaceIntlLocale(), { hour: "2-digit", minute: "2-digit" });
+  return interfaceDateFormat({ hour: "2-digit", minute: "2-digit" }).format(date);
 }
 
 const EVENT_ICONS: Record<string, CustomIconComponent> = {
@@ -169,14 +169,31 @@ export function StatePage({ events: liveEvents = [] }: { events?: Array<{ type: 
     }
   }, [timelineItems.length, filterOnlyImportant]);
 
+  const lastRefresh = useRef(-Infinity);
+  const refreshRevision = useRef(0);
   const refresh = useCallback(async () => {
+    const revision = ++refreshRevision.current;
     try {
       const [next, eventData, reflectionData, reflectionSettings] = await Promise.all([getCharacterState(), getCharacterStateEvents(), getCharacterReflections(), getReflectionSettings()]);
-      setState(next); setEvents(eventData.events); setReflections(reflectionData.reflections); setReflectionEnabled(reflectionSettings.enabled); setError(null);
-    } catch (e) { setError(e instanceof Error ? e.message : "Состояние недоступно"); }
+      if (revision !== refreshRevision.current) return;
+      lastRefresh.current = performance.now();
+      startTransition(() => {
+        setState(next);
+        setEvents(eventData.events);
+        setReflections(reflectionData.reflections);
+        setReflectionEnabled(reflectionSettings.enabled);
+        setError(null);
+      });
+    } catch (e) {
+      if (revision === refreshRevision.current) setError(e instanceof Error ? e.message : "Состояние недоступно");
+    }
   }, []);
 
-  useEffect(() => { void refresh(); const timer = window.setInterval(() => void refresh(), 10000); return () => window.clearInterval(timer); }, [refresh]);
+  useEffect(() => {
+    if (performance.now() - lastRefresh.current >= 2_000) void refresh();
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [refresh]);
 
   useEffect(() => {
     const latest = liveEvents[liveEvents.length - 1]?.type ?? "";
