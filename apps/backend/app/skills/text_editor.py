@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable
 from time import monotonic
 from typing import Literal
@@ -54,6 +55,30 @@ clarify — просьба для редактора ясна, но нельзя
 явный образец, если его продиктовали. Не придумывай недостающие указания."""
 
 
+_VOICE_EDIT_CUE_RE = re.compile(
+    r"(?iu)(?:"
+    r"выделен\w*|текст\w*|письм\w*|абзац\w*|строк\w*|строч\w*|предложен\w*|"
+    r"фрагмент\w*|черновик\w*|буфер\w*|сообщен\w*|комментар\w*|пост\w*|документ\w*|"
+    r"заметк\w*|конспект\w*|резюме|выжимк\w*|тезис\w*|таблиц\w*|спис(?:ок|к\w*)|"
+    r"орфограф\w*|пунктуац\w*|граммат\w*|опечат\w*|ошибк\w*|переписк\w*|перевод\w*|"
+    r"редакт\w*|подредакт\w*|отредакт\w*|перепиш\w*|перепис\w*|перефразир\w*|перевед\w*|"
+    r"сократ\w*|укороч\w*|удлин\w*|расшир\w*|дополн\w*|допиш\w*|оформ\w*|отформат\w*|формат\w*|"
+    r"подправ\w*|вычит\w*|поправ\w*|исправ\w*|причеш\w*|сглад\w*|смягч\w*|структурир\w*|разбе[йя]\w*|"
+    r"\b(?:по)?(?:короче|длиннее|вежливее|официальнее|деловее|мягче|строже|проще|аккуратнее|грамотнее|лаконичнее)\b|"
+    r"убер[иь]\s+(?:лишн\w*|вод\w*|повтор\w*|абзац\w*|строк\w*|ошиб\w*|груб\w*|канцеляр\w*)|"
+    r"сдела[йя]\s+.{0,35}(?:корот\w*|короч\w*|длин\w*|мягч\w*|жёстч\w*|жестч\w*|строж\w*|вежлив\w*|официал\w*|делов\w*|дружелюб\w*|проще|ясн\w*|грамот\w*|аккурат\w*|красиве\w*|письм\w*|спис\w*|таблиц\w*|резюме|выжимк\w*|нейтральн\w*|лаконич\w*)|"
+    r"начни\s+(?:примерно\s+)?так|не\s+меня[йя]\b|"
+    r"\b(?:re)?write|rephrase|edit|proofread|shorten|trim|expand|summarize|summary|translate|translation|format|fix|correct|grammar|spelling|typos?|draft|selection|selected|clipboard|paragraph|sentence|polite|formal|shorter|longer\b"
+    r")"
+)
+_VOICE_EDIT_TIMEOUT_SECONDS = 2.2
+
+
+def _looks_like_voice_edit_request(transcript: str) -> bool:
+    """Fast local prefilter so casual voice turns skip text_editor LLM overhead."""
+    return bool(_VOICE_EDIT_CUE_RE.search(transcript))
+
+
 class TextEditor:
     def __init__(self, runtime, provider_factory: Callable[[], LLMProvider] | None):
         self.runtime = runtime
@@ -100,8 +125,10 @@ class TextEditor:
         active, has_draft, pending_source = self.editor_context()
         if followup_only and not active:
             return None
+        if not active and not has_draft and not pending_source and not _looks_like_voice_edit_request(transcript):
+            return None
         try:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_VOICE_EDIT_TIMEOUT_SECONDS):
                 with llm_call_purpose("text_editor_voice"):
                     response = await self.provider_factory().generate_structured([
                         ChatMessage(role="system", content=VOICE_PROMPT),

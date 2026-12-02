@@ -171,8 +171,9 @@ def test_style_honors_task_and_humor_without_turning_down_street():
     focused = dialogue_style_prompt("street", turn_mode="focused")
     no_joke = dialogue_style_prompt("street", humor_policy="avoid")
     assert base != focused != no_joke
-    assert "мат" in no_joke and "собственное мнение сохраняются" in no_joke
-    assert len(base) < 800
+    assert "мат" in no_joke and "Сейчас без стёба" in no_joke
+    assert "При боли говори бережно" in no_joke
+    assert len(focused) < 500
     assert "пояснений сверх" in dialogue_style_prompt("street", turn_mode="constrained")
 
 

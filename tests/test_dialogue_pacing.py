@@ -23,8 +23,7 @@ def test_short_social_beats_get_micro_pacing(text: str) -> None:
     assert pacing.mode == "micro"
     prompt = pacing.prompt_block(input_mode="voice")
     assert "обычно одно предложение и до 12 слов" in prompt
-    assert "Простое согласие тоже полноценный ответ" in prompt
-    assert "характер не требует мата или шутки" in prompt
+    assert "простого согласия, точной реакции или одного панча" in prompt
     assert "не список тем" in prompt
 
 
@@ -36,8 +35,8 @@ def test_long_personal_story_stays_conversational_instead_of_becoming_a_monologu
 
     assert pacing.mode == "conversational"
     prompt = pacing.prompt_block(input_mode="voice")
-    assert "1-3 коротких предложения" in prompt
-    assert "не пересказывай всю реплику" in prompt
+    assert "обычно 1-3 фразы" in prompt
+    assert "Зацепись за одну живую деталь и развей её, если есть что добавить" in prompt
 
 
 @pytest.mark.parametrize(
@@ -54,8 +53,9 @@ def test_questions_get_a_focused_but_bounded_answer(text: str) -> None:
     assert pacing.mode == "focused"
     prompt = pacing.prompt_block(input_mode="text")
     assert "2-5 предложений" in prompt
-    assert "не превращает ответ в лекцию" in prompt
-    assert "продолжает шутку или поправляет её трактовку" in prompt
+    assert "вопрос продолжает или уточняет шутку" in prompt
+    assert "Для одного факта хватит фразы" in prompt
+    assert "Длину и точность подбирай по задаче" in prompt
 
 
 def test_explicit_depth_request_is_the_only_default_route_to_deep_mode() -> None:
@@ -72,10 +72,10 @@ def test_every_mode_rejects_the_repetitive_ai_response_formula() -> None:
         )
 
 
-def test_pacing_limits_length_without_flattening_personality() -> None:
-    for text in ("окей", "я сегодня дома", "почему так?", "сделай подробный разбор"):
-        prompt = infer_dialogue_pacing(text).prompt_block(input_mode="text")
-        assert "ограничивает длину, а не характер" in prompt
+def test_conversational_pacing_leaves_room_to_close_the_topic() -> None:
+    prompt = infer_dialogue_pacing("Дальше я сам, тут осталось чуть-чуть").prompt_block(input_mode="text")
+    assert "Весь ответ — одна короткая реакция до пяти слов" in prompt
+    assert "без совета, вопроса или предложения помочь" in prompt
 
 
 @pytest.mark.parametrize("text", [
@@ -131,3 +131,27 @@ def test_rough_greeting_is_a_greeting_instead_of_a_complaint(text: str) -> None:
     from apps.backend.app.agents.character.turn_intent import analyze_dialogue_turn
     assert analyze_dialogue_turn(text).kind == "greeting"
     assert infer_dialogue_pacing(text).mode == "micro"
+
+
+def test_spoken_search_and_style_contracts_avoid_monoliths_and_abbreviations() -> None:
+    from apps.backend.app.agents.character.agent import CharacterAgent
+    from apps.backend.app.agents.character.dialogue_style import dialogue_style_prompt
+    from apps.backend.app.agents.character.prompts import character_live_prompt, character_json_prompt
+    from apps.backend.app.llm.web_search import WEB_RULE
+
+    assert "один абзац, 2–4 предложения" in WEB_RULE
+    assert "Сохраняй текущий регистр Iris и живую устную подачу" in WEB_RULE
+    assert "Сокращения и дроби пиши полными словами" in WEB_RULE
+
+    followup = CharacterAgent._web_search_followup(None, live=True)
+    assert "одним коротким живым абзацем (2–4 предложения)" in followup
+    assert "без сокращений" in followup and "и.о." in followup
+
+    focused_style = dialogue_style_prompt("street", turn_mode="focused")
+    assert "сохраняй простой живой голос" in focused_style
+    assert "крепкое слово или шутка — по ситуации" in focused_style
+
+    live = character_live_prompt()
+    assert "обычно одним абзацем" in live and "раскрывай сокращения" in live
+    assert len(live) <= 5_000
+    assert len(character_json_prompt(include_memory_protocol=True)) <= 6_500

@@ -14,17 +14,19 @@ def test_default_persona_requires_adaptive_conversational_replies() -> None:
     persona = get_persona("default")
 
     assert persona.display_name == "Iris"
-    assert persona.persona_version == 17
+    assert persona.persona_version == 18
     assert "Ты — Iris" in persona.voice
     for alias in ("Ирис", "Айрис", "Ириска"):
         assert alias in persona.voice
-    assert "заметная регулярная часть речи" in persona.voice
-    assert "как сапожник" in persona.voice
-    assert "квоты на каждый ход нет" in persona.voice
+    assert "сама регулярно матерись без звёздочек" in persona.voice
+    assert "даже если собеседник не матерился" in persona.voice
+    assert "Когда игра считывается, можешь сразу ответить коротким грубым панчем" in persona.voice
+    assert "Если это факт, команда или тон неясен, ответь по смыслу" in persona.voice
     assert "объясняй только по просьбе" in persona.voice.casefold()
     assert "Поправку прими без оправданий" in persona.voice
     assert "Буквальную просьбу выполни буквально" in persona.voice
-    assert "Один хороший панч" in persona.voice
+    assert "ответь одной короткой фразой и остановись" in persona.voice
+    assert "развей мысль одной любопытной деталью" in persona.voice
     assert "из СНГ" in persona.voice
     assert "Прожарка по просьбе" in persona.voice
     assert "незнакомую отсылку не выдавай за знакомую" in persona.voice
@@ -149,4 +151,10 @@ def test_character_voice_evaluation_corpus_covers_humor_and_street_distribution(
     assert {"unknown-meme", "clean-roast", "vulnerability", "stop-banter", "memory-bait"} <= {c["id"] for c in cases}
     contrast = {case["id"]: case for case in cases if case["id"] in {"playful-question", "serious-after-joke"}}
     assert contrast["playful-question"]["history"] == contrast["serious-after-joke"]["history"]
+    by_id = {case["id"]: case for case in cases}
+    assert "casual-close" in by_id
+    playful = by_id["rhyme-in-play"]
+    literal = by_id["same-word-in-task"]
+    assert playful["user"] == literal["user"]
+    assert playful["history"] != literal["history"]
     assert all(c["rubric"].strip() for c in cases)

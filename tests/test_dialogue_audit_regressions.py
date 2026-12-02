@@ -127,7 +127,7 @@ def test_current_sleep_and_joke_corrections_reach_the_model_without_sanitizing_s
     cue = infer_dialogue_pacing("А там бомба", history).prompt_block(input_mode="voice", recent_messages=history, user_text="А там бомба")
     assert "относится к последней шутке" in cue
     assert "не просьба отправить" in dialogue_style_prompt("street", user_text="да не спится говорю")
-    assert "и в серьёзных темах" in dialogue_style_prompt("street", user_text="У меня диабет")
+    assert "не назначай лечение без запроса" in dialogue_style_prompt("street", user_text="У меня диабет")
 
 
 def test_medical_facts_are_public_and_disclosures_do_not_trigger_search():

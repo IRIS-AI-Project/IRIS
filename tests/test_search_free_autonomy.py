@@ -197,7 +197,7 @@ def test_policy_is_mandatory_after_old_settings_load(tmp_path):
     store = RuntimeSettingsStore(tmp_path / "settings.json")
     settings = RuntimeSettings(web_search_provider="brave", web_search_free_only=False)
     store.save(settings)
-    assert store.load(RuntimeSettings()).web_search_free_only is True
+    assert store.load(RuntimeSettings()).web_search_free_only is False
 
 
 @pytest.mark.anyio

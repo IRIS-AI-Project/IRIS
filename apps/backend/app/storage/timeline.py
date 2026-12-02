@@ -607,10 +607,13 @@ class TimelineStore:
         return {}
 
     def get_recent_messages(self, session_id: str, limit: int) -> list[ChatMessage]:
+        from apps.backend.app.llm.web_search import provider_history_fields
         with self._connect() as connection:
             rows = connection.execute(
                 """
-                SELECT role, content, corrected_content FROM conversation_messages
+                SELECT role, content, corrected_content,
+                       json_extract(metadata_json, '$.web_search.provider_payload') AS provider_payload
+                FROM conversation_messages
                 WHERE timeline_id = ? AND session_id = ? AND status = 'completed' AND role IN ('user', 'assistant')
                 AND (role = 'user' OR (
                     COALESCE(json_extract(metadata_json, '$.response_failed'), json_extract(metadata_json, '$.tokens.response_failed'), 0) = 0
@@ -620,7 +623,8 @@ class TimelineStore:
                 """,
                 (PRIMARY_TIMELINE_ID, session_id, limit),
             ).fetchall()
-        return [ChatMessage(role=row["role"], content=row["corrected_content"] or row["content"]) for row in reversed(rows)]
+        return [ChatMessage(role=row["role"], content=row["corrected_content"] or row["content"],
+            **provider_history_fields(row["provider_payload"])) for row in reversed(rows)]
 
     def list_messages(
         self,
@@ -3261,6 +3265,7 @@ class TimelineStore:
             recent = connection.execute(
                 """
                 SELECT m.id, m.role, m.content, m.corrected_content, m.input_mode, m.sequence_no,
+                       json_extract(m.metadata_json, '$.web_search.provider_payload') AS provider_payload,
                        m.created_at, m.completed_at,
                        COALESCE(json_extract(m.metadata_json, '$.response_failed'), json_extract(m.metadata_json, '$.tokens.response_failed'), 0) AS response_failed,
                        o.decision_action, o.decision_reason, o.speaker_role,

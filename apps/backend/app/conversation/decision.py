@@ -82,6 +82,16 @@ class ConversationDecisionEngine:
         r"(?iu)^(?:(?:эй|слушай|ну|а|привет)\b[,\s]+){0,2}"
         r"(?:iris|айрис|ирис|ириска|ириск|ирес|иреск)\b"
     )
+    _iris_mid_vocative = re.compile(
+        r"(?iu)[,;—]\s*(?:iris|айрис|ирис|ириска|ириск|ирес|иреск)\s*[,!?？]"
+    )
+    _iris_end_vocative = re.compile(
+        r"(?iu)(?:^|[,;—]\s*)(?:привет|хай|здаров\w*|добр\w+\s+(?:утр\w*|день|вечер)|"
+        r"пока|спасибо|пожалуйста|слушай|скажи|подскажи|ответь|напомни|помоги|"
+        r"объясни|расскажи|проверь|поищи|найди|глянь|посмотри|сделай|да|нет|"
+        r"ты|тебе|тебя)\b[^«»\"“”]{0,80}[,;—]\s*"
+        r"(?:iris|айрис|ирис|ириска|ириск|ирес|иреск)[.!?…]*$"
+    )
     _iris_vocative_reply = re.compile(
         rf"(?iu)^(?:(?:а|ну|так)\s+){{0,2}}"
         rf"(?:{_request_verb}|(?:ты|вы|скажи|ответь|прокомментируй|привет|спасибо|"
@@ -273,19 +283,22 @@ class ConversationDecisionEngine:
         return 0.08
 
     def is_explicit_iris_address(self, transcript: str) -> bool:
-        """Identify a clear vocative, including when STT omits punctuation."""
+        """Identify a clear vocative, including mid/end vocatives without quotes."""
         text = transcript.strip()
         if re.search(r'[«»"“”]', text):
             return False
         name = self._iris_vocative.match(text)
-        if name is None:
+        if name is not None:
+            tail = text[name.end():].lstrip()
+            if (
+                not tail.strip(".…")
+                or tail.startswith((",", "!", "?", "？"))
+                or bool(self._iris_vocative_reply.match(tail))
+            ):
+                return True
+        if self.is_addressed_to_other(text):
             return False
-        tail = text[name.end():].lstrip()
-        return (
-            not tail.strip(".…")
-            or tail.startswith((",", "!", "?", "？"))
-            or bool(self._iris_vocative_reply.match(tail))
-        )
+        return bool(self._iris_mid_vocative.search(text) or self._iris_end_vocative.search(text))
 
     def is_implicit_address(self, transcript: str) -> bool:
         """Detect a normal one-to-one request even when STT omits punctuation."""

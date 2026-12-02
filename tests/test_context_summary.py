@@ -666,3 +666,24 @@ def test_temporal_query_marks_each_retained_dialogue_message(tmp_path: Path) -> 
     assert any("Iris" in item and "10:01 UTC" in item for item in markers)
     assert context.diagnostics["temporal_query"] is True
     assert context.diagnostics["temporal_marker_count"] == 2
+
+
+def test_context_drops_leading_orphan_assistant_after_consecutive_user_turns(tmp_path: Path) -> None:
+    store = TimelineStore(tmp_path / "parity-shift.sqlite3")
+    store.init_db()
+    # With recent_turns=2 (SQL LIMIT 4), back-to-back user turns shift the slice
+    # boundary onto "a1" (assistant) whose prompting "u1" falls outside the window.
+    store.append_message(role="user", content="u1", input_mode="voice", session_id="s1")
+    store.append_message(role="assistant", content="a1", input_mode="voice", session_id="s1")
+    store.append_message(role="user", content="u2a", input_mode="voice", session_id="s1")
+    store.append_message(role="user", content="u2b", input_mode="voice", session_id="s1")
+    store.append_message(role="assistant", content="a2", input_mode="voice", session_id="s1")
+    current, _ = store.append_message(role="user", content="u3", input_mode="voice", session_id="s1")
+
+    context = ContextManager(store, max_tokens=800, recent_turns=2).build(
+        current.content, session_id="s1", current_message_id=current.id,
+    )
+
+    non_system = [(item.role, item.content) for item in context.messages if item.role != "system"]
+    assert non_system == [("user", "u2a"), ("user", "u2b"), ("assistant", "a2")]
+    assert context.diagnostics["dropped_turn_count"] == 1

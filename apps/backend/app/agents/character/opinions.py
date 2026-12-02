@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import aclosing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -235,60 +235,61 @@ async def opinion_stream(stream, accept):
     seen = False
     prefix = "[[opinion"
     controls = ("[[avatar", "[[voice", "[[coding_delegate")
-    async for delta in stream:
-        buffered += delta
-        while buffered:
-            if opening:
-                buffered = buffered.lstrip()
-                lower = buffered.lower()
-                if not lower or any(p.startswith(lower) for p in (prefix, *controls)):
-                    break
-                if any(lower.startswith(p) for p in controls):
-                    if "]]" not in buffered and len(buffered) <= 1024:
+    async with aclosing(stream):
+        async for delta in stream:
+            buffered += delta
+            while buffered:
+                if opening:
+                    buffered = buffered.lstrip()
+                    lower = buffered.lower()
+                    if not lower or any(p.startswith(lower) for p in (prefix, *controls)):
                         break
-                    if "]]" in buffered:
-                        control, buffered = buffered.split("]]", 1)
-                        leading += control + "]] "
+                    if any(lower.startswith(p) for p in controls):
+                        if "]]" not in buffered and len(buffered) <= 1024:
+                            break
+                        if "]]" in buffered:
+                            control, buffered = buffered.split("]]", 1)
+                            leading += control + "]] "
+                            continue
+                    if lower.startswith(prefix):
+                        if "]]" not in buffered:
+                            if len(buffered) > 2048:
+                                async for _ in stream:
+                                    pass
+                                return
+                            break
+                        header, buffered = buffered.split("]]", 1)
+                        if not seen:
+                            try:
+                                accept(json.loads(header.split(":", 1)[1]))
+                            except (ValueError, IndexError):
+                                accept({})
+                        seen = True
                         continue
-                if lower.startswith(prefix):
+                    opening = False
+                    if leading:
+                        yield leading
+                # Swallow misplaced late metadata too, but never accept it after
+                # speech was released. Retain only a possible split marker suffix.
+                index = buffered.lower().find(prefix)
+                if index >= 0:
+                    if index:
+                        yield buffered[:index]
+                        buffered = buffered[index:]
                     if "]]" not in buffered:
                         if len(buffered) > 2048:
-                            async for _ in stream:
-                                pass
                             return
                         break
-                    header, buffered = buffered.split("]]", 1)
-                    if not seen:
-                        try:
-                            accept(json.loads(header.split(":", 1)[1]))
-                        except (ValueError, IndexError):
-                            accept({})
-                    seen = True
+                    buffered = buffered.split("]]", 1)[1]
                     continue
-                opening = False
-                if leading:
-                    yield leading
-            # Swallow misplaced late metadata too, but never accept it after
-            # speech was released. Retain only a possible split marker suffix.
-            index = buffered.lower().find(prefix)
-            if index >= 0:
-                if index:
-                    yield buffered[:index]
-                    buffered = buffered[index:]
-                if "]]" not in buffered:
-                    if len(buffered) > 2048:
-                        return
+                keep = next((size for size in range(min(len(prefix), len(buffered)), 0, -1)
+                             if prefix.startswith(buffered[-size:].lower())), 0)
+                if keep:
+                    if len(buffered) > keep:
+                        yield buffered[:-keep]
+                        buffered = buffered[-keep:]
                     break
-                buffered = buffered.split("]]", 1)[1]
-                continue
-            keep = next((size for size in range(min(len(prefix), len(buffered)), 0, -1)
-                         if prefix.startswith(buffered[-size:].lower())), 0)
-            if keep:
-                if len(buffered) > keep:
-                    yield buffered[:-keep]
-                    buffered = buffered[-keep:]
-                break
-            yield buffered
-            buffered = ""
-    if buffered and not buffered.lower().startswith(prefix) and not prefix.startswith(buffered.strip().lower()):
-        yield leading + buffered if opening else buffered
+                yield buffered
+                buffered = ""
+        if buffered and not buffered.lower().startswith(prefix) and not prefix.startswith(buffered.strip().lower()):
+            yield leading + buffered if opening else buffered

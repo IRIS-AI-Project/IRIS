@@ -510,5 +510,5 @@ def reminder_skill(service: ReminderService, context: Callable[[], dict]) -> Ski
             "display_due_at": utc_date(item["due_at"]).astimezone(display_zone).isoformat(),
             "timezone_label": item["timezone_label"], "rescheduled": rescheduling}
 
-    return Skill("create_reminder", "Вызови этот навык для явной просьбы поставить локальное напоминание, будильник или таймер. Передай короткий текст задачи, срок проверит Iris. О выполнении говори только после результата навыка. Текущее местное время: " + service.now().astimezone().isoformat(),
+    return Skill("create_reminder", "Вызови этот навык для явной просьбы поставить локальное напоминание, будильник или таймер. Передай короткий текст задачи, срок проверит Iris. О выполнении говори только после результата навыка.",
         ReminderSkillArguments, execute, lambda: explicit_reminder(context().get("text", "")))

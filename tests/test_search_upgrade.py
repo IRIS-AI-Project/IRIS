@@ -75,7 +75,7 @@ async def test_acknowledgement_stays_local_and_needs_no_extra_generation(monkeyp
 @pytest.mark.anyio
 async def test_native_voice_waiting_reaction_survives_streaming_and_is_not_spoken_twice(monkeypatch):
     from apps.backend.app.llm.providers import deepseek as module
-    from apps.backend.app.llm.providers.deepseek import DeepSeekProvider
+    from tests.test_native_conversation_tools import DeepSeekProvider
     from tests.test_deepseek_provider import FakeClient, FakeStream, _settings, _chunk
     from tests.test_native_conversation_tools import tool_chunk
     monkeypatch.setattr("apps.backend.app.agents.character.agent._SEARCH_ACK_DELAY_SECONDS", .001)

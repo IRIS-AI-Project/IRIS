@@ -51,7 +51,8 @@ describe("окружение и гео", () => {
   });
   it("оставляет управление ключами в отдельном разделе и не меняет режим при открытии", async () => {
     render(<Harness initial={{ search_api_keys_configured: { tavily: true } }} />);
-    expect(screen.getByLabelText(/Источник веб-поиска/)).toHaveValue("deepseek");
+    expect(screen.getByText("Источник веб-поиска").parentElement).toHaveTextContent("DeepSeek");
+    expect(screen.queryByLabelText(/Источник веб-поиска/)).toBeNull();
     expect(screen.queryByLabelText(/API-ключ поискового сервиса/)).toBeNull();
     expect(document.querySelector('input[type="password"]')).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Настроить API-ключ" }));
@@ -60,10 +61,10 @@ describe("окружение и гео", () => {
     await screen.findByText(/Окружение пока недоступно/);
     expect(screen.queryByText("Загрузка…")).toBeNull();
   });
-  it("блокирует выбор источника при выключенном поиске, сохраняя выбор", () => {
+  it("показывает единственный источник даже для старых настроек с выключенным поиском", () => {
     render(<Harness initial={{ web_search_enabled: false, web_search_provider: "tavily" }} />);
-    expect(screen.getByLabelText(/Источник веб-поиска/)).toBeDisabled();
-    expect(screen.getByLabelText(/Источник веб-поиска/)).toHaveValue("tavily");
+    expect(screen.queryByLabelText(/Источник веб-поиска/)).toBeNull();
+    expect(screen.getByText("Источник веб-поиска").parentElement).toHaveTextContent("DeepSeek");
   });
   it("откатывает переключатель после ошибки и применяет успешный повтор", async () => {
     api.updateRuntimeSettings.mockRejectedValueOnce(new Error("offline"));

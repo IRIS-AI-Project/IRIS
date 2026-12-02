@@ -26,6 +26,7 @@ class BuiltContext:
     response_target_text: str | None = None
     response_target_message_ids: tuple[str, ...] = ()
     response_target_anchors: tuple[str, ...] = ()
+    previous_assistant_reply: str = ""
 
 
 class ContextManager:
@@ -426,6 +427,13 @@ class ContextManager:
         )
         ambient_entries = [self._ambient_entry(row) for row in ambient_rows[-6:]]
         dropped_turn_count = 0
+        # Window slicing (LIMIT recent_turns * 2) after consecutive user turns can start
+        # on an orphaned assistant reply whose prompting user message fell outside the window;
+        # DeepSeek built-in web search rejects non-system dialogue starting with assistant.
+        while recent_turns and not any(item.role == "user" for item in recent_turns[0]):
+            dropped_turn = recent_turns.pop(0)
+            temporal_marker_count -= sum(1 for item in dropped_turn if item.role == "system")
+            dropped_turn_count += 1
 
         def ambient_message() -> ChatMessage | None:
             if not ambient_entries:
@@ -452,29 +460,31 @@ class ContextManager:
         selected_topics.sort(key=lambda x: x[0])
 
         def assemble() -> list[ChatMessage]:
+            # Place invariant / append-only history before query-dependent blocks
+            # so DeepSeek KV prefix caching spans identity + recent turns.
             messages = [identity]
-            if temporal_message is not None:
-                messages.append(temporal_message)
-            if task_frame.active:
-                messages.append(ChatMessage(role="system", content=task_frame.prompt()))
             if style_prompt:
                 messages.append(ChatMessage(role="system", content=style_prompt))
+            messages.extend(message for turn in recent_turns for message in turn)
+            if rolling_message is not None:
+                messages.append(rolling_message)
+            messages.extend(message for _, message in selected_summaries)
+            messages.extend(message for _, message in selected_topics)
+            messages.extend(message for _, message in selected_memories)
+            messages.extend(message for _, message in selected_loops)
+            if subjective_reflection is not None:
+                messages.append(subjective_reflection[1])
             if pending_followup_message is not None:
                 messages.append(pending_followup_message)
             if clarification_message is not None:
                 messages.append(clarification_message)
-            messages.extend(message for _, message in selected_loops)
-            messages.extend(message for _, message in selected_memories)
-            messages.extend(message for _, message in selected_topics)
-            if rolling_message is not None:
-                messages.append(rolling_message)
-            messages.extend(message for _, message in selected_summaries)
-            if subjective_reflection is not None:
-                messages.append(subjective_reflection[1])
+            if task_frame.active:
+                messages.append(ChatMessage(role="system", content=task_frame.prompt()))
             observed = ambient_message()
             if observed is not None:
                 messages.append(observed)
-            messages.extend(message for turn in recent_turns for message in turn)
+            if temporal_message is not None:
+                messages.append(temporal_message)
             return messages
 
         # Every continuity block has an independent cap before the final
@@ -606,6 +616,10 @@ class ContextManager:
             response_target_text,
             response_target_message_ids,
             response_target_anchors,
+            previous_assistant_reply=(
+                str(previous_assistant_row.get("corrected_content") or previous_assistant_row.get("content") or "")
+                if previous_assistant_row else ""
+            ),
         )
         self.last = built
         return built
@@ -936,9 +950,11 @@ class ContextManager:
             )
         for row in rows:
             role = str(row["role"])
+            from apps.backend.app.llm.web_search import provider_history_fields
             message = ChatMessage(
                 role=role,
                 content=str(row.get("corrected_content") or row.get("content") or ""),
+                **provider_history_fields(row.get("provider_payload")),
             )
             if role == "assistant" and turns and any(
                 item.role == "user" for item in turns[-1]

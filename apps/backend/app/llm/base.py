@@ -36,6 +36,8 @@ class ChatMessage(BaseModel):
     tool_calls: list[dict] | None = None
     tool_call_id: str | None = None
     file_ids: list[str] = Field(default_factory=list, exclude=True, repr=False)
+    server_tool_calls: list[dict] | None = None
+    provider_content: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class LLMUsage(BaseModel):
@@ -79,6 +81,7 @@ class LLMProviderError(RuntimeError):
 
 class LLMProvider(ABC):
     supports_native_tools = False
+    supports_builtin_web = False
 
     async def generate_with_tools(self, messages: list[ChatMessage], *, tools: list[dict]) -> LLMResponse:
         return await self.generate(messages)

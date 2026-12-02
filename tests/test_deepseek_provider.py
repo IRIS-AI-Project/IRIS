@@ -16,6 +16,7 @@ from apps.backend.app.llm.base import (
 from apps.backend.app.llm.providers import deepseek as deepseek_module
 from apps.backend.app.llm.providers.deepseek import DeepSeekProvider
 from apps.backend.app.llm.telemetry import llm_telemetry
+from apps.backend.app.llm.web_search import builtin_web
 
 
 class FakeCompletions:
@@ -361,3 +362,176 @@ def test_llm_response_remains_backwards_compatible() -> None:
     assert response.latency_ms is None
     assert response.attempts == 1
     assert response.purpose is None
+
+
+def test_web_with_client_tools_expands_max_tokens_and_records_actual_telemetry(monkeypatch) -> None:
+    stream = FakeStream(
+        [
+            _chunk(
+                "Норм там всё.",
+                finish_reason="stop",
+                usage=SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=140,
+                    total_tokens=240,
+                    reasoning_tokens=120,
+                ),
+            )
+        ]
+    )
+    fake = FakeClient([stream])
+    monkeypatch.setattr(deepseek_module, "_shared_client", lambda *_: fake)
+    provider = DeepSeekProvider(_settings(llm_chat_live_max_tokens=500))
+    tools = [
+        {"type": "function", "function": {"name": "avatar_body", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+    ]
+
+    llm_telemetry.reset()
+
+    async def collect() -> str:
+        with llm_call_purpose("chat_live"):
+            with builtin_web(True, lambda _event: None, lambda _meta: None):
+                return "".join([part async for part in provider.stream_with_tools(_messages(), tools=tools)])
+
+    assert asyncio.run(collect()) == "Норм там всё."
+    call = fake.completions.calls[0]
+    assert call["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert call["max_tokens"] >= 4096
+    records = llm_telemetry.snapshot("5m")
+    assert len(records) == 1
+    assert records[0].thinking is True
+    assert records[0].max_tokens == call["max_tokens"]
+    llm_telemetry.reset()
+
+
+def test_stream_retries_without_thinking_when_length_exhausts_empty_stream(monkeypatch) -> None:
+    exhausted = FakeStream(
+        [
+            _chunk(
+                None,
+                finish_reason="length",
+                usage=SimpleNamespace(
+                    prompt_tokens=100,
+                    completion_tokens=500,
+                    total_tokens=600,
+                    reasoning_tokens=500,
+                ),
+            )
+        ]
+    )
+    recovered = FakeStream(
+        [
+            _chunk(
+                "Жива, не боись.",
+                finish_reason="stop",
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=12, total_tokens=112),
+            )
+        ]
+    )
+    fake = FakeClient([exhausted, recovered])
+    monkeypatch.setattr(deepseek_module, "_shared_client", lambda *_: fake)
+    provider = DeepSeekProvider(_settings(llm_chat_live_max_tokens=500))
+    tools = [
+        {"type": "function", "function": {"name": "avatar_body", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+    ]
+
+    llm_telemetry.reset()
+
+    async def collect() -> str:
+        with llm_call_purpose("chat_live"):
+            with builtin_web(True, lambda _event: None, lambda _meta: None):
+                return "".join([part async for part in provider.stream_with_tools(_messages(), tools=tools)])
+
+    assert asyncio.run(collect()) == "Жива, не боись."
+    assert len(fake.completions.calls) == 2
+    assert fake.completions.calls[0]["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert fake.completions.calls[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+    records = llm_telemetry.snapshot("5m")
+    assert [(r.status, r.finish_reason, r.thinking) for r in records] == [
+        ("empty", "length", True),
+        ("success", "stop", False),
+    ]
+    llm_telemetry.reset()
+
+
+def test_generate_with_tools_web_client_tools_expands_max_tokens(monkeypatch) -> None:
+    fake = FakeClient([_completion("Готово.", finish_reason="stop")])
+    monkeypatch.setattr(deepseek_module, "_shared_client", lambda *_: fake)
+    provider = DeepSeekProvider(_settings(llm_chat_json_max_tokens=700))
+    tools = [
+        {"type": "function", "function": {"name": "avatar_body", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}},
+    ]
+
+    llm_telemetry.reset()
+
+    async def run():
+        with llm_call_purpose("chat_json"):
+            with builtin_web(True, lambda _event: None, lambda _meta: None):
+                return await provider.generate_with_tools(_messages(), tools=tools)
+
+    response = asyncio.run(run())
+    assert response.content
+    call = fake.completions.calls[0]
+    assert call["extra_body"] == {"thinking": {"type": "enabled"}}
+    assert call["max_tokens"] >= 4096
+    records = llm_telemetry.snapshot("5m")
+    assert len(records) == 1
+    assert records[0].thinking is True
+    assert records[0].max_tokens == call["max_tokens"]
+    llm_telemetry.reset()
+
+
+def test_web_request_strips_leading_unpaired_assistant_and_keeps_subsequent_turns(monkeypatch) -> None:
+    fake = FakeClient([FakeStream([_chunk("Ок."), _chunk(finish_reason="stop")])])
+    monkeypatch.setattr(deepseek_module, "_shared_client", lambda *_: fake)
+    provider = DeepSeekProvider(_settings())
+    steps = [{"index": 0, "calls": [{"id": "c1", "type": "deepseek_web_search"}]}]
+    messages = [
+        ChatMessage(role="system", content="System rule"),
+        ChatMessage(role="assistant", content="Orphan opening reply"),
+        ChatMessage(role="user", content="Первый вопрос"),
+        ChatMessage(
+            role="assistant",
+            content="Прошлый ответ с поиском",
+            server_tool_calls=steps,
+            provider_content="Прошлый ответ с поиском",
+        ),
+        ChatMessage(role="user", content="Следующий вопрос"),
+    ]
+
+    async def collect() -> str:
+        with llm_call_purpose("chat_live"):
+            with builtin_web(True, lambda _event: None, lambda _meta: None):
+                return "".join([part async for part in provider.stream_with_tools(messages, tools=[])])
+
+    assert asyncio.run(collect()) == "Ок."
+    sent = fake.completions.calls[0]["messages"]
+    non_system = [(item["role"], item["content"]) for item in sent if item["role"] != "system"]
+    assert non_system == [
+        ("user", "Первый вопрос"),
+        ("assistant", "Прошлый ответ с поиском"),
+        ("user", "Следующий вопрос"),
+    ]
+    assert next(item for item in sent if item["role"] == "assistant")["server_tool_calls"] == steps
+
+
+def test_provider_logs_http_400_detail_without_altering_error_message(monkeypatch, caplog) -> None:
+    request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+    response = httpx.Response(400, request=request)
+    error = APIStatusError(
+        "Error code: 400 - {'error': {'message': 'invalid message role order'}}",
+        response=response,
+        body={"error": {"message": "invalid message role order"}},
+    )
+    fake = FakeClient([error])
+    monkeypatch.setattr(deepseek_module, "_shared_client", lambda *_: fake)
+    provider = DeepSeekProvider(_settings())
+
+    with caplog.at_level("WARNING"):
+        with pytest.raises(LLMProviderError, match="DeepSeek API returned HTTP 400"):
+            asyncio.run(provider.generate(_messages()))
+
+    assert any("invalid message role order" in record.message for record in caplog.records)

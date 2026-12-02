@@ -180,10 +180,9 @@ class RuntimeSettingsStore:
             # Voice is live-only since protocol v3. Keep the field readable for
             # old settings files, but never allow a persisted flag to disable it.
             values["live_conversation_enabled"] = True
-            if not values.get("web_search_deepseek_migrated", False):
-                values["web_search_provider"] = "deepseek"
+            values["web_search_provider"] = "deepseek"
             values["web_search_deepseek_migrated"] = True
-            values["web_search_free_only"] = values.get("web_search_provider", defaults.web_search_provider) != "deepseek"
+            values["web_search_free_only"] = False
             from apps.backend.app.voice.style import coerce_voice_style, coerce_voice_expression_level
             values["voice_tts_style"] = coerce_voice_style(values.get("voice_tts_style", defaults.voice_tts_style)).value
             values["voice_tts_expression_level"] = coerce_voice_expression_level(values.get("voice_tts_expression_level", defaults.voice_tts_expression_level)).value

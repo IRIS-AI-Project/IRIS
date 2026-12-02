@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import logging
@@ -9,6 +11,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from uuid import uuid4
+from datetime import UTC, datetime
 
 from openai import (
     APIConnectionError,
@@ -31,20 +34,119 @@ from apps.backend.app.llm.base import (
 )
 from apps.backend.app.llm.models import canonical_deepseek_model
 from apps.backend.app.llm.telemetry import llm_telemetry
+from apps.backend.app.llm.web_search import current_web_call, WEB_TOOLS, WEB_RULE, web_metadata
 from apps.backend.app.voice.latency import latency_mark, latency_once, latency_span
 
 logger = logging.getLogger(__name__)
+_CONVERSATION_PURPOSES = frozenset({"chat_json", "chat_live", "chat_task"})
 
 
 def _request_messages(messages: list[ChatMessage]) -> list[dict]:
     result = []
     for message in messages:
         item = message.model_dump(exclude_none=True)
+        if message.server_tool_calls and message.provider_content is not None:
+            item["content"] = message.provider_content
         if message.file_ids and message.role == "user":
             item["content"] = [{"type": "file", "file_id": identifier} for identifier in message.file_ids]
             item["content"].append({"type": "text", "text": message.content})
         result.append(item)
     return result
+
+
+def _plain(value):
+    if hasattr(value, "model_dump"):
+        value = value.model_dump(exclude_none=True)
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items()}
+    return value
+
+
+def _sanitize_web_messages(payload: list[dict]) -> list[dict]:
+    """Drop leading unpaired non-system turns before the first user message.
+
+    DeepSeek's built-in web search endpoints reject HTTP requests whose non-system
+    dialogue begins with an assistant turn instead of a user turn.
+    """
+    if not any(item.get("role") == "user" for item in payload):
+        return payload
+    seen_user = False
+    sanitized: list[dict] = []
+    for item in payload:
+        role = item.get("role")
+        if role == "user":
+            seen_user = True
+            sanitized.append(item)
+        elif role == "system" or seen_user:
+            sanitized.append(item)
+    return sanitized
+
+
+def _web_request(messages, tools, *, purpose: str | None = None):
+    scope = current_web_call()
+    scope = scope if scope is not None and scope.enabled else None
+    # ContextVars also propagate into background asyncio tasks. A memory or
+    # adjudication provider fork must not acquire server tools from its parent.
+    if purpose is not None and purpose not in _CONVERSATION_PURPOSES:
+        scope = None
+    payload = _request_messages(messages)
+    if scope is None:
+        return payload, tools, None
+    payload = _sanitize_web_messages(payload)
+    tools = [t for t in (tools or []) if t.get("function", {}).get("name") != "web_search"]
+    # Put the invariant policy before changing continuity/state, so consecutive
+    # turns can share its cache prefix. Keep the changing date out of that unit.
+    index = 1 if payload and payload[0].get("role") == "system" else 0
+    payload.insert(index, {"role": "system", "content": WEB_RULE})
+    payload.append({"role": "system", "content": "Текущая дата UTC: " + datetime.now(UTC).date().isoformat()})
+    return payload, [*tools, *WEB_TOOLS], scope
+
+
+_MIN_THINKING_MAX_TOKENS = 4096
+
+
+def _request_options(
+    profile: _RequestProfile,
+    tools: list[dict] | None,
+    web,
+    *,
+    force_disable_thinking: bool = False,
+) -> tuple[str, int]:
+    """Return effective `(thinking_type, max_tokens)` for a DeepSeek request.
+
+    DeepSeek counts reasoning tokens inside `max_tokens`, so dynamically
+    enabling thinking in web + client-tool mode needs sufficient headroom above
+    low non-thinking defaults (e.g. `500` in `chat_live`).
+    """
+    client_tools = any(t.get("type") == "function" for t in (tools or []))
+    if force_disable_thinking:
+        thinking = "disabled"
+    elif web:
+        thinking = "enabled" if client_tools else "disabled"
+    else:
+        thinking = profile.thinking
+    max_tokens = (
+        max(profile.max_tokens, _MIN_THINKING_MAX_TOKENS)
+        if thinking == "enabled" and (web or profile.thinking != "enabled")
+        else profile.max_tokens
+    )
+    return thinking, max_tokens
+
+
+def _web_character_reply(content):
+    from apps.backend.app.voice.directives import LiveDirectiveParser, clean_live_reply
+    try:
+        parsed = json.loads(content)
+        if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str):
+            return content
+    except ValueError:
+        pass
+    directive, _ = LiveDirectiveParser().feed(content)
+    return json.dumps({"reply": clean_live_reply(content),
+        "emotion": directive.emotion.value if directive else "neutral",
+        "gesture": directive.gesture if directive else "auto", "intent": "question"}, ensure_ascii=False)
 
 _ClientKey = tuple[str, str, float, int]
 
@@ -179,6 +281,7 @@ async def close_shared_clients() -> None:
 
 class DeepSeekProvider(LLMProvider):
     supports_native_tools = True
+    supports_builtin_web = True
 
     def __init__(
         self,
@@ -256,6 +359,8 @@ class DeepSeekProvider(LLMProvider):
             raise ValueError("DeepSeek API key is not configured")
 
         profile = self._profile(stream=False)
+        wire_messages, tools, web = _web_request(messages, tools, purpose=profile.purpose)
+        request_thinking, request_max_tokens = _request_options(profile, tools, web)
         started_at = time.perf_counter()
         request_id = uuid4().hex
         input_chars = sum(len(message.content) for message in messages)
@@ -269,10 +374,10 @@ class DeepSeekProvider(LLMProvider):
             self._model,
             profile.purpose,
             len(messages),
-            profile.max_tokens,
+            request_max_tokens,
         )
 
-        max_attempts = 1 if profile.purpose in {"chat_search_bridge", "text_editor", "text_editor_voice"} else _MAX_ATTEMPTS
+        max_attempts = 1 if web or profile.purpose in {"chat_search_bridge", "text_editor", "text_editor_voice"} else _MAX_ATTEMPTS
         for attempt in range(1, max_attempts + 1):
             attempt_started_at = time.perf_counter()
             latency_mark("llm.request_started", request_id=request_id, purpose=profile.purpose,
@@ -282,22 +387,35 @@ class DeepSeekProvider(LLMProvider):
             attempt_finish_reason: str | None = None
             try:
                 response = await client.chat.completions.create(
-                    model="deepseek-flash" if any(m.file_ids for m in messages) else self._model,
-                    messages=_request_messages(messages),
+                    model="deepseek-flash" if web or any(m.file_ids for m in messages) else self._model,
+                    messages=wire_messages,
                     temperature=temperature,
-                    response_format={"type": "json_object"},
-                    max_tokens=profile.max_tokens,
-                    extra_body={"thinking": {"type": profile.thinking}},
+                    **({} if web else {"response_format": {"type": "json_object"}}),
+                    max_tokens=request_max_tokens,
+                    extra_body={"thinking": {"type": request_thinking}},
                     **({"tools": tools, "tool_choice": "auto"} if tools else {}),
                 )
                 attempt_usage = _extract_usage(getattr(response, "usage", None))
                 aggregate_usage = _add_usage(aggregate_usage, attempt_usage)
                 choice = response.choices[0]
                 content = choice.message.content
+                if web:
+                    if _field(response, "error") or getattr(choice, "finish_reason", None) == "content_filter":
+                        raise OpenAIError("DeepSeek native web response failed or was refused")
+                    steps = _plain(_field(choice.message, "server_tool_calls")) or []
+                    annotations = _plain(_field(choice.message, "annotations")) or []
+                    if steps or annotations:
+                        web.complete({**web_metadata(steps, annotations, content or ""),
+                            "latency_ms": round(_latency_ms(started_at)),
+                            "tool_usage": _plain(_field(getattr(response, "usage", None), "server_tool_use")) or {}})
                 preamble = content
                 native_calls = _normalize_tool_calls(getattr(choice.message, "tool_calls", None))
+                if web and any(c["function"]["name"] == "web_search" for c in native_calls):
+                    raise OpenAIError("Unexpected local web_search call in native web mode")
                 if native_calls:
                     content = _skill_command(native_calls, live=False)
+                elif web and isinstance(content, str) and content.strip():
+                    content = _web_character_reply(content)
                 model = response.model or self._model
                 attempt_finish_reason = _optional_string(
                     getattr(choice, "finish_reason", None)
@@ -316,6 +434,8 @@ class DeepSeekProvider(LLMProvider):
                     status="cancelled",
                     error_type=type(exc).__name__,
                     attempt=attempt,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 self._record_failure(
                     profile=profile,
@@ -338,6 +458,8 @@ class DeepSeekProvider(LLMProvider):
                     status="error",
                     error_type=type(exc).__name__,
                     attempt=attempt,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 if attempt < max_attempts and _is_retryable(exc):
                     logger.warning(
@@ -373,6 +495,8 @@ class DeepSeekProvider(LLMProvider):
                     error_type=None,
                     attempt=attempt,
                     model=model,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 result = LLMResponse(
                     content=content,
@@ -409,6 +533,8 @@ class DeepSeekProvider(LLMProvider):
                 error_type=None,
                 attempt=attempt,
                 model=model,
+                thinking=request_thinking,
+                max_tokens=request_max_tokens,
             )
             # Empty or malformed provider output is a semantic failure, not a
             # transport failure. Higher layers already own their single repair
@@ -457,6 +583,8 @@ class DeepSeekProvider(LLMProvider):
             raise ValueError("DeepSeek API key is not configured")
 
         profile = self._profile(stream=True)
+        wire_messages, tools, web = _web_request(messages, tools, purpose=profile.purpose)
+        client_tools = any(t.get("type") == "function" for t in (tools or []))
         started_at = time.perf_counter()
         request_id = uuid4().hex
         input_chars = sum(len(message.content) for message in messages)
@@ -467,7 +595,17 @@ class DeepSeekProvider(LLMProvider):
         self._last_response = None
         self._last_call_metrics = None
 
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
+        max_attempts = 1 if web else _MAX_ATTEMPTS
+        attempt = 0
+        force_disable_thinking = False
+        while attempt < max_attempts:
+            attempt += 1
+            request_thinking, request_max_tokens = _request_options(
+                profile,
+                tools,
+                web,
+                force_disable_thinking=force_disable_thinking,
+            )
             attempt_started_at = time.perf_counter()
             latency_mark("llm.request_started", request_id=request_id, purpose=profile.purpose,
                          model=self._model, attempt=attempt, streaming=True,
@@ -479,24 +617,32 @@ class DeepSeekProvider(LLMProvider):
             first_text = True
             first_tool = True
             call_parts: dict[int, dict] = {}
+            server_active = False
+            server_steps, annotations = [], []
+            raw_web_content = []
+            web_usage = {}
             try:
                 response = await client.chat.completions.create(
-                    model="deepseek-flash" if any(m.file_ids for m in messages) else self._model,
-                    messages=_request_messages(messages),
+                    model="deepseek-flash" if web or any(m.file_ids for m in messages) else self._model,
+                    messages=wire_messages,
                     temperature=0.7,
                     stream=True,
                     stream_options={"include_usage": True},
-                    max_tokens=profile.max_tokens,
-                    extra_body={"thinking": {"type": profile.thinking}},
+                    max_tokens=request_max_tokens,
+                    extra_body={"thinking": {"type": request_thinking}},
                     **({"tools": tools, "tool_choice": "auto"} if tools else {}),
                 )
                 latency_mark("llm.headers_received", request_id=request_id, purpose=profile.purpose, attempt=attempt)
                 async for chunk in response:
+                    if web and _field(chunk, "error"):
+                        raise OpenAIError("DeepSeek native web stream failed")
                     model = _optional_string(getattr(chunk, "model", None)) or model
                     # Capture usage before reading choices. Current DeepSeek
                     # responses attach it to the final choice; older compatible
                     # streams used a separate chunk with an empty choices list.
                     chunk_usage = _extract_usage(getattr(chunk, "usage", None))
+                    if web:
+                        web_usage = _plain(_field(getattr(chunk, "usage", None), "server_tool_use")) or web_usage
                     attempt_usage = _add_usage(attempt_usage, chunk_usage)
                     aggregate_usage = _add_usage(aggregate_usage, chunk_usage)
                     choices = getattr(chunk, "choices", None)
@@ -510,6 +656,16 @@ class DeepSeekProvider(LLMProvider):
                         attempt_finish_reason = chunk_finish_reason
                         finish_reason = chunk_finish_reason
                     delta = getattr(choice, "delta", None)
+                    if web:
+                        event = _plain(_field(choice, "server_tool_event"))
+                        if isinstance(event, dict):
+                            server_active = True
+                            pending_content.clear()
+                            web.event(event)
+                        server_steps = _plain(_field(delta, "server_tool_calls")) or server_steps
+                        annotations = _plain(_field(delta, "annotations")) or annotations
+                        if chunk_finish_reason == "content_filter":
+                            raise OpenAIError("DeepSeek native web response was refused")
                     for part in getattr(delta, "tool_calls", None) or []:
                         if first_tool:
                             first_tool = False
@@ -522,10 +678,12 @@ class DeepSeekProvider(LLMProvider):
                             call["function"][field] += getattr(function, field, None) or ""
                     content = getattr(delta, "content", None)
                     if isinstance(content, str) and content:
+                        if web:
+                            raw_web_content.append(content)
                         if first_text:
                             first_text = False
                             latency_mark("llm.first_raw_text", request_id=request_id, purpose=profile.purpose, attempt=attempt)
-                        if tools:
+                        if tools and (not web or client_tools and not server_active):
                             latency_once("llm.buffering", request_id=request_id, hold_reason="native_tool_decision")
                             # A native call may follow a spoken preamble. Hold
                             # this decision response so it cannot reach TTS first.
@@ -535,7 +693,14 @@ class DeepSeekProvider(LLMProvider):
                             assembled.append(content)
                             latency_once("llm.first_released_text", request_id=request_id, purpose=profile.purpose, attempt=attempt)
                             yield content
+                if web and server_active and not server_steps:
+                    raise OpenAIError("DeepSeek native web stream ended without complete tool metadata")
+                if web and (server_steps or annotations):
+                    web.complete({**web_metadata(server_steps, annotations, "".join(raw_web_content)),
+                        "latency_ms": round(_latency_ms(started_at)), "tool_usage": web_usage})
                 native_calls = [call_parts[index] for index in sorted(call_parts)]
+                if web and (server_active and native_calls or any(c["function"]["name"] == "web_search" for c in native_calls)):
+                    raise OpenAIError("Unexpected mixed or local web_search call in native web mode")
                 if native_calls or pending_content:
                     content = _skill_command(native_calls, live=True) if native_calls else "".join(pending_content)
                     emitted_this_attempt = True
@@ -556,6 +721,8 @@ class DeepSeekProvider(LLMProvider):
                     error_type=type(exc).__name__,
                     attempt=attempt,
                     model=model,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 self._record_failure(
                     profile=profile,
@@ -579,10 +746,13 @@ class DeepSeekProvider(LLMProvider):
                     error_type=type(exc).__name__,
                     attempt=attempt,
                     model=model,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 # Retrying after yielding text would duplicate the visible prefix.
                 if (
                     not emitted_this_attempt
+                    and not web
                     and attempt < _MAX_ATTEMPTS
                     and _is_retryable(exc)
                 ):
@@ -619,6 +789,8 @@ class DeepSeekProvider(LLMProvider):
                     error_type=None,
                     attempt=attempt,
                     model=model,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
                 )
                 result = LLMResponse(
                     content="".join(assembled),
@@ -634,6 +806,41 @@ class DeepSeekProvider(LLMProvider):
                 self._record_success(result)
                 self._log_success(result)
                 return
+
+            if (
+                attempt_finish_reason == "length"
+                and request_thinking == "enabled"
+                and not force_disable_thinking
+                and not server_active
+                and not call_parts
+            ):
+                logger.warning(
+                    "DeepSeek stream exhausted max_tokens during thinking; retrying without thinking: "
+                    "model=%s purpose=%s attempt=%s max_tokens=%s",
+                    model,
+                    profile.purpose,
+                    attempt,
+                    request_max_tokens,
+                )
+                self._record_telemetry(
+                    request_id=request_id,
+                    profile=profile,
+                    messages=messages,
+                    input_chars=input_chars,
+                    streaming=True,
+                    usage=attempt_usage,
+                    finish_reason=attempt_finish_reason,
+                    attempt_started_at=attempt_started_at,
+                    status="empty",
+                    error_type=None,
+                    attempt=attempt,
+                    model=model,
+                    thinking=request_thinking,
+                    max_tokens=request_max_tokens,
+                )
+                force_disable_thinking = True
+                max_attempts = max(max_attempts, attempt + 1)
+                continue
 
             logger.warning(
                 "DeepSeek stream was empty: model=%s purpose=%s attempt=%s finish_reason=%s",
@@ -655,6 +862,8 @@ class DeepSeekProvider(LLMProvider):
                 error_type=None,
                 attempt=attempt,
                 model=model,
+                thinking=request_thinking,
+                max_tokens=request_max_tokens,
             )
             self._record_failure(
                 profile=profile,
@@ -680,6 +889,12 @@ class DeepSeekProvider(LLMProvider):
 
     def _profile(self, *, stream: bool) -> _RequestProfile:
         purpose = current_llm_call_purpose() or self._purpose
+        if self._purpose != "auto" and self._purpose not in _CONVERSATION_PURPOSES:
+            # Specialized providers own their budget even when a background
+            # task inherited a parent's chat_task (thinking-enabled) context.
+            # Explicit repairs within that same job family still override it.
+            if purpose != self._purpose and not purpose.startswith(self._purpose + "_"):
+                purpose = self._purpose
         if purpose == "auto":
             purpose = "chat_live" if stream else "chat_json"
         setting_name, default = _PROFILE_SETTINGS.get(
@@ -748,6 +963,8 @@ class DeepSeekProvider(LLMProvider):
         error_type: str | None,
         attempt: int,
         model: str | None = None,
+        thinking: str | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         measured = usage or LLMUsage()
         latency_mark("llm.request_completed", request_id=request_id, purpose=profile.purpose,
@@ -762,8 +979,8 @@ class DeepSeekProvider(LLMProvider):
                 purpose=profile.purpose,
                 model=model or self._model,
                 streaming=streaming,
-                thinking=profile.thinking == "enabled",
-                max_tokens=profile.max_tokens,
+                thinking=(thinking or profile.thinking) == "enabled",
+                max_tokens=profile.max_tokens if max_tokens is None else max_tokens,
                 message_count=len(messages),
                 input_chars=input_chars,
                 usage_available=usage is not None,
@@ -788,6 +1005,12 @@ class DeepSeekProvider(LLMProvider):
     @staticmethod
     def _raise_provider_error(exc: Exception, *, streaming: bool) -> None:
         if isinstance(exc, APIStatusError):
+            logger.warning(
+                "DeepSeek API HTTP error: status=%s streaming=%s detail=%s",
+                exc.status_code,
+                streaming,
+                _root_exception_detail(exc),
+            )
             raise LLMProviderError(
                 f"DeepSeek API returned HTTP {exc.status_code}"
             ) from exc

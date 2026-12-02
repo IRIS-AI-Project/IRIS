@@ -47,6 +47,7 @@ from apps.backend.app.environment.search_service import SearchService, SearchTur
 from apps.backend.app.environment.news_intent import news_request_text
 from apps.backend.app.agents.character.news_followup import dependent_news_question, select_news_reference, reference_context
 from apps.backend.app.agents.character.search_intent import SearchRequest as _SearchRequest, plan_search, needs_query_planner, contextual_search, search_requested, supplied_material, material_continuation, query_anchors, refinement_preserves_subject, factual_detail_question, requires_article_evidence, medical_fact_request, explicit_query_revision, contextual_query_revision
+from apps.backend.app.llm.web_search import builtin_web, iter_builtin_web, web_metadata
 from apps.backend.app.environment.release_evidence import release_question, release_domains, release_evidence_problem
 from apps.backend.app.schemas.character import (
     AffectCue,
@@ -170,6 +171,7 @@ class CharacterAgent:
         self._retrieval_deadline = None
         self._search_budget = None
         self._search_service_calls = 0
+        self._builtin_calls = {}
         self._search_session_id = ""
         self._search_user_text = ""
         self._search_operations = []
@@ -218,7 +220,7 @@ class CharacterAgent:
         self._skills.register(Skill(
             "web_search", "Проверяет неизвестные факты и свежие события. Составь короткий точный запрос, выбери первоисточники и запасную формулировку при необходимости. Придумай acknowledgement для ожидания в том же вызове. Для медицинских фактов передавай публичную тему без личного рассказа. Не угадывай даты и релизы.",
             SearchArguments, self._execute_search_skill,
-            lambda: (self._web_search_enabled() and getattr(self._situational_coordinator, "search_service", None) is not None
+            lambda: (not self._uses_builtin_web and self._web_search_enabled() and getattr(self._situational_coordinator, "search_service", None) is not None
                      and not self._search_performed and not (self.last_news_metadata or {}).get("sources")),
         ))
         for skill in skills:
@@ -435,12 +437,26 @@ class CharacterAgent:
 
     @staticmethod
     def _needs_body_context(user_text: str) -> bool:
-        # Tools stay available on every turn. Only the detailed pose report and
-        # duplicated action rules are conditional, not the capability itself.
+        # Keep body capability precise to body/pose/gesture turns so ordinary
+        # chat stays in fast non-thinking streaming mode without blocking skills.
         return bool(re.search(
-            r"(?iu)\b(?:рук\w*|голов\w*|глаз\w*|аватар\w*|жест\w*|поз[аыуе]|телом|"
-            r"подмиг\w*|помаш\w*|кивни|выпрямись|похлопай|фейспалм)\b", user_text,
+            r"(?iu)\b(?:рук\w*|голов\w*|глаз\w*|аватар\w*|жест\w*|поз[аыуе]|телом|тело\w*|плеч\w*|пал[ье]\w*|"
+            r"подмиг\w*|морг\w*|помаш\w*|маха\w*|кив[ану]\w*|кивок\w*|покача\w*|пожми|выпрями\w*|"
+            r"похлопа\w*|хлопа\w*|поклони\w*|поклон\w*|фейспалм\w*|почеш\w*|чеш\w*|укаж\w*|протян\w*|"
+            r"подним\w*|опуст\w*|поверн\w*|наклон\w*|закро[йю]\s+глаз\w*|откро[йю]\s+глаз\w*|"
+            r"(?:лев|прав)[уюой]{2}\s+(?:рук\w*|глаз\w*)|обе\s+руки|покаж\w*\s+класс|"
+            r"raise|lower|extend|wave|nod|shrug|clap|bow|blink|wink|point|facepalm|thumb|scratch|tilt|turn|"
+            r"hand|hands|head|eye|eyes|pose|body|posture|avatar|gesture)s?\b",
+            user_text,
         ))
+
+    def _body_tool_needed(self) -> bool:
+        if self._needs_body_context(self._current_user_action_text):
+            return True
+        return any(
+            isinstance(getattr(msg, "content", None), str) and self._needs_body_context(msg.content)
+            for msg in (self._bridge_context or ())[-2:]
+        )
 
     async def _resolve_situational_context(self, user_text: str, *, allow_search: bool = True) -> str | None:
         """Resolve Tier 1 micro-header and optional Tier 2 deep enrichment without double roundtrips."""
@@ -457,6 +473,12 @@ class CharacterAgent:
             r"местн\w*\s+новост\w*|где\s+я|мо[яй]\s+локаци\w*|weather)\b", user_text))
         if not environment_requested:
             manual_city, location_mode, weather_enabled = None, "off", False
+        if self._uses_builtin_web:
+            # Weather/time may enrich the prompt, but never start the old
+            # RSS/search pipeline while DeepSeek owns conversational retrieval.
+            self._turn_ambient = await self._situational_coordinator.get_ambient_header(
+                manual_city=manual_city, location_mode=location_mode, weather_enabled=weather_enabled)
+            return self._turn_ambient
         native = getattr(self._llm_provider, "supports_native_tools", False)
         planned_news = bool(self._news_request_text or self._news_continuation)
         news_enabled = (getattr(self._runtime_settings, "news_enabled", True)
@@ -565,6 +587,7 @@ class CharacterAgent:
         self._bridge_context = [ChatMessage(role=m.role, content=m.content[:300]) for m in list(context)[-6:] if m.role in {"user", "assistant"}]
         self._bridge_context.append(ChatMessage(role="user", content=user_text[:500]))
         self._search_service_calls = 0
+        self._builtin_calls = {}
         self._search_budget = None
         self._search_entity = ""
         turn_intent = analyze_dialogue_turn(user_text, context)
@@ -581,6 +604,11 @@ class CharacterAgent:
         self._news_request_text = news_request_text(user_text, context)
         reader = getattr(self._history, "get_recent_retrieval_state", None)
         state = await asyncio.to_thread(reader, session_id) if callable(reader) else {}
+        if self._uses_builtin_web:
+            self._news_request_text = None
+            if search_process_question(user_text):
+                self._turn_lookup_suppressed = True
+            return None
         medical = medical_fact_request(user_text)
         if medical is not None and self._web_search_enabled():
             self._search_goal = medical.goal
@@ -778,7 +806,48 @@ class CharacterAgent:
             and getattr(self._runtime_settings, "web_search_enabled", True)
         )
 
+    @property
+    def _uses_builtin_web(self) -> bool:
+        return bool(getattr(self._llm_provider, "supports_builtin_web", False))
+
+    def _builtin_web_event(self, event):
+        if event.get("type") == "request_failed":
+            self.last_web_search_metadata = {**(self.last_web_search_metadata or {}),
+                "provider": "deepseek_native", "status": "cancelled" if event.get("cancelled") else "error",
+                "sources": [], "attempts": [], "cached": False}
+            self._search_progress("finished", **{k: v for k, v in self.last_web_search_metadata.items() if k != "provider_payload"})
+            return
+        call = event.get("call") or {}
+        if event.get("type") not in {"call_started", "call_completed"} or not isinstance(call, dict):
+            return
+        self._search_performed = True
+        if event.get("type") == "call_completed":
+            key = (str(event.get("step", 0)), str(call.get("id") or call.get("index", 0)))
+            self._builtin_calls[key] = call
+            self._builtin_web_complete(web_metadata([{"calls": list(self._builtin_calls.values())}], [], ""), finished=False)
+        phase = "searching" if (call.get("action") or {}).get("type") == "search" else "reading"
+        self._search_progress(phase, provider="deepseek_native")
+
+    def _builtin_web_complete(self, metadata, *, finished=True):
+        from apps.backend.app.environment.search_service import SearchSnapshot, SearchResult
+        self.last_web_search_metadata = metadata
+        self._search_performed = bool(metadata.get("attempts"))
+        self._turn_search_snapshot = SearchSnapshot(query=str(metadata.get("query") or ""),
+            results=tuple(SearchResult(title=s["title"], snippet=s.get("evidence", ""), url=s["url"],
+                provider="deepseek_native", page_status=s.get("page_status", "snippet")) for s in metadata.get("sources", [])),
+            status=metadata["status"], provider="deepseek_native", attempts=tuple(metadata.get("attempts", [])))
+        if finished:
+            self._search_progress("finished", **{k: v for k, v in metadata.items() if k != "provider_payload"})
+
+    def _builtin_scope(self):
+        if not self._uses_builtin_web:
+            return nullcontext()
+        allowed = self._web_search_enabled() and not self._supplied_material_turn and not sensitive_query(self._search_user_text)
+        return builtin_web(allowed, self._builtin_web_event, self._builtin_web_complete)
+
     async def _execute_search_skill(self, arguments):
+        if self._uses_builtin_web:
+            raise ValueError("Conversational web search is owned by DeepSeek server tools")
         request = self._decode_search_request(arguments.model_dump(exclude_none=True))
         if request is None:
             raise ValueError("Invalid search arguments")
@@ -899,20 +968,49 @@ class CharacterAgent:
                 "не обвиняй пользователя или renderer и не оправдывайся 'это не я'. Слова 'подтверждено' и 'телеметрия' не нужны при обычном успешном жесте."))
         return followup
 
+    def _conversation_tools(self):
+        if self._skill_called:
+            return []
+        tools = self._skills.tools()
+        if not tools:
+            return tools
+        from apps.backend.app.reminders import explicit_reminder
+        excluded: set[str] = set()
+        if not self._body_tool_needed():
+            excluded.add("avatar_body")
+        if not explicit_reminder(self._reminder_user_text):
+            excluded.add("create_reminder")
+        if not excluded:
+            return tools
+        return [tool for tool in tools if tool.get("function", {}).get("name") not in excluded]
+
     async def _skill_model_generate(self, messages):
-        tools = self._skills.tools() if not self._skill_called else []
+        tools = self._conversation_tools()
         generate = getattr(self._llm_provider, "generate_with_tools", None)
-        with llm_call_purpose("chat_task") if self._task_reasoning else nullcontext():
+        with self._builtin_scope(), llm_call_purpose("chat_task") if self._task_reasoning else nullcontext():
             return await generate(messages, tools=tools) if tools and callable(generate) else await self._llm_provider.generate(messages)
 
     async def _skill_model_stream(self, messages):
-        tools = self._skills.tools() if not self._skill_called else []
+        tools = self._conversation_tools()
         stream = getattr(self._llm_provider, "stream_with_tools", None)
-        iterator = stream(messages, tools=tools) if tools and callable(stream) else self._llm_provider.stream(messages)
-        with llm_call_purpose("chat_task") if self._task_reasoning else nullcontext():
-            async with aclosing(iterator):
-                async for delta in iterator:
-                    yield delta
+        async_stream = stream(messages, tools=tools) if tools and callable(stream) else self._llm_provider.stream(messages)
+        allowed = (
+            self._uses_builtin_web
+            and self._web_search_enabled()
+            and not self._supplied_material_turn
+            and not sensitive_query(self._search_user_text)
+        )
+        step_scope = (lambda: llm_call_purpose("chat_task")) if self._task_reasoning else None
+        async with aclosing(iter_builtin_web(
+            async_stream,
+            active=self._uses_builtin_web,
+            enabled=allowed,
+            event=self._builtin_web_event,
+            complete=self._builtin_web_complete,
+            step_scope=step_scope,
+        )) as wrapped_stream:
+            async for delta in wrapped_stream:
+                yield delta
 
     @staticmethod
     def _live_skill_request(content):
@@ -1141,6 +1239,8 @@ class CharacterAgent:
             raise
 
     async def _perform_web_search(self, query):
+        if self._uses_builtin_web:
+            raise ValueError("The local search pipeline is not used by the DeepSeek conversation provider")
         if self._turn_lookup_suppressed:
             return None
         if self._search_performed:
@@ -1209,6 +1309,9 @@ class CharacterAgent:
             "Начни с фактов по вопросу. Для сводки выбери отдельные события из нужного региона и периода; "
             "афиша и рубрикатор их не подтверждают. Без даты не подтверждай период. Не делай вывод, что событий не было. "
             "Если важная деталь неизвестна, назови саму деталь. Заголовки, обрывки текста и работу поиска не обсуждай. "
+            "Если не просили подробно, перескажи результат одним коротким живым абзацем (2–4 предложения) в характере Iris: "
+            "говори просто и прямо в текущем регистре, шутка или крепкое слово — по ситуации; "
+            "дай главную суть и максимум 1–2 округлённые цифры, без россыпи дневных процентов и без сокращений (и.о., трлн, CEO пиши полными словами как вслух). "
         )
         format_rule = "Ответь live-репликой с avatar-тегом." if live else "Ответь JSON Character Protocol v3."
         budget = max(0, max_chars - len(rules) - len(format_rule) - 4)
@@ -1463,7 +1566,7 @@ class CharacterAgent:
             if built_context is not None
             else []
         )
-        previous_assistant_reply = self._previous_assistant_reply(context)
+        previous_assistant_reply = self._previous_assistant_reply(context, built_context)
         previous_assistant_id = (
             str(built_context.diagnostics.get("previous_assistant_message_id"))
             if built_context and built_context.diagnostics.get("previous_assistant_message_id")
@@ -1484,17 +1587,20 @@ class CharacterAgent:
         ]
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
-        if self._avatar_service is not None and self._needs_body_context(prompt_user_text):
-            messages.append(ChatMessage(role="system", content=AVATAR_CONTROL_RULES + "\nСостояние твоего аватара сейчас (телеметрия): " + json.dumps(await self._avatar_service.body_status(), ensure_ascii=False)))
-        if self._document_prompt:
-            messages.append(ChatMessage(role="system", content=self._document_prompt))
         skill_rule = self._skills.prompt(live=False, native=getattr(self._llm_provider, "supports_native_tools", False))
-        if skill_rule:
-            messages.append(ChatMessage(role="system", content=skill_rule))
         if model_routing_candidate:
             messages.append(
                 ChatMessage(role="system", content=character_coding_routing_prompt(live=False))
             )
+        if skill_rule:
+            messages.append(ChatMessage(role="system", content=skill_rule))
+            if not self._uses_builtin_web:
+                messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
+        messages.extend(context)
+        if self._avatar_service is not None and self._needs_body_context(prompt_user_text):
+            messages.append(ChatMessage(role="system", content=AVATAR_CONTROL_RULES + "\nСостояние твоего аватара сейчас (телеметрия): " + json.dumps(await self._avatar_service.body_status(), ensure_ascii=False)))
+        if self._document_prompt:
+            messages.append(ChatMessage(role="system", content=self._document_prompt))
         if state_context:
             messages.append(
                 ChatMessage(
@@ -1502,7 +1608,6 @@ class CharacterAgent:
                     content=character_state_prompt(state_context, live=False),
                 )
             )
-        messages.extend(context)
         if situational_context:
             messages.append(
                 ChatMessage(
@@ -1534,8 +1639,6 @@ class CharacterAgent:
         variety = speech_variety_prompt(context, getattr(self._runtime_settings, "speech_discouraged_words", ())) if pacing.mode != "constrained" else ""
         if variety or self._speech_feedback_prompt:
             messages.append(ChatMessage(role="system", content=variety + "\n" + self._speech_feedback_prompt))
-        if skill_rule:
-            messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
         messages.append(ChatMessage(role="user", content=prompt_user_text, file_ids=self._document_file_ids))
         empty_reply = self._empty_model_fallback(prompt_user_text)
 
@@ -1874,7 +1977,8 @@ class CharacterAgent:
             grounded = measured_reply(self.last_skill_metadata["status"], self.last_skill_metadata.get("body_result"))
             # This short acknowledgement follows an already performed action.
             # Buffer it so it cannot replay the same gesture or leak a false claim.
-            raw = "".join([delta async for delta in self._guarded_live_stream(messages, **guard_options)])
+            async with aclosing(self._guarded_live_stream(messages, **guard_options)) as guarded_stream:
+                raw = "".join([delta async for delta in guarded_stream])
             from apps.backend.app.voice.directives import LiveDirectiveParser, clean_live_reply
             directive, _ = LiveDirectiveParser().feed(raw)
             mood = directive.emotion.value if directive is not None and directive.emotion not in {Emotion.WINK, Emotion.WINK_LEFT} else "neutral"
@@ -1882,19 +1986,20 @@ class CharacterAgent:
             yield f"[[avatar emotion={mood} gesture=none intensity=0.7]] " + (grounded or clean_live_reply(raw) or "Готово.")
             return
         buffered = ""
-        async for delta in self._without_repeated_search_bridge(self._guarded_live_stream(messages, **guard_options)):
-            buffered += delta
-            stripped, pending_avatar = self._live_search_opening(buffered)
-            if pending_avatar and len(buffered) <= 1024:
-                continue
-            lower = stripped.lower()
-            if pending_skill(lower):
-                continue
-            if self._pending_search_promise(buffered) or self._search_reply_requires_repair(buffered):
-                continue
-            buffered = self._strip_completed_search_promise(buffered)
-            yield buffered
-            buffered = ""
+        async with aclosing(self._without_repeated_search_bridge(self._guarded_live_stream(messages, **guard_options))) as stream:
+            async for delta in stream:
+                buffered += delta
+                stripped, pending_avatar = self._live_search_opening(buffered)
+                if pending_avatar and len(buffered) <= 1024:
+                    continue
+                lower = stripped.lower()
+                if pending_skill(lower):
+                    continue
+                if self._pending_search_promise(buffered) or self._search_reply_requires_repair(buffered):
+                    continue
+                buffered = self._strip_completed_search_promise(buffered)
+                yield buffered
+                buffered = ""
         if buffered:
             if self._search_reply_requires_repair(buffered):
                 yield await self._repair_search_promise(messages, live=True)
@@ -1914,56 +2019,63 @@ class CharacterAgent:
         if self.last_news_metadata is not None:
             # A news answer is short. Hold it until we know the model supplied
             # actual headlines rather than a preamble followed by a promise.
-            content = "".join([d async for d in self._without_repeated_search_bridge(self._guarded_live_stream(messages, **guard_options))])
+            async with aclosing(self._without_repeated_search_bridge(self._guarded_live_stream(messages, **guard_options))) as news_stream:
+                content = "".join([d async for d in news_stream])
             if self._search_promise_only(content) or self._news_evidence_denied(content) or self._live_skill_request(content)[0]:
                 content = await self._repair_search_promise(messages, live=True)
             yield content
             return
         initial = self._without_repeated_search_bridge(self._guarded_live_stream(messages, **guard_options))
         buffered = ""
-        async for delta in initial:
-            buffered += delta
-            stripped, pending_avatar = self._live_search_opening(buffered)
-            if pending_avatar and len(buffered) <= 1024:
-                continue
-            lower = stripped.lower()
-            may_be_search = pending_skill(lower)
-            if may_be_search:
-                if "]]" not in stripped and len(stripped) <= MAX_SKILL_COMMAND_CHARS:
+        followup_messages = None
+        async with aclosing(initial):
+            async for delta in initial:
+                buffered += delta
+                stripped, pending_avatar = self._live_search_opening(buffered)
+                if pending_avatar and len(buffered) <= 1024:
                     continue
-                # Providers deliver usage after the final text delta. Drain the
-                # short hidden command before switching streams, otherwise its
-                # token cost disappears from the turn's durable accounting.
-                if len(stripped) <= MAX_SKILL_COMMAND_CHARS:
-                    async for remainder in initial:
-                        buffered += remainder
-                        if len(buffered) > MAX_SKILL_COMMAND_CHARS:
-                            break
-                await initial.aclose()
-                _, skill_call = self._live_skill_request(buffered)
-                self._remember_search_usage()
-                async with aclosing(self._wait_for_lookup(
-                    self._perform_skill(skill_call, legacy_search=stripped.lower().startswith(_LIVE_WEB_SEARCH_PREFIX)),
-                    acknowledge=skill_call is not None and skill_call.name == "web_search" and not self._search_performed and self._web_search_enabled(),
-                )) as waiting:
-                    async for acknowledgement, result in waiting:
-                        if acknowledgement:
-                            yield acknowledgement
-                        else:
-                            skill_result = result
-                followup_messages = self._skill_followup_messages(messages, skill_result, live=True,
-                                                                    command=buffered.strip())
-                async for visible in self._live_stream_after_search(followup_messages, guard_options):
-                    yield visible
+                lower = stripped.lower()
+                may_be_search = pending_skill(lower)
+                if may_be_search:
+                    if "]]" not in stripped and len(stripped) <= MAX_SKILL_COMMAND_CHARS:
+                        continue
+                    # Providers deliver usage after the final text delta. Drain the
+                    # short hidden command before switching streams, otherwise its
+                    # token cost disappears from the turn's durable accounting.
+                    if len(stripped) <= MAX_SKILL_COMMAND_CHARS:
+                        async for remainder in initial:
+                            buffered += remainder
+                            if len(buffered) > MAX_SKILL_COMMAND_CHARS:
+                                break
+                    await initial.aclose()
+                    _, skill_call = self._live_skill_request(buffered)
+                    self._remember_search_usage()
+                    async with aclosing(self._wait_for_lookup(
+                        self._perform_skill(skill_call, legacy_search=stripped.lower().startswith(_LIVE_WEB_SEARCH_PREFIX)),
+                        acknowledge=skill_call is not None and skill_call.name == "web_search" and not self._search_performed and self._web_search_enabled(),
+                    )) as waiting:
+                        async for acknowledgement, result in waiting:
+                            if acknowledgement:
+                                yield acknowledgement
+                            else:
+                                skill_result = result
+                    followup_messages = self._skill_followup_messages(messages, skill_result, live=True,
+                                                                        command=buffered.strip())
+                    buffered = ""
+                    break
+                if self._pending_search_promise(buffered) or self._search_reply_requires_repair(buffered):
+                    continue
+                if self._search_performed:
+                    buffered = self._strip_completed_search_promise(buffered)
+                yield buffered
+                buffered = ""
+                async for remainder in initial:
+                    yield remainder
                 return
-            if self._pending_search_promise(buffered) or self._search_reply_requires_repair(buffered):
-                continue
-            if self._search_performed:
-                buffered = self._strip_completed_search_promise(buffered)
-            yield buffered
-            buffered = ""
-            async for remainder in initial:
-                yield remainder
+        if followup_messages is not None:
+            async with aclosing(self._live_stream_after_search(followup_messages, guard_options)) as after_stream:
+                async for visible in after_stream:
+                    yield visible
             return
         if buffered:
             if self._search_reply_requires_repair(buffered):
@@ -1980,8 +2092,9 @@ class CharacterAgent:
             skill_result = await self._perform_skill(skill_call, legacy_search=stripped.lower().startswith(_LIVE_WEB_SEARCH_PREFIX))
             followup_messages = self._skill_followup_messages(messages, skill_result, live=True,
                                                                 command=buffered.strip())
-            async for visible in self._live_stream_after_search(followup_messages, guard_options):
-                yield visible
+            async with aclosing(self._live_stream_after_search(followup_messages, guard_options)) as after_stream:
+                async for visible in after_stream:
+                    yield visible
 
     def _truthful_search_reply(self, content, *, streaming=False):
         snapshot = self._turn_search_snapshot
@@ -2039,34 +2152,45 @@ class CharacterAgent:
         had_text = False
         removed_commentary = False
         latency_once("agent.guard_hold", hold_reason="search_truthfulness")
-        if search_process_question(self._search_user_text):
+        async with aclosing(stream):
+            if search_process_question(self._search_user_text):
+                async for delta in stream:
+                    buffered += delta
+                yield self._truthful_search_reply(buffered)
+                return
+
+            def check(sentence):
+                nonlocal had_text, removed_commentary
+                checked = self._truthful_search_reply(sentence, streaming=True)
+                visible, _ = self._live_search_opening(checked)
+                had_text |= bool(visible)
+                removed_commentary |= checked != sentence and not visible
+                if checked and checked != sentence and not checked[-1].isspace() and (space := re.search(r"\s+$", sentence)):
+                    checked += space[0]
+                return checked
+
+            search_cue_re = re.compile(
+                r"(?iu)(?:гугл|поиск|иска|ищ|поищ|нары|наш[ёл]|выдач|глян|чекн|провер|источник|сайт|ссылк|"
+                r"интернет|сет[иья]|стать|новост|публикац|отвал|сломал|не\s+работ|сейчас|щас|секунд|минут|"
+                r"search|googl|lookup|web|url|http)"
+            )
             async for delta in stream:
                 buffered += delta
-            yield self._truthful_search_reply(buffered)
-            return
-
-        def check(sentence):
-            nonlocal had_text, removed_commentary
-            checked = self._truthful_search_reply(sentence, streaming=True)
-            visible, _ = self._live_search_opening(checked)
-            had_text |= bool(visible)
-            removed_commentary |= checked != sentence and not visible
-            if checked and checked != sentence and not checked[-1].isspace() and (space := re.search(r"\s+$", sentence)):
-                checked += space[0]
-            return checked
-
-        async for delta in stream:
-            buffered += delta
-            ready = []
-            while (match := re.search(r"[.!?](?:\s|$)|\n", buffered)):
-                end = match.end()
-                sentence, buffered = buffered[:end], buffered[end:]
-                ready.append(check(sentence))
-            if ready:
-                yield "".join(ready)
-            if len(buffered) > 1000:
-                yield check(buffered)
-                buffered = ""
+                ready = []
+                while True:
+                    match = re.search(r"[.!?](?:\s|$)|\n", buffered)
+                    if match is None and not self._search_performed and len(buffered) >= 24 and not search_cue_re.search(buffered):
+                        match = re.search(r"[,;—–:]\s+", buffered)
+                    if match is None:
+                        break
+                    end = match.end()
+                    sentence, buffered = buffered[:end], buffered[end:]
+                    ready.append(check(sentence))
+                if ready:
+                    yield "".join(ready)
+                if len(buffered) > 1000:
+                    yield check(buffered)
+                    buffered = ""
         if buffered:
             yield check(buffered)
         if removed_commentary and not had_text:
@@ -2147,6 +2271,9 @@ class CharacterAgent:
 
     async def _repair_search_promise(self, messages, *, live: bool) -> str:
         """A promise alone is not a completed turn; repair once before TTS."""
+        if self._uses_builtin_web:
+            reply = "Не удалось завершить проверку в этом ответе. Повтори вопрос, пожалуйста."
+            return reply if live else json.dumps({"reply": reply, "emotion": "neutral", "intent": "question"}, ensure_ascii=False)
         snapshot = self._turn_search_snapshot
         followup = None
         if self._turn_lookup_suppressed:
@@ -2249,8 +2376,14 @@ class CharacterAgent:
             )),
             ChatMessage(role="user", content="Последняя услышанная реплика (данные): " + transcript),
         ]
-        async for delta in self._llm_provider.stream(messages):
-            yield delta
+        stream = self._llm_provider.stream(messages)
+        try:
+            async for delta in stream:
+                yield delta
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     async def stream_user_message(
         self, session_id: str, user_text: str,
@@ -2358,7 +2491,7 @@ class CharacterAgent:
             if built_context is not None
             else []
         )
-        previous_assistant_reply = self._previous_assistant_reply(context)
+        previous_assistant_reply = self._previous_assistant_reply(context, built_context)
         previous_assistant_id = (
             str(built_context.diagnostics.get("previous_assistant_message_id"))
             if built_context and built_context.diagnostics.get("previous_assistant_message_id")
@@ -2370,17 +2503,20 @@ class CharacterAgent:
         ]
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
-        if self._avatar_service is not None and self._needs_body_context(prompt_user_text):
-            messages.append(ChatMessage(role="system", content=AVATAR_CONTROL_RULES + "\nСостояние твоего аватара сейчас (телеметрия): " + json.dumps(await self._avatar_service.body_status(), ensure_ascii=False)))
-        if self._document_prompt:
-            messages.append(ChatMessage(role="system", content=self._document_prompt))
         skill_rule = self._skills.prompt(live=True, native=getattr(self._llm_provider, "supports_native_tools", False))
-        if skill_rule:
-            messages.append(ChatMessage(role="system", content=skill_rule))
         if model_routing_candidate:
             messages.append(
                 ChatMessage(role="system", content=character_coding_routing_prompt(live=True))
             )
+        if skill_rule:
+            messages.append(ChatMessage(role="system", content=skill_rule))
+            if not self._uses_builtin_web:
+                messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
+        messages.extend(context)
+        if self._avatar_service is not None and self._needs_body_context(prompt_user_text):
+            messages.append(ChatMessage(role="system", content=AVATAR_CONTROL_RULES + "\nСостояние твоего аватара сейчас (телеметрия): " + json.dumps(await self._avatar_service.body_status(), ensure_ascii=False)))
+        if self._document_prompt:
+            messages.append(ChatMessage(role="system", content=self._document_prompt))
         if state_context:
             messages.append(
                 ChatMessage(
@@ -2388,7 +2524,6 @@ class CharacterAgent:
                     content=character_state_prompt(state_context, live=True),
                 )
             )
-        messages.extend(context)
         if situational_context:
             messages.append(
                 ChatMessage(
@@ -2418,8 +2553,6 @@ class CharacterAgent:
         variety = speech_variety_prompt(context, getattr(self._runtime_settings, "speech_discouraged_words", ())) if pacing.mode != "constrained" else ""
         if variety or self._speech_feedback_prompt:
             messages.append(ChatMessage(role="system", content=variety + "\n" + self._speech_feedback_prompt))
-        if skill_rule:
-            messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
         if room_context:
             messages.append(ChatMessage(role="system", content=room_context))
         messages.append(ChatMessage(role="user", content=prompt_user_text, file_ids=self._document_file_ids))
@@ -2448,45 +2581,47 @@ class CharacterAgent:
         visible_stream = latency_first_delta(
             self._live_stream_with_optional_search(messages, guard_options), "agent.guard_released",
         )
-        async for delta in latency_first_delta(self._truthful_search_stream(visible_stream), "agent.truthfulness_released"):
-            hold_opinion = hold_opinion or self._opinion_proposed
-            if not delta:
-                continue
-            if not route_checked:
-                route_buffer += delta
-                route_checked, confidence, delta = self._extract_live_coding_delegation(route_buffer)
-                if not route_checked:
+        truthful_stream = latency_first_delta(self._truthful_search_stream(visible_stream), "agent.truthfulness_released")
+        async with aclosing(truthful_stream):
+            async for delta in truthful_stream:
+                hold_opinion = hold_opinion or self._opinion_proposed
+                if not delta:
                     continue
-                route_buffer = ""
-                if confidence is not None:
-                    model_coding_reply = await self._accept_model_coding_delegation(
-                        None,
-                        session_id=session_id,
-                        user_text=effective_text,
-                        routing_candidate=True,
-                        confidence=confidence,
-                    )
-                    if model_coding_reply is not None:
-                        reply = (
-                            stored_reply_transform(model_coding_reply)
-                            if stored_reply_transform is not None
-                            else model_coding_reply
+                if not route_checked:
+                    route_buffer += delta
+                    route_checked, confidence, delta = self._extract_live_coding_delegation(route_buffer)
+                    if not route_checked:
+                        continue
+                    route_buffer = ""
+                    if confidence is not None:
+                        model_coding_reply = await self._accept_model_coding_delegation(
+                            None,
+                            session_id=session_id,
+                            user_text=effective_text,
+                            routing_candidate=True,
+                            confidence=confidence,
                         )
-                        if persist_reply is None:
-                            persist_reply = source_message is None
-                        result = await asyncio.to_thread(
-                            self._complete_forced_reply,
-                            session_id,
-                            reply,
-                            prompt_user_text,
-                            input_mode,
-                            persist_reply=persist_reply,
-                        )
-                        yield str(result["reply"])
-                        return
-            chunks.append(delta)
-            if not hold_reminder and not hold_opinion:
-                yield delta
+                        if model_coding_reply is not None:
+                            reply = (
+                                stored_reply_transform(model_coding_reply)
+                                if stored_reply_transform is not None
+                                else model_coding_reply
+                            )
+                            if persist_reply is None:
+                                persist_reply = source_message is None
+                            result = await asyncio.to_thread(
+                                self._complete_forced_reply,
+                                session_id,
+                                reply,
+                                prompt_user_text,
+                                input_mode,
+                                persist_reply=persist_reply,
+                            )
+                            yield str(result["reply"])
+                            return
+                chunks.append(delta)
+                if not hold_reminder and not hold_opinion:
+                    yield delta
         if not route_checked and route_buffer:
             _, _, remainder = self._extract_live_coding_delegation(route_buffer, final=True)
             if remainder:
@@ -2784,6 +2919,8 @@ class CharacterAgent:
             metadata.update(response_failed=True, response_failure_reason=self._response_guard_failure)
         if role == "assistant" and self.last_document_context:
             metadata["document_context"] = self.last_document_context
+        if role == "assistant" and self.last_web_search_metadata:
+            metadata["web_search"] = self.last_web_search_metadata
         try:
             return self._history.save_message(
                 session_id, role, content, input_mode=input_mode,
@@ -3033,12 +3170,14 @@ class CharacterAgent:
 
     async def _guarded_live_stream(self, messages, **options):
         if not getattr(self, "_single_word_required", False):
-            async for delta in self._relevance_guarded_live_stream(messages, **options):
-                yield delta
+            async with aclosing(self._relevance_guarded_live_stream(messages, **options)) as stream:
+                async for delta in stream:
+                    yield delta
             return
         # Hold only explicitly constrained answers; normal speech keeps its
         # first-sentence latency. Never trim a sentence into a false synonym.
-        raw = "".join([part async for part in self._relevance_guarded_live_stream(messages, **options)])
+        async with aclosing(self._relevance_guarded_live_stream(messages, **options)) as stream:
+            raw = "".join([part async for part in stream])
         control, _ = self._live_search_opening(raw)
         if pending_skill(control) or not self._violates_word_contract(raw):
             yield raw
@@ -3070,83 +3209,84 @@ class CharacterAgent:
         duplicate_guard = bool(previous_assistant_reply and not allows_repetition)
         previous_normalized = self._normalized_for_similarity(previous_assistant_reply)
         self._stage_opinion(None)
-        async for delta in opinion_stream(self._skill_model_stream(messages), self._stage_opinion):
-            if released:
-                yield delta
-                continue
-            buffered.append(delta)
-            opening = "".join(buffered)
-            control, pending_avatar = self._live_search_opening(opening)
-            lower = control.lower()
-            if (pending_avatar and len(opening) <= 1024) or (pending_skill(lower) and len(opening) <= MAX_SKILL_COMMAND_CHARS):
-                if pending_avatar or "]]" not in control:
+        async with aclosing(opinion_stream(self._skill_model_stream(messages), self._stage_opinion)) as guarded_stream:
+            async for delta in guarded_stream:
+                if released:
+                    yield delta
                     continue
+                buffered.append(delta)
+                opening = "".join(buffered)
+                control, pending_avatar = self._live_search_opening(opening)
+                lower = control.lower()
+                if (pending_avatar and len(opening) <= 1024) or (pending_skill(lower) and len(opening) <= MAX_SKILL_COMMAND_CHARS):
+                    if pending_avatar or "]]" not in control:
+                        continue
+                    released = True
+                    yield opening
+                    continue
+                # A bare greeting often ends the first sentence ("Ну? Я здесь.")
+                # and the actual accusation follows immediately. Extend the hold
+                # only for that suspicious opener; ordinary streaming keeps its
+                # original first-sentence latency and delta cadence.
+                sentence_count = len(re.findall(r"[.!?…](?:\s|$)", opening))
+                if sentence_count == 0 and len(opening) < 220:
+                    latency_once("agent.guard_hold", hold_reason="first_sentence")
+                    continue
+                suspicious_opener = bool(re.search(r"(?:^|\n)\s*(?:ну|а)\?\s*(?:я\s+здесь)?", opening.lower()))
+                # Only a genuinely recycled opening needs the extra sentence hold.
+                normalized_opening = self._normalized_for_similarity(control)
+                repeated_opening = bool(duplicate_guard and len(normalized_opening) >= 24
+                                        and previous_normalized.startswith(normalized_opening))
+                if repeated_opening and len(opening) < 1024:
+                    latency_once("agent.guard_hold", hold_reason="repeated_opening")
+                    # A prefix isn't a completed duplicate. Hold it for a bounded
+                    # chance to continue, rather than retrying a valid new answer.
+                    continue
+                required_sentences = 3 if status_check else 2 if suspicious_opener or require_pending_response or repeated_opening or required_anchors else 1
+                if sentence_count < required_sentences and len(opening) < 220:
+                    latency_once("agent.guard_hold", hold_reason="additional_sentences", required_sentences=required_sentences)
+                    continue
+                duplicate = self._stale_duplicate_assessment(opening, previous_assistant_reply, user_text)
+                if self._has_unconfirmed_continuity_accusation(opening) or self._has_unconfirmed_assistant_content_attribution(
+                    opening, previous_assistant_reply, user_text,
+                ) or (
+                    require_pending_response
+                    and self._appears_to_ignore_response_target(
+                        opening,
+                        response_target_anchors or [],
+                    )
+                ) or self._misses_required_anchors(opening, required_anchors or []) or duplicate["stale"] or self._has_ungrounded_status_question(opening, user_text):
+                    reason = (
+                        "missing_anchor" if self._misses_required_anchors(opening, required_anchors or [])
+                        else "stale_duplicate" if duplicate["stale"]
+                        else "ungrounded_status" if self._has_ungrounded_status_question(opening, user_text)
+                        else "continuity"
+                    )
+                    self._publish_relevance_guard("detected", previous_assistant_id, duplicate, require_pending_response, reason)
+                    if guard_diagnostics is not None:
+                        guard_diagnostics["relevance_guard"] = {
+                            "outcome": "detected", "reason": reason,
+                            "required_anchors": required_anchors or [],
+                        }
+                    retry = await self._live_guard_retry(
+                        messages,
+                        previous_assistant_reply,
+                        user_text,
+                        require_pending_response,
+                        required_anchors or [],
+                        response_target_text,
+                        response_target_anchors or [],
+                    )
+                    if self._response_guard_failure:
+                        self._publish_relevance_guard("fallback", previous_assistant_id, duplicate, require_pending_response, "retry_rejected")
+                    else:
+                        self._publish_relevance_guard("applied", previous_assistant_id, duplicate, require_pending_response, "retry_accepted")
+                    if guard_diagnostics is not None:
+                        guard_diagnostics["relevance_guard"]["outcome"] = "fallback" if self._response_guard_failure else "applied"
+                    yield retry
+                    return
                 released = True
                 yield opening
-                continue
-            # A bare greeting often ends the first sentence ("Ну? Я здесь.")
-            # and the actual accusation follows immediately. Extend the hold
-            # only for that suspicious opener; ordinary streaming keeps its
-            # original first-sentence latency and delta cadence.
-            sentence_count = len(re.findall(r"[.!?…](?:\s|$)", opening))
-            if sentence_count == 0 and len(opening) < 220:
-                latency_once("agent.guard_hold", hold_reason="first_sentence")
-                continue
-            suspicious_opener = bool(re.search(r"(?:^|\n)\s*(?:ну|а)\?\s*(?:я\s+здесь)?", opening.lower()))
-            # Only a genuinely recycled opening needs the extra sentence hold.
-            normalized_opening = self._normalized_for_similarity(control)
-            repeated_opening = bool(duplicate_guard and len(normalized_opening) >= 24
-                                    and previous_normalized.startswith(normalized_opening))
-            if repeated_opening and len(opening) < 1024:
-                latency_once("agent.guard_hold", hold_reason="repeated_opening")
-                # A prefix isn't a completed duplicate. Hold it for a bounded
-                # chance to continue, rather than retrying a valid new answer.
-                continue
-            required_sentences = 3 if status_check else 2 if suspicious_opener or require_pending_response or repeated_opening or required_anchors else 1
-            if sentence_count < required_sentences and len(opening) < 220:
-                latency_once("agent.guard_hold", hold_reason="additional_sentences", required_sentences=required_sentences)
-                continue
-            duplicate = self._stale_duplicate_assessment(opening, previous_assistant_reply, user_text)
-            if self._has_unconfirmed_continuity_accusation(opening) or self._has_unconfirmed_assistant_content_attribution(
-                opening, previous_assistant_reply, user_text,
-            ) or (
-                require_pending_response
-                and self._appears_to_ignore_response_target(
-                    opening,
-                    response_target_anchors or [],
-                )
-            ) or self._misses_required_anchors(opening, required_anchors or []) or duplicate["stale"] or self._has_ungrounded_status_question(opening, user_text):
-                reason = (
-                    "missing_anchor" if self._misses_required_anchors(opening, required_anchors or [])
-                    else "stale_duplicate" if duplicate["stale"]
-                    else "ungrounded_status" if self._has_ungrounded_status_question(opening, user_text)
-                    else "continuity"
-                )
-                self._publish_relevance_guard("detected", previous_assistant_id, duplicate, require_pending_response, reason)
-                if guard_diagnostics is not None:
-                    guard_diagnostics["relevance_guard"] = {
-                        "outcome": "detected", "reason": reason,
-                        "required_anchors": required_anchors or [],
-                    }
-                retry = await self._live_guard_retry(
-                    messages,
-                    previous_assistant_reply,
-                    user_text,
-                    require_pending_response,
-                    required_anchors or [],
-                    response_target_text,
-                    response_target_anchors or [],
-                )
-                if self._response_guard_failure:
-                    self._publish_relevance_guard("fallback", previous_assistant_id, duplicate, require_pending_response, "retry_rejected")
-                else:
-                    self._publish_relevance_guard("applied", previous_assistant_id, duplicate, require_pending_response, "retry_accepted")
-                if guard_diagnostics is not None:
-                    guard_diagnostics["relevance_guard"]["outcome"] = "fallback" if self._response_guard_failure else "applied"
-                yield retry
-                return
-            released = True
-            yield opening
         if not released and buffered:
             opening = "".join(buffered)
             control, pending_avatar = self._live_search_opening(opening)
@@ -3455,7 +3595,10 @@ class CharacterAgent:
         return instruction
 
     @staticmethod
-    def _previous_assistant_reply(context: list[ChatMessage]) -> str:
+    def _previous_assistant_reply(context: list[ChatMessage], built_context=None) -> str:
+        # The guard still needs the last reply when the provider's history must start with a user turn.
+        if built_context is not None and built_context.previous_assistant_reply:
+            return built_context.previous_assistant_reply
         return next((message.content for message in reversed(context) if message.role == "assistant"), "")
 
     @staticmethod

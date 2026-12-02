@@ -101,6 +101,30 @@ class AdjudicationResult:
         yield self.source
 
 
+_MAX_ADJUDICATOR_RECENT_TURNS = 12
+_MAX_ADJUDICATOR_RECENT_CHARS = 2800
+
+
+def _compact_group_context(group_context: dict) -> dict:
+    """Cap recent room turns sent to the adjudicator without mutating floor state."""
+    turns = group_context.get("recent_turns")
+    if not isinstance(turns, list) or (
+        len(turns) <= _MAX_ADJUDICATOR_RECENT_TURNS
+        and sum(len(str(turn.get("text", ""))) for turn in turns) <= _MAX_ADJUDICATOR_RECENT_CHARS
+    ):
+        return group_context
+    trimmed: list[dict] = []
+    remaining = _MAX_ADJUDICATOR_RECENT_CHARS
+    for turn in reversed(turns[-_MAX_ADJUDICATOR_RECENT_TURNS:]):
+        cost = len(str(turn.get("text", "")))
+        if trimmed and len(trimmed) >= 4 and cost > remaining:
+            break
+        remaining = max(0, remaining - cost)
+        trimmed.append(turn)
+    trimmed.reverse()
+    return {**group_context, "recent_turns": trimmed}
+
+
 class StructuredConversationAdjudicator:
     def __init__(
         self,
@@ -136,7 +160,7 @@ class StructuredConversationAdjudicator:
             return AdjudicationResult(fallback_decision, fallback_appraisal, "deterministic")
         user_payload: dict[str, object] = {"transcript": transcript, "speaker_role": speaker_role}
         if group_context is not None:
-            user_payload["group_context"] = group_context
+            user_payload["group_context"] = _compact_group_context(group_context)
         else:
             user_payload.update({
                 "cause_message_id": cause_message_id,

@@ -230,7 +230,7 @@ async def test_replacement_expiry_and_failed_deletion_retry():
     assert service.current("s") is None and remote.deleted[-1] == "file-api-second"
 
 
-def test_existing_settings_migrate_once_and_explicit_free_choice_survives(tmp_path):
+def test_existing_settings_always_use_deepseek_without_legacy_fallback(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"schema_version": 1, "settings": {"web_search_provider": "free"}}))
     store = RuntimeSettingsStore(path)
@@ -238,4 +238,4 @@ def test_existing_settings_migrate_once_and_explicit_free_choice_survives(tmp_pa
     assert loaded.web_search_provider == "deepseek" and not loaded.web_search_free_only
     loaded.web_search_provider = "free"
     store.save(loaded)
-    assert store.load(RuntimeSettings()).web_search_provider == "free"
+    assert store.load(RuntimeSettings()).web_search_provider == "deepseek"

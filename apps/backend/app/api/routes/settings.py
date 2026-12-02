@@ -346,7 +346,7 @@ async def patch_runtime_settings(
         runtime_settings.web_search_notifications_enabled = payload.web_search_notifications_enabled
 
     if payload.web_search_provider is not None:
-        if payload.web_search_provider not in ("deepseek", "free", "brave", "tavily", "serper"):
+        if payload.web_search_provider != "deepseek":
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported search provider")
         runtime_settings.web_search_provider = payload.web_search_provider
         runtime_settings.web_search_free_only = payload.web_search_provider != "deepseek"

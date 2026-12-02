@@ -1,4 +1,4 @@
-"""Actual provider tool protocol, including the failed prerelease voice dialogue."""
+"""Client-function protocol compatibility for providers without server web tools."""
 import json
 import asyncio
 from types import SimpleNamespace as NS
@@ -8,11 +8,16 @@ import pytest
 from apps.backend.app.agents.character.agent import CharacterAgent
 from apps.backend.app.llm.base import ChatMessage
 from apps.backend.app.llm.providers import deepseek as module
-from apps.backend.app.llm.providers.deepseek import DeepSeekProvider
+from apps.backend.app.llm.providers.deepseek import DeepSeekProvider as BaseDeepSeekProvider
 from apps.backend.app.runtime.settings import RuntimeSettings
 from apps.backend.app.environment.search_service import SearchService, SearchResult
 from tests.test_deepseek_provider import FakeClient, FakeStream, _settings, _chunk, _completion
 from tests.test_search_recovery import Environment, History, Lookup, ReplayLLM
+
+
+class DeepSeekProvider(BaseDeepSeekProvider):
+    """Exercise the generic client-function adapter independently of server web."""
+    supports_builtin_web = False
 
 
 @pytest.fixture

@@ -135,9 +135,9 @@ LEGACY_MEMORY_PROTOCOL = """Добавь "memory_candidates": [] и "memory_deci
 
 
 LIVE_PROTOCOL_RULES = """Live voice: не возвращай JSON. Не пиши скобочные ремарки действий. При backchannel 1–6 слов.
-Начни с [[avatar emotion=neutral gesture=auto intensity=1.0]]; ставь avatar-тег перед каждым новым действием/состоянием.
+Начни с [[avatar emotion=neutral gesture=auto intensity=1.0]]; тег — перед новым состоянием:
 [[avatar emotion=smirk gesture=shrug intensity=0.7]]
-Жесты: привет=greeting_right, затылок=head_scratch, хлопки=clapping, смех=laughing, класс=thumbs_up, стыд=facepalm, поклон=bow, указание=pointing, мысль=thinking_right, кивок=nod, плечи=shrug. Для wink/pouting/teasing/sleepy gesture=none; talk_right только для речи. Пиши как в живом разговоре: коротко.
+Жесты: привет=greeting_right, затылок=head_scratch, хлопки=clapping, смех=laughing, класс=thumbs_up, стыд=facepalm, поклон=bow, указание=pointing, мысль=thinking_right, кивок=nod, плечи=shrug. Для wink/pouting/teasing/sleepy gesture=none; talk_right только для речи. Пиши как в живом разговоре, обычно одним абзацем. В обычной речи раскрывай сокращения.
 
 РЕЧЬ: автоматика — по умолчанию. Для стиха, паузы или каламбура перед фразой можно поставить скрытый [[voice pace=slow emphasis=strong speed=0.90 pause_before=350 pause_after=180]]. pace=slow|normal|fast, emphasis=none|light|strong, speed=0.70..1.30, паузы=0..1200 мс или short|medium|long. Необычное ударение отмечай только где меняется смысл: за́мок/замо́к, му́ка/мука́.
 """
