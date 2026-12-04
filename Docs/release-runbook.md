@@ -24,11 +24,13 @@ Player. Остаточный доступ через старые служебн
 подготовлена отдельная [карточка кандидата](release-candidate-next.md).
 
 Для TTS/FFmpeg принят [план поставки без ручной настройки пользователем](tts-ffmpeg-delivery.md).
-При упаковке notices готовятся для обоих режимов. AppOnly записывает диагноз
-FFmpeg; NSIS требует соответствия выбранному профилю и сейчас остановится
-на прежнем wheel с x264/x265. Сначала подготовить и проверить новый PyAV wheel
-по `third-party/ffmpeg/profile.json`; успешная проверка флагов не заменяет
-поставку соответствующих исходников и выполнение остальных условий лицензии.
+AppOnly и NSIS проверяют SHA-256 локального wheel PyAV по
+[`windows-x64-wheel.json`](../third-party/ffmpeg/windows-x64-wheel.json),
+проверяют установленные файлы и запускают строгую проверку FFmpeg. Перед
+локальной сборкой поместите wheel с именем из lock-файла в `build/release-wheels/`
+или передайте его путь через `-PyAVWheelPath`. Успешная проверка флагов
+не заменяет поставку соответствующих исходников и выполнение остальных условий
+лицензии.
 
 ## Каталог приложения без установщика
 
@@ -72,7 +74,7 @@ Unity собирается отдельно в закрытом репозито
 | `CI` | PR и `main` | Backend pytest, Vitest/build и Windows Rust check |
 | `Synthetic lifecycle soak` | Еженедельно и вручную | Одночасовой отчёт состояний, отмены и роста памяти |
 | `Public avatar source boundary` | PR, `main`, `v0.9.1` | Запрет исходных моделей и частных анимаций в публичном дереве |
-| `Build Windows application candidate` | Вручную с private run ID и SHA-256 | Каталог приложения AppOnly с проверенным Unity Player; без NSIS и публикации |
+| `Build Windows application candidate` | Вручную с private run ID, SHA-256 Player и HTTPS-ссылкой на закреплённый wheel PyAV | Каталог приложения AppOnly с проверенным Unity Player; без NSIS и публикации |
 
 Конфигурации находятся в [`.github/workflows`](../.github/workflows/).
 Синтетический прогон не использует микрофон, загрузку моделей или Unity.

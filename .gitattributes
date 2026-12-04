@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Preserve the upstream notice bytes recorded in sources.json.
+third-party/ffmpeg/notices/COPYING.* -text

@@ -440,14 +440,18 @@ def check_dependency_profiles(errors: list[str]) -> None:
             errors.append(f"{profile} must pin the expected PyTorch channel and packages")
 
     release_script = (ROOT / "scripts/build-desktop-release.ps1").read_text(encoding="utf-8")
+    release_python = (ROOT / "scripts/prepare-release-python.ps1").read_text(encoding="utf-8")
+    for marker in ("prepare-release-python.ps1", "build\\release-venv"):
+        if marker not in release_script:
+            errors.append(f"release build must use isolated dependency marker {marker!r}")
     for marker in (
         "requirements\\build.txt",
         "requirements\\torch-cpu.txt",
-        "build\\release-venv",
+        "windows-x64-wheel.json",
     ):
-        if marker not in release_script:
-            errors.append(f"release build must use isolated dependency marker {marker!r}")
-    if 'Join-Path $root "requirements.txt"' in release_script:
+        if marker not in release_python:
+            errors.append(f"release Python preparation must use isolated dependency marker {marker!r}")
+    if any('Join-Path $root "requirements.txt"' in script for script in (release_script, release_python)):
         errors.append("release build must not install the developer requirements profile")
 
 

@@ -8,7 +8,8 @@ param(
     [string]$ArtifactDirectory = "artifacts",
     [switch]$RequireCleanWorktree,
     [string]$SigningCertificateThumbprint,
-    [string]$TimestampUrl = "http://timestamp.digicert.com"
+    [string]$TimestampUrl = "http://timestamp.digicert.com",
+    [string]$PyAVWheelPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -107,34 +108,13 @@ if ($AppOnly) {
     Assert-LastExitCode "Recording build sources"
 }
 
+& (Join-Path $PSScriptRoot "prepare-release-python.ps1") `
+    -PyAVWheelPath $PyAVWheelPath -SkipDependencyInstall:$SkipDependencyInstall
 if (-not $SkipDependencyInstall) {
-    # Never package from the long-lived developer environment. PyInstaller can
-    # discover optional packages that are not in the application manifest, so
-    # even a harmless old experiment can silently increase the installer.
-    if (Test-Path -LiteralPath $releaseEnvironment) {
-        $resolvedEnvironment = (Resolve-Path -LiteralPath $releaseEnvironment).Path
-        $buildRoot = [IO.Path]::GetFullPath((Join-Path $root "build")) + [IO.Path]::DirectorySeparatorChar
-        if (-not $resolvedEnvironment.StartsWith($buildRoot, [StringComparison]::OrdinalIgnoreCase) -or ((Get-Item -LiteralPath $releaseEnvironment).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            throw "Refusing to replace a release environment outside build/: $resolvedEnvironment"
-        }
-        Remove-Item -LiteralPath $releaseEnvironment -Recurse -Force
-    }
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $releaseEnvironment) | Out-Null
-    & $bootstrapPython -m venv $releaseEnvironment
-    Assert-LastExitCode "Creating isolated release Python environment"
-    & $python -m pip install --requirement (Join-Path $root "requirements\torch-cpu.txt")
-    Assert-LastExitCode "Installing CPU PyTorch runtime"
-    & $python -m pip install --requirement (Join-Path $root "requirements\build.txt")
-    Assert-LastExitCode "Installing release Python dependencies"
-    & $python (Join-Path $root "scripts\check_python_dependencies.py") --profile runtime --profile build --strict
-    Assert-LastExitCode "Validating isolated release Python dependencies"
     npm ci --prefix (Join-Path $root "apps\web")
     Assert-LastExitCode "Installing web dependencies"
     npm ci --prefix $desktop
     Assert-LastExitCode "Installing desktop dependencies"
-}
-elseif (-not (Test-Path -LiteralPath $python)) {
-    throw "-SkipDependencyInstall requires the isolated release environment at $releaseEnvironment"
 }
 
 # Generate legal resources once, before either AppOnly staging or NSIS. A fresh
@@ -146,9 +126,8 @@ Copy-Item -LiteralPath (Join-Path $root "LICENSE"), (Join-Path $root "PRIVACY.md
 if ($avatarReceipt) { Copy-Item -LiteralPath $avatarReceipt -Destination (Join-Path $legalResource "avatar-component.json") }
 & $python (Join-Path $root "scripts\create_dependency_inventory.py") --output (Join-Path $legalResource "licenses")
 Assert-LastExitCode "Collecting dependency notices"
-$ffmpegCheckArguments = @("--output", (Join-Path $legalResource "licenses\ffmpeg\build-profile.json"))
-if (-not $AppOnly) { $ffmpegCheckArguments += "--strict" }
-& $python (Join-Path $root "scripts\check_ffmpeg_profile.py") @ffmpegCheckArguments
+$ffmpegReport = Join-Path $legalResource "licenses\ffmpeg\build-profile.json"
+& $python (Join-Path $root "scripts\check_ffmpeg_profile.py") --strict --output $ffmpegReport
 Assert-LastExitCode "Checking the FFmpeg release profile"
 
 $coreResource = Join-Path $output "neuroasist-core"
@@ -156,6 +135,14 @@ $coreExecutable = Join-Path $coreResource "neuroasist-core.exe"
 if ($ReuseCore) {
     if (-not (Test-Path -LiteralPath $coreExecutable)) {
         throw "-ReuseCore was requested but the existing PyInstaller output is missing $coreExecutable"
+    }
+    $packagedSite = Join-Path $coreResource "_internal"
+    foreach ($dll in (Get-Content -Raw -LiteralPath $ffmpegReport | ConvertFrom-Json).dlls) {
+        $packagedDll = Join-Path $packagedSite $dll.path
+        if (-not (Test-Path -LiteralPath $packagedDll -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $packagedDll -Algorithm SHA256).Hash -ne $dll.sha256) {
+            throw "-ReuseCore found different PyAV DLLs. Rebuild the Python core: $packagedDll"
+        }
     }
 } else {
     New-Item -ItemType Directory -Force -Path $output | Out-Null

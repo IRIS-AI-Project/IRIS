@@ -101,7 +101,8 @@ def create(destination: Path) -> dict:
     source_files = ["requirements/runtime.txt", "requirements/build.txt", "requirements/torch-cpu.txt", "requirements/constraints.txt", "package-lock.json",
                     "apps/web/package-lock.json", "apps/desktop/package-lock.json", "apps/desktop/src-tauri/Cargo.lock",
                     "apps/avatar-unity/Packages/packages-lock.json", "apps/backend/app/model_manager/catalog.json",
-                    "Docs/distribution-components.json", "third-party/ffmpeg/profile.json", "third-party/ffmpeg/notices/sources.json",
+                    "Docs/distribution-components.json", "third-party/ffmpeg/profile.json",
+                    "third-party/ffmpeg/windows-x64-wheel.json", "third-party/ffmpeg/notices/sources.json",
                     "apps/web/src/fonts/DaysOne-Regular.ttf", "apps/web/src/fonts/Geologica-Variable.ttf",
                     "third-party/font-notices/sources.json"]
     result = {"generated_at": datetime.now(timezone.utc).isoformat(),
