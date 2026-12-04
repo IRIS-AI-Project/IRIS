@@ -270,7 +270,6 @@ export const PRODUCT_TRANSLATIONS: readonly (readonly [string, string])[] = [
   ["Поддерживает разговор, изредка начинает сама.", "Keeps the conversation going and occasionally starts one."],
   ["Чаще вступает в разговор и предлагает новые темы.", "Joins more often and suggests new topics."],
   ["Установлен один голос", "One voice is installed"],
-  ["Голос Ирис (ZONOS3-Mini)", "Iris voice (ZONOS3-Mini)"],
   ["Как слышит", "Recognized as"],
   ["Как нужно", "Correct form"],
   ["Добавить слово", "Add word"],

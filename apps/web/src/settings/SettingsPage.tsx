@@ -119,10 +119,6 @@ function AutoSaveStatus({ status, onRetry }: { status: AutoSaveStatus; onRetry: 
 const SettingsSwitch = AppSwitch;
 const TokenAnalyticsSettings = lazy(() => import("../components/TokenAnalyticsSettings")
   .then(({ TokenAnalyticsSettings }) => ({ default: TokenAnalyticsSettings })));
-const TTS_VOICE_LABELS: Partial<Record<string, string>> = {
-  zonos3_iris: "Голос Ирис (ZONOS3-Mini)",
-  zonos3_test: "ZONOS3-Mini",
-};
 
 function formatSttTerms(entries: Record<string, string[]>): string {
   return Object.entries(entries)
@@ -620,9 +616,7 @@ export function SettingsPage({
   const ttsProviderLabel =
     settings.voice_tts_provider === "teratts"
       ? "TeraTTSv2"
-      : settings.voice_tts_provider === "zonos3"
-        ? "ZONOS3-Mini"
-        : settings.voice_tts_provider;
+      : settings.voice_tts_provider;
   const ttsRuntimeLabel = [ttsProviderLabel, settings.voice_tts_device?.toUpperCase()]
     .filter(Boolean)
     .join(" · ");
@@ -957,7 +951,7 @@ export function SettingsPage({
                 >
                   {settings.available_tts_voices.map((availableVoice) => (
                     <option key={availableVoice} value={availableVoice}>
-                      {TTS_VOICE_LABELS[availableVoice] ?? availableVoice}
+                      {availableVoice}
                     </option>
                   ))}
                 </CustomSelect>

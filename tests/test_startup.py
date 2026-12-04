@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from apps.backend import main as backend_main
@@ -53,11 +54,21 @@ def test_startup_replaces_persisted_unknown_voice_with_teratts_default(
     assert store.load(RuntimeSettings()).voice_tts_voice == "ru_f1"
 
 
-def test_startup_migrates_legacy_tts_provider_and_voice_to_ru_f1(
-    monkeypatch,
-    tmp_path,
+@pytest.mark.parametrize(
+    ("provider", "voice", "expected_voice"),
+    [("supertonic", "F4", "ru_f1"), ("zonos3", "zonos3_test", "ru_f1"), ("teratts", "ru_f2", "ru_f2")],
+)
+def test_startup_migrates_legacy_tts_provider_and_preserves_profile(
+    monkeypatch, tmp_path, provider, voice, expected_voice,
 ) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"VOICE_TTS_PROVIDER={provider}\nVOICE_ZONOS3_SEED=invalid-obsolete-value\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("VOICE_TTS_PROVIDER", raising=False)
     settings = Settings(
+        _env_file=env_file,
         deepseek_api_key="test-key",
         app_data_dir=str(tmp_path / "app-data"),
         sqlite_path=str(tmp_path / "startup.sqlite3"),
@@ -65,16 +76,18 @@ def test_startup_migrates_legacy_tts_provider_and_voice_to_ru_f1(
         voice_preload_stt_model=False,
         voice_preload_tts_model=False,
         voice_stt_provider="mock",
-        voice_tts_provider="supertonic",
     )
     store = RuntimeSettingsStore(settings.app_data_path / "settings.json")
-    store.save(RuntimeSettings(voice_tts_voice="F4"))
+    store.save(RuntimeSettings(voice_tts_voice=voice, memory_incognito=True))
     monkeypatch.setattr(backend_main, "get_settings", lambda: settings)
 
     app = backend_main.create_app()
 
-    assert app.state.runtime_settings.voice_tts_voice == "ru_f1"
-    assert store.load(RuntimeSettings()).voice_tts_voice == "ru_f1"
+    assert app.state.voice_service.tts_provider.name == "teratts"
+    assert app.state.runtime_settings.voice_tts_voice == expected_voice
+    saved = store.load(RuntimeSettings())
+    assert saved.voice_tts_voice == expected_voice
+    assert saved.memory_incognito is True
 
 
 def test_startup_continues_when_tts_preload_fails(

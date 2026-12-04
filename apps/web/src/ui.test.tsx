@@ -838,35 +838,23 @@ describe("русский интерфейс", () => {
     expect(screen.queryByRole("button",{name:"Rebuild memory index"})).not.toBeInTheDocument();
   }, 20_000);
 
-  it("показывает голос Ирис и обновляет провайдер при выборе", async () => {
-    const zonosSettings = {
-      ...settings,
-      available_tts_voices: [...settings.available_tts_voices, "zonos3_iris"],
-    };
-    let currentSettings = { ...zonosSettings };
-    api.getSettings.mockImplementation(async () => currentSettings);
-    api.updateRuntimeSettings.mockImplementation(async (patch: Record<string, unknown>) => {
-      const nextVoice = String(patch.voice_tts_voice ?? currentSettings.voice_tts_voice);
-      currentSettings = {
-        ...currentSettings,
-        ...patch,
-        voice_tts_voice: nextVoice,
-        voice_tts_provider: nextVoice === "zonos3_iris" ? "zonos3" : "teratts",
-        voice_tts_model: nextVoice === "zonos3_iris" ? "Zyphra/ZONOS3-Mini" : "TeraSpace/TeraTTSv2",
-      };
-      return currentSettings;
-    });
-
+  it("сохраняет выбранный голос TeraTTSv2", async () => {
+    api.getSettings.mockImplementation(async () => settings);
+    api.updateRuntimeSettings.mockImplementation(async (patch) => ({ ...settings, ...patch }));
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
     await screen.findByRole("navigation", { name: "Разделы настроек" });
     fireEvent.click(settingButton("Голос Iris"));
 
-    chooseSelectOption(screen.getByLabelText(/Голос TeraTTSv2/), "Голос Ирис (ZONOS3-Mini)");
+    fireEvent.click(await screen.findByLabelText(/Голос TeraTTSv2/));
+    fireEvent.click(await screen.findByRole("option", { name: "ru_f2" }));
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/Голос ZONOS3-Mini/)).toBeVisible();
+      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ voice_tts_voice: "ru_f2" }),
+      );
     });
+    expect(screen.getByLabelText(/Голос TeraTTSv2/)).toBeVisible();
   });
 
   it("разделяет ввод, звучание и параметры разговора",async()=>{
