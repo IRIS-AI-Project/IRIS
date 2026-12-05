@@ -105,6 +105,32 @@ describe("установщик Iris", () => {
     expect(screen.getByRole("button", { name: "Установить Iris" })).toBeEnabled();
   });
 
+  it("использует путь и объём диска от runtime и отключает имитацию прогресса", async () => {
+    vi.useFakeTimers();
+    const browse = vi.fn();
+    const install = vi.fn();
+    render(<InstallerWindow
+      mode="normal"
+      currentScenario="normal"
+      path={"E:\\Iris"}
+      requiredBytes={1024 ** 3}
+      freeBytes={2 * 1024 ** 3}
+      progress={0}
+      nativeProgress
+      onBrowse={browse}
+      onInstall={install}
+    />);
+    fireEvent.click(screen.getByRole("button", { name: "Настроить установку" }));
+    expect(screen.getByRole("textbox", { name: "Папка установки" })).toHaveValue("E:\\Iris");
+    expect(screen.getByText("2 ГБ")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Обзор…" }));
+    expect(browse).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Установить Iris" }));
+    expect(install).toHaveBeenCalledWith({ installPath: "E:\\Iris", desktopShortcut: false, startMenuShortcut: true });
+    await act(async () => { vi.advanceTimersByTime(5000); });
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+  });
+
   it("завершает имитацию установки и отменяет отложенный переход при уходе", async () => {
     vi.useFakeTimers();
     render(<InstallerWindow />);
@@ -148,12 +174,17 @@ describe("установщик Iris", () => {
     fireEvent.click(screen.getByRole("button", { name: "Назад" }));
     fireEvent.click(screen.getByRole("button", { name: "Пропустить" }));
     expect(screen.getByRole("checkbox", { name: /Речевые модели/ })).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Удалить Iris" })).toBeDisabled();
+    expect(screen.getByText(/Установщик поддерживает только два режима/)).toBeInTheDocument();
+    for (const checkbox of screen.getAllByRole("checkbox")) {
+      if ((checkbox as HTMLInputElement).checked) fireEvent.click(checkbox);
+    }
     fireEvent.click(screen.getByRole("button", { name: "Удалить Iris" }));
     expect(screen.getByRole("progressbar", { name: "Удаление Iris" })).toBeInTheDocument();
     await act(async () => { vi.advanceTimersByTime(5000); });
     await act(async () => { vi.advanceTimersByTime(400); });
     expect(screen.getByRole("heading", { name: "Iris удалена" })).toBeInTheDocument();
-    expect(screen.getByText("Профиль и настройки · История разговоров · Память Iris")).toBeInTheDocument();
+    expect(screen.getByText("Профиль, история, память и речевые модели удалены вместе с приложением.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Запустить Iris" })).not.toBeInTheDocument();
   });
 
@@ -191,7 +222,7 @@ describe("установщик Iris", () => {
     render(<InstallerWindow currentScenario="uninstall" />);
     fireEvent.click(screen.getByRole("button", { name: "Пропустить" }));
     for (const checkbox of screen.getAllByRole("checkbox")) fireEvent.click(checkbox);
-    expect(screen.getByText("Неотмеченные данные будут удалены без возможности восстановления.")).toBeInTheDocument();
+    expect(screen.getByText("Профиль, история, память и речевые модели будут удалены вместе с приложением.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Удалить Iris" }));
     await act(async () => { vi.advanceTimersByTime(5000); });
     await act(async () => { vi.advanceTimersByTime(400); });

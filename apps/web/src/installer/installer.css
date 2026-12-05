@@ -195,8 +195,8 @@
   left: 0;
   width: 84px;
   z-index: 0;
-  border-radius: var(--radius-control) !important;
-  corner-shape: var(--corner-shape);
+  border-radius: var(--radius-control);
+  corner-shape: squircle;
   pointer-events: none;
 }
 
@@ -228,7 +228,8 @@
 
 .installer-step-tab.is-current {
   color: var(--color-accent-ink, #F6F4FB);
-  font-weight: 650;
+  font-weight: 600;
+  letter-spacing: -.01em;
 }
 
 .installer-step-tab.is-passed {
@@ -362,7 +363,7 @@
 .installer-version-change small { color: var(--color-text-muted); font: 400 11px/1.5 var(--font-ui); }
 .installer-version-change strong { font: 600 30px/1.2 var(--font-ui); color: var(--color-text); }
 .installer-version-change > svg { color: var(--color-text-muted); }
-.installer-upgrade-changelog { align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; padding: 8px 10px; margin-left: -10px; font-size: 12px; }
+.installer-upgrade-changelog { align-self: flex-start; }
 .installer-upgrade-actions > :first-child { order: 2; margin-left: auto; }
 .installer-upgrade-actions > :last-child { order: 1; margin-left: 0; }
 .installer-surface-card.installer-uninstall-intro { padding: 18px; gap: 12px; }
@@ -641,16 +642,6 @@
   flex-shrink: 0;
 }
 
-.installer-btn-secondary {
-  height: 44px !important;
-  min-height: 44px !important;
-  padding: 0 20px !important;
-  border-radius: var(--radius-control) !important;
-  corner-shape: var(--corner-shape);
-  font-size: 12.5px !important;
-  font-weight: 550 !important;
-}
-
 .installer-btn-primary {
   height: 44px !important;
   min-height: 44px !important;
@@ -665,6 +656,14 @@
   margin-left: auto;
 }
 
+.installer-btn-primary[data-material-profile="wide"] {
+  height: 42px !important;
+  min-height: 42px !important;
+  padding-inline: 13px !important;
+  corner-shape: squircle;
+  font-size: 13.5px !important;
+  letter-spacing: -.01em;
+}
 
 /* ==========================================================================
    RIGHT SCULPTED ART STAGE:

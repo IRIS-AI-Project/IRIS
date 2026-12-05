@@ -22,6 +22,7 @@ export function WindowChrome({
   navigationButtonRef,
   compact = false,
   onClose,
+  onMinimize,
   onOpenSearch,
 }: {
   title: string;
@@ -30,6 +31,7 @@ export function WindowChrome({
   navigationButtonRef?: RefObject<HTMLButtonElement | null>;
   compact?: boolean;
   onClose?: () => void;
+  onMinimize?: () => void;
   onOpenSearch?: () => void;
 }) {
   const desktop = isDesktopApp();
@@ -90,12 +92,16 @@ export function WindowChrome({
       </div>
       <div className="window-chrome-actions">
         {onOpenSearch && <MaterialButton materialKey="window.search" appearance="quiet" className="window-search" type="button" aria-label="Найти в Iris" title={searchTitle} onClick={onOpenSearch}><Search size={16} aria-hidden="true" /></MaterialButton>}
-        {desktop && (
+        {(desktop || onMinimize) && (
           <div className="window-controls" aria-label="Управление окном">
-            <MaterialButton materialKey={"WindowChrome.button-2"} appearance="quiet" tone="success" onClick={(e) => { animateButtonPress(e.currentTarget); void getCurrentWindow().minimize(); }} aria-label="Свернуть окно"><Minus size={14} /></MaterialButton>
-            <MaterialButton materialKey={"WindowChrome.button-3"} appearance="quiet" tone="warning" disabled={resizeLocked} title={resizeLocked ? "Размер окна зафиксирован" : undefined} onClick={(e) => { animateButtonPress(e.currentTarget); void toggleMaximize(); }} aria-label={maximized ? "Восстановить окно" : "Развернуть окно"}>
+            <MaterialButton materialKey={"WindowChrome.button-2"} appearance="quiet" tone="success" onClick={(e) => {
+              animateButtonPress(e.currentTarget);
+              if (onMinimize) onMinimize();
+              else void getCurrentWindow().minimize();
+            }} aria-label="Свернуть окно"><Minus size={14} /></MaterialButton>
+            {desktop && <MaterialButton materialKey={"WindowChrome.button-3"} appearance="quiet" tone="warning" disabled={resizeLocked} title={resizeLocked ? "Размер окна зафиксирован" : undefined} onClick={(e) => { animateButtonPress(e.currentTarget); void toggleMaximize(); }} aria-label={maximized ? "Восстановить окно" : "Развернуть окно"}>
               {maximized ? <Copy size={12} /> : <Square size={12} />}
-            </MaterialButton>
+            </MaterialButton>}
             <MaterialButton materialKey={"WindowChrome.button-4"}
               appearance="quiet"
               tone="danger"

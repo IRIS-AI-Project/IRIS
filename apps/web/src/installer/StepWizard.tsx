@@ -4,7 +4,7 @@ import { APP_VERSION } from "../changelog/catalog";
 import { ButtonMaterialLayers, MaterialButton } from "../components/MaterialButton";
 import { buttonSeed, materialStyle } from "../components/buttonMaterial";
 import { AppCheckbox } from "../components/AppCheckbox";
-import { animate, prefersReducedMotion } from "../animations/core";
+import { animate, createTimeline, prefersReducedMotion } from "../animations/core";
 import { VOICE_MODELS_DOWNLOAD_SIZE } from "./voiceModels";
 import { InstallerFeatureCard } from "./InstallerFeatureCard";
 import { SegmentedProgress } from "../components/SegmentedProgress";
@@ -28,6 +28,11 @@ interface StepWizardProps {
   onFinish: () => void;
   onLaunchIris: () => void;
   onOpenAppFolder: () => void;
+  nativeProgress?: boolean;
+  installedVersion?: string | null;
+  operationError?: string | null;
+  onBrowse?: () => void;
+  onInstall?: (options: InstallOptions) => void;
 }
 
 const STEPS: { id: InstallerStep; num: string; label: string }[] = [
@@ -37,7 +42,8 @@ const STEPS: { id: InstallerStep; num: string; label: string }[] = [
   { id: "completed", num: "04", label: "Готово" },
 ];
 
-const pillFaceStyle = materialStyle(buttonSeed("installer.step.active-face"), 0.35);
+const overviewSeed = buttonSeed("navigation.overview");
+const pillFaceStyle = materialStyle(overviewSeed, 0.35);
 
 export function StepWizard({
   mode = "install",
@@ -53,9 +59,15 @@ export function StepWizard({
   onLaunchIris,
   onOpenAppFolder,
   onFinish,
+  nativeProgress = false,
+  installedVersion = null,
+  operationError = null,
+  onBrowse,
+  onInstall,
 }: StepWizardProps) {
   const stepRailRef = useRef<HTMLElement>(null);
   const stepFaceRef = useRef<HTMLDivElement>(null);
+  const stepFacePlaced = useRef(false);
   const viewRef = useRef<HTMLDivElement>(null);
 
   const currentIdx = STEPS.findIndex((s) => s.id === currentStep);
@@ -73,28 +85,35 @@ export function StepWizard({
     const activeBtn = buttons[currentIdx];
     if (!activeBtn) return;
 
-    const x = activeBtn.offsetLeft;
-    const w = activeBtn.offsetWidth;
+    let left = activeBtn.offsetLeft;
+    let width = activeBtn.offsetWidth;
+    const place = () => {
+      face.style.transform = `translateX(${left}px)`;
+      face.style.width = `${width}px`;
+    };
+    const timeline = stepFacePlaced.current && !prefersReducedMotion() ? createTimeline() : null;
+    if (timeline) {
+      const foldedWidth = Math.min(width, face.offsetWidth, activeBtn.offsetHeight);
+      timeline.add(face, { translateX: left, duration: 520, ease: "outQuint" }, 0);
+      timeline.add(face, { width: foldedWidth, duration: 130, ease: "inOutQuad" }, 0);
+      timeline.add(face, { width, duration: 390, ease: "outQuint" }, 130);
+    } else place();
+    stepFacePlaced.current = true;
 
-    if (prefersReducedMotion()) {
-      face.style.transform = `translateX(${x}px)`;
-      face.style.width = `${w}px`;
-      face.style.opacity = "1";
-      return;
-    }
-
-    const anim = animate(face, {
-      translateX: x,
-      width: w,
-      opacity: 1,
-      duration: 380,
-      ease: "outQuint",
+    const resize = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (left === activeBtn.offsetLeft && width === activeBtn.offsetWidth) return;
+      timeline?.cancel();
+      left = activeBtn.offsetLeft;
+      width = activeBtn.offsetWidth;
+      place();
     });
+    resize?.observe(rail);
 
     return () => {
-      anim.cancel();
+      timeline?.cancel();
+      resize?.disconnect();
     };
-  }, [currentIdx]);
+  }, [currentIdx, mode]);
 
   // Animate step content view entrance with Anime.js v4
   useLayoutEffect(() => {
@@ -115,20 +134,20 @@ export function StepWizard({
 
   // Installation progress simulation
   useEffect(() => {
-    if (currentStep !== "installing" || mode === "uninstall") return;
+    if (currentStep !== "installing" || mode === "uninstall" || nativeProgress) return;
 
     const interval = window.setInterval(() => {
       onProgressChange(prev => Math.min(prev + 4, 100));
     }, 240);
 
     return () => window.clearInterval(interval);
-  }, [currentStep, onProgressChange, onStepChange, mode]);
+  }, [currentStep, onProgressChange, onStepChange, mode, nativeProgress]);
 
   useEffect(() => {
-    if (currentStep !== "installing" || installProgress < 100 || mode === "uninstall") return;
+    if (currentStep !== "installing" || installProgress < 100 || mode === "uninstall" || nativeProgress) return;
     const timer = window.setTimeout(() => onStepChange("completed"), 320);
     return () => window.clearTimeout(timer);
-  }, [currentStep, installProgress, onStepChange, mode]);
+  }, [currentStep, installProgress, onStepChange, mode, nativeProgress]);
 
   const formatGb = (bytes: number) => (bytes / (1024 ** 3)).toLocaleString("ru-RU", { maximumFractionDigits: 1 });
   const requiredGb = formatGb(diskStatus.totalRequiredBytes);
@@ -152,6 +171,7 @@ export function StepWizard({
         <div
           ref={stepFaceRef}
           className="installer-step-face iris-button dp-lens dp-accent"
+          data-material-profile="wide"
           style={pillFaceStyle}
           aria-hidden="true"
         >
@@ -168,11 +188,11 @@ export function StepWizard({
               type="button"
               className={`installer-step-tab ${isCurrent ? "is-current" : ""} ${isPassed ? "is-passed" : ""}`}
               aria-current={isCurrent ? "step" : undefined}
-              disabled={mode === "uninstall" && (idx > currentIdx || currentStep === "installing" || currentStep === "completed")}
+              disabled={mode === "uninstall" && (idx > currentIdx || currentStep === "installing" || currentStep === "completed") || nativeProgress && idx > currentIdx}
               onClick={() => {
+                if (nativeProgress && idx > currentIdx) return;
                 if (step.id === "installing") {
-
-                  onProgressChange(42);
+                  if (!nativeProgress) onProgressChange(42);
                 }
                 onStepChange(step.id);
               }}
@@ -204,10 +224,10 @@ export function StepWizard({
             </div>
 
             {isUpgrade ? <div className="installer-surface-card installer-upgrade-summary">
-              <div className="installer-version-change"><span><small>Установлена</small><strong>{PREVIEW_INSTALLED_VERSION}</strong></span><IconInterfaceArrowRight size={22} aria-hidden="true" /><span><small>Новая версия</small><strong>{APP_VERSION}</strong></span></div>
+              <div className="installer-version-change"><span><small>Установлена</small><strong>{installedVersion ?? PREVIEW_INSTALLED_VERSION}</strong></span><IconInterfaceArrowRight size={22} aria-hidden="true" /><span><small>Новая версия</small><strong>{APP_VERSION}</strong></span></div>
               <p>История разговоров, память, API-ключи и настройки сохранятся.</p>
               <p className="installer-options-note">Повторно скачивать установленные речевые модели не нужно.</p>
-              <MaterialButton materialKey="installer.upgrade.changelog" appearance="quiet" className="installer-upgrade-changelog" onClick={onOpenChangelog}>Что нового в {APP_VERSION}<IconInterfaceArrowRight size={14} aria-hidden="true" /></MaterialButton>
+              <MaterialButton materialKey="installer.upgrade.changelog" className="secondary installer-upgrade-changelog" onClick={onOpenChangelog}>Что нового в {APP_VERSION}<IconInterfaceArrowRight size={14} aria-hidden="true" /></MaterialButton>
             </div> : <div className="installer-feature-bento" role="list" aria-label="Что нужно для начала">
               <InstallerFeatureCard materialKey="installer.feature.avatar" image="/brand/installer/feature-app-avatar.png" width={640} height={633} title="Приложение и аватар">
                 Iris и 3D-аватар входят в установку.
@@ -223,15 +243,14 @@ export function StepWizard({
             <footer className={`installer-actions-row${isUpgrade ? " installer-upgrade-actions" : ""}`}>
               <MaterialButton
                 materialKey="installer.welcome.quick"
-                appearance="lens"
-                tone={isUpgrade ? "accent" : "graphite"}
-                surfaceMotion={true}
+                seed={isUpgrade ? overviewSeed : undefined}
+                data-material-profile={isUpgrade ? "wide" : undefined}
                 className={isUpgrade ? "primary-button installer-btn-primary" : "secondary installer-btn-secondary"}
                 disabled={!diskStatus.hasEnoughSpace}
                 onClick={() => {
-
-                  onProgressChange(18);
+                  onProgressChange(nativeProgress ? 0 : 18);
                   onStepChange("installing");
+                  onInstall?.(options);
                 }}
               >
                 {isUpgrade ? "Обновить Iris" : "Установить"}
@@ -242,6 +261,8 @@ export function StepWizard({
                 appearance="lens"
                 tone={isUpgrade ? "graphite" : "accent"}
                 surfaceMotion={true}
+                seed={isUpgrade ? undefined : overviewSeed}
+                data-material-profile={isUpgrade ? undefined : "wide"}
                 className={isUpgrade ? "secondary installer-btn-secondary" : "primary-button installer-btn-primary"}
                 onClick={() => onStepChange("options")}
               >
@@ -291,6 +312,10 @@ export function StepWizard({
                     surfaceMotion={false}
                     className="secondary installer-browse-btn"
                     onClick={() => {
+                      if (onBrowse) {
+                        onBrowse();
+                        return;
+                      }
                       const nextPath = options.installPath.startsWith("D:")
                         ? "%LOCALAPPDATA%\\Programs\\Iris"
                         : "D:\\Programs\\Iris";
@@ -343,7 +368,7 @@ export function StepWizard({
                 </label>
               </div>
 
-              <p className="installer-options-note">История разговоров, память и настройки хранятся отдельно от файлов приложения.</p>
+              <p className="installer-options-note" role={operationError ? "alert" : undefined}>{operationError ?? "История разговоров, память и настройки хранятся отдельно от файлов приложения."}</p>
             </div>
 
             <footer className="installer-actions-row">
@@ -364,11 +389,13 @@ export function StepWizard({
                 tone="accent"
                 surfaceMotion={true}
                 className="primary-button installer-btn-primary"
+                seed={overviewSeed}
+                data-material-profile="wide"
                 disabled={!diskStatus.hasEnoughSpace}
                 onClick={() => {
-
-                  onProgressChange(18);
+                  onProgressChange(nativeProgress ? 0 : 18);
                   onStepChange("installing");
+                  onInstall?.(options);
                 }}
               >
                 <span>{isUpgrade ? "Обновить Iris" : "Установить Iris"}</span>
@@ -394,7 +421,7 @@ export function StepWizard({
                 <div className="installer-progress-header">
                   <span className="installer-progress-number">{installProgress}%</span>
                   <span className="status-pill">
-                    {Math.round((installProgress / 100) * 1800)} / 1800 МБ
+                    {Math.round((installProgress / 100) * (diskStatus.totalRequiredBytes / (1024 ** 2))).toLocaleString("ru-RU")} / {Math.round(diskStatus.totalRequiredBytes / (1024 ** 2)).toLocaleString("ru-RU")} МБ
                   </span>
                 </div>
 
@@ -468,6 +495,8 @@ export function StepWizard({
                   tone="accent"
                   surfaceMotion={true}
                   className="primary-button installer-btn-primary"
+                  seed={overviewSeed}
+                  data-material-profile="wide"
                   onClick={onLaunchIris}
                 >
                   <span>Запустить Iris</span>

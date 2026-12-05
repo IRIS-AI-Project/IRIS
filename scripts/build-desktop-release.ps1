@@ -192,9 +192,24 @@ $override = @{ bundle = @{ resources = @{ "../../../build/core/neuroasist-core" 
 $avatarConfigPath = [IO.Path]::GetFullPath($avatarResource).Replace('\', '/')
 $override.bundle.resources[$avatarConfigPath] = "avatar"
 $override.bundle.resources["../../../build/legal-resources/$legalBuildId"] = "legal"
-$override | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath $overridePath
 $buildArguments = @("--config", $overridePath)
-if ($AppOnly) { $buildArguments += "--no-bundle" }
+if ($AppOnly) {
+    $buildArguments += "--no-bundle"
+} else {
+    $theme = Join-Path $tauri "nsis"
+    $themeInputs = Join-Path $root "build\nsis-theme"
+    & (Join-Path $theme "build-theme.ps1") -OutputDirectory $themeInputs
+    $override.bundle.windows = @{
+        nsis = @{
+            template = Join-Path $theme "installer.nsi"
+            installerHooks = Join-Path $themeInputs "iris-theme-inputs.nsh"
+            installerIcon = Join-Path $tauri "icons\icon.ico"
+            uninstallerIcon = Join-Path $tauri "icons\icon.ico"
+            languages = @("English", "Russian")
+        }
+    }
+}
+$override | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath $overridePath
 npm --prefix $desktop run build -- @buildArguments
 Assert-LastExitCode "Building the desktop application"
 

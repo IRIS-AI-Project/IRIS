@@ -28,7 +28,7 @@ const STATUS_COPY: Record<CoreStatus, { title: string; detail: string }> = {
 };
 
 export function StartupScreen({ status, stage = status === "ready" || status === "closing" ? 3 : 1,
-  retrying = false, subdetail, customTitle, progress, fastStartup, voiceAction, onRetry, onRestoreBackup, onReveal, onComplete, revealTarget, onClose,
+  retrying = false, subdetail, customTitle, progress, fastStartup, voiceAction, onRetry, onRestoreBackup, onReveal, onComplete, revealTarget, onClose, installer,
 }: {
   status: CoreStatus;
   stage?: StartupStage;
@@ -44,6 +44,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   onComplete?: () => void;
   revealTarget?: RefObject<HTMLDivElement | null>;
   onClose?: () => void;
+  installer?: { visible: boolean; onMinimize: () => void };
 }) {
   const screenRef = useRef<HTMLDivElement>(null);
   const completeRef = useRef(onComplete);
@@ -57,7 +58,9 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   const quickFinish = compact && fastStartup === true;
   const failed = status === "failed" || status === "crashed";
   const closing = status === "closing";
-  const canReveal = !failed && !closing && revealed < stage;
+  const playing = installer?.visible ?? true;
+  const revealInstaller = Boolean(installer);
+  const canReveal = playing && !failed && !closing && revealed < stage;
   const canFinish = status === "ready" && stage === 3 && revealed === 3;
   const settling = canFinish && Boolean(onComplete) && !quickFinish
     && (finishPhase === "loading" || finishPhase === "finishing");
@@ -65,7 +68,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
   const revealingInterface = finishPhase === "revealing";
   // Keep the game available through the final logo transition. The screen
   // itself unmounts when the app is ready to appear.
-  const gameAvailable = !failed && !closing;
+  const gameAvailable = !installer && !failed && !closing;
   const startupProgress = progress ?? getStartupProgress(status, null, status === "ready" && stage < 3, null, status === "ready" && stage === 3);
 
   useEffect(() => {
@@ -74,7 +77,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
 
   useEffect(() => {
     const root = screenRef.current;
-    if (closing || !root || isTestEnvironment()) return;
+    if (!playing || closing || !root || isTestEnvironment()) return;
     const reduced = prefersReducedMotion();
     const reveal = root.querySelector("[data-letter-reveal]")!;
     const timeline = createTimeline();
@@ -86,10 +89,10 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
         duration: reduced ? 160 : 800, ease: "outCubic" }, reduced ? 0 : 300 + index * 140);
     });
     return () => { timeline.cancel(); };
-  }, [closing]);
+  }, [closing, playing]);
 
   useEffect(() => {
-    if (isTestEnvironment()) return;
+    if (!playing || isTestEnvironment()) return;
     const root = screenRef.current;
     if (!root) return;
     const reduced = prefersReducedMotion();
@@ -107,7 +110,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       }));
     });
     return () => { timeline?.cancel(); sway.forEach((animation) => animation.cancel()); };
-  }, [closing]);
+  }, [closing, playing]);
 
   // Advance one contour at a time, even when a warm startup reports all stages
   // in the same frame. A slower stage holds the assembled petals in place.
@@ -240,6 +243,9 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
     }
     const reduced = prefersReducedMotion() || quickFinish;
     const app = revealTarget?.current;
+    const revealStart = reduced ? 0 : 180;
+    const revealDuration = reduced ? 220 : 1500;
+    const slideTarget = revealInstaller && !reduced ? app : null;
     let completed = false;
     let active = true;
     const timeline = createTimeline({ onComplete: () => {
@@ -252,12 +258,14 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       opacity: [1, 0], duration: reduced ? 120 : 620, ease: "inOutSine",
     }, 0);
     if (app) timeline.add(app, {
-      opacity: [0, 1], duration: reduced ? 220 : 1500, ease: "inOutSine",
-    }, reduced ? 0 : 180);
-    timeline.add(root, { opacity: [1, 0], duration: reduced ? 220 : 1500, ease: "inOutSine" }, reduced ? 0 : 180);
+      opacity: [0, 1], duration: revealDuration, ease: "inOutSine",
+    }, revealStart);
+    if (slideTarget) timeline.add(slideTarget, { y: [10, 0], duration: revealDuration, ease: "outCubic" }, revealStart);
+    timeline.add(root, { opacity: [1, 0], duration: revealDuration, ease: "inOutSine" }, revealStart);
     return () => {
       active = false;
       timeline.cancel();
+      if (slideTarget) slideTarget.style.transform = "";
       if (!completed) {
         root.style.opacity = "1";
         const copy = root.querySelector<HTMLElement>(".startup-copy");
@@ -265,10 +273,10 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
         if (app) app.style.opacity = "0";
       }
     };
-  }, [canFinish, finishPhase, revealTarget, compact, quickFinish]);
+  }, [canFinish, finishPhase, revealTarget, compact, quickFinish, revealInstaller]);
 
   useEffect(() => {
-    if (isTestEnvironment()) return;
+    if (!playing || isTestEnvironment()) return;
     const copy = screenRef.current?.querySelector(".startup-copy");
     if (!copy || revealingInterface) return;
     const reduced = prefersReducedMotion();
@@ -277,7 +285,7 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       onComplete: () => { (copy as HTMLElement).style.filter = ""; },
     });
     return () => { animation.cancel(); };
-  }, [status, customTitle, canFinish, revealingInterface, closing]);
+  }, [status, customTitle, canFinish, revealingInterface, closing, playing]);
 
   const copy = STATUS_COPY[status];
   const waiting = !failed && !closing && !canFinish;
@@ -292,15 +300,15 @@ export function StartupScreen({ status, stage = status === "ready" || status ===
       <div className="startup-flora startup-flora-top-right" aria-hidden="true">
         <picture><img src={floraTopRight} alt="" decoding="async" /></picture>
       </div>
-      <WindowChrome title="" compact onClose={onClose} />
+      <WindowChrome title="" compact onClose={onClose} onMinimize={installer?.onMinimize} />
       <main className={`startup-content is-${status}`}>
         <div className="startup-mark"><IrisPetals unfolding={!closing} withWordmark withSilhouettes={!failed && !closing}
           idlePetals={idlePetals} settling={settling} /></div>
         <div className="startup-copy" role="status" aria-live="polite" aria-atomic="true">
-          <h1>{customTitle || (waiting ? "Запускаю Iris" : copy.title)}</h1>
-          <p>{subdetail || (waiting ? startupProgress.detail : copy.detail)}</p>
+          <h1>{customTitle || (waiting && !installer ? "Запускаю Iris" : copy.title)}</h1>
+          {!installer && <p>{subdetail || (waiting ? startupProgress.detail : copy.detail)}</p>}
         </div>
-        {!closing && <StartupProgress progress={startupProgress} />}
+        {!installer && !closing && <StartupProgress progress={startupProgress} />}
         {!failed && !closing && !revealingInterface && voiceAction && <MaterialButton
           materialKey="StartupScreen.voice" className="secondary" type="button" onClick={voiceAction.onClick}
         >{voiceAction.label}</MaterialButton>}

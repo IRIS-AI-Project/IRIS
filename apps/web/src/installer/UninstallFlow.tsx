@@ -16,13 +16,16 @@ const DATA_GROUPS = [
 ] as const;
 type DataGroup = typeof DATA_GROUPS[number]["id"];
 
-export function UninstallFlow({ currentStep, onStepChange, progress, onProgressChange, onClose, container }: {
+export function UninstallFlow({ currentStep, onStepChange, progress, onProgressChange, onClose, container, nativeProgress = false, operationError = null, onUninstall }: {
   currentStep: InstallerStep;
   onStepChange: (step: InstallerStep) => void;
   progress: number;
   onProgressChange: Dispatch<SetStateAction<number>>;
   onClose: () => void;
   container: HTMLElement | null;
+  nativeProgress?: boolean;
+  operationError?: string | null;
+  onUninstall?: (deleteAppData: boolean) => void;
 }) {
   const [feedbackEnabled, setFeedbackEnabled] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
@@ -34,6 +37,7 @@ export function UninstallFlow({ currentStep, onStepChange, progress, onProgressC
   const [keep, setKeep] = useState<Record<DataGroup, boolean>>({ profile: true, history: true, memory: true, models: true });
   const saved = DATA_GROUPS.filter(group => keep[group.id]);
   const removed = DATA_GROUPS.filter(group => !keep[group.id]);
+  const mixedRetention = saved.length > 0 && removed.length > 0;
   const report = `Iris ${APP_VERSION} · Обратная связь при удалении\n\nПричины: ${reasons.length ? reasons.join(", ") : "не указаны"}\n\nКомментарий:\n${comment.trim() || "не указан"}`;
 
   useLayoutEffect(() => {
@@ -42,15 +46,15 @@ export function UninstallFlow({ currentStep, onStepChange, progress, onProgressC
   }, [reportOpen, feedbackOpen]);
 
   useEffect(() => {
-    if (currentStep !== "installing") return;
+    if (currentStep !== "installing" || nativeProgress) return;
     const interval = window.setInterval(() => onProgressChange(value => Math.min(100, value + 5)), 240);
     return () => window.clearInterval(interval);
-  }, [currentStep, onProgressChange]);
+  }, [currentStep, onProgressChange, nativeProgress]);
   useEffect(() => {
-    if (currentStep !== "installing" || progress < 100) return;
+    if (currentStep !== "installing" || progress < 100 || nativeProgress) return;
     const timer = window.setTimeout(() => onStepChange("completed"), 320);
     return () => window.clearTimeout(timer);
-  }, [currentStep, progress, onStepChange]);
+  }, [currentStep, progress, onStepChange, nativeProgress]);
 
   return <>
     {currentStep === "welcome" && <div className="installer-step-pane">
@@ -91,11 +95,13 @@ export function UninstallFlow({ currentStep, onStepChange, progress, onProgressC
         </label>)}
       </div>
       <p className={`installer-options-note${removed.length ? " installer-removal-warning" : ""}`}>
-        {removed.length ? "Неотмеченные данные будут удалены без возможности восстановления." : "При повторной установке сохранённые данные можно использовать снова."}
+        {operationError ?? (mixedRetention
+          ? "Установщик поддерживает только два режима: сохранить все данные или удалить все данные. Верните все отметки или снимите все отметки."
+          : removed.length ? "Профиль, история, память и речевые модели будут удалены вместе с приложением." : "При повторной установке сохранённые данные можно использовать снова.")}
       </p>
       <footer className="installer-actions-row">
         <MaterialButton materialKey="uninstall.options.back" className="secondary installer-btn-secondary" onClick={() => onStepChange("welcome")}>Назад</MaterialButton>
-        <MaterialButton materialKey="uninstall.remove" tone="danger" className="danger-button installer-btn-primary" onClick={() => { onProgressChange(0); onStepChange("installing"); }}>Удалить Iris</MaterialButton>
+        <MaterialButton materialKey="uninstall.remove" tone="danger" className="danger-button installer-btn-primary" disabled={mixedRetention} onClick={() => { onProgressChange(0); onStepChange("installing"); onUninstall?.(removed.length > 0); }}>Удалить Iris</MaterialButton>
       </footer>
     </div>}
 

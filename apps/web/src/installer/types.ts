@@ -1,5 +1,5 @@
 export type InstallerStep = "welcome" | "options" | "installing" | "completed";
-export type InstallerMode = "install" | "upgrade" | "uninstall";
+export type InstallerMode = "normal" | "install" | "upgrade" | "uninstall";
 // Preview fixture; the native installer will supply the detected installation.
 export const PREVIEW_INSTALLED_VERSION = "0.8.4";
 

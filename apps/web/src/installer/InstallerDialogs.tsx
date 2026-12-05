@@ -50,12 +50,19 @@ export function LowDiskDialog({
   onSelectAnotherDrive,
   onCancel,
   container,
+  requiredBytes = 1.8 * 1024 * 1024 * 1024,
+  freeBytes = 640 * 1024 * 1024,
 }: {
   open: boolean;
   onSelectAnotherDrive: () => void;
   onCancel: () => void;
   container?: HTMLElement | null;
+  requiredBytes?: number;
+  freeBytes?: number;
 }) {
+  const formatBytes = (bytes: number) => bytes >= 1024 ** 3
+    ? (bytes / (1024 ** 3)).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " ГБ"
+    : Math.round(bytes / (1024 ** 2)).toLocaleString("ru-RU") + " МБ";
   return (
     <AppDialog
       showRim={false}
@@ -71,8 +78,8 @@ export function LowDiskDialog({
         <img className="installer-scene-chibi" src="/brand/installer/chibi-low-disk.png" alt="" width={782} height={1024} draggable={false} />
         <div className="installer-low-disk-copy">
           <dl className="installer-disk-facts">
-            <div><dt>Нужно для установки</dt><dd>1,8 ГБ</dd></div>
-            <div><dt>Свободно на диске</dt><dd>640 МБ</dd></div>
+            <div><dt>Нужно для установки</dt><dd>{formatBytes(requiredBytes)}</dd></div>
+            <div><dt>Свободно на диске</dt><dd>{formatBytes(freeBytes)}</dd></div>
           </dl>
           <p>Освободите место или выберите другую папку.</p>
         </div>
