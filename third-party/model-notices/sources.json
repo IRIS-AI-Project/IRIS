@@ -18,5 +18,15 @@
     "file": "Smart-Turn-BSD.txt",
     "source": "https://raw.githubusercontent.com/pipecat-ai/smart-turn/4786657e242dfe77dd138699ac564ee074a2a543/LICENSE",
     "sha256": "0d66364067f678c08586ebb60a16a2aed4fa081ec11057df35585759ce0e774f"
+  },
+  {
+    "file": "TeraTTSv2-LICENSE.txt",
+    "source": "https://huggingface.co/TeraSpace/TeraTTSv2/resolve/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE",
+    "sha256": "9de0fb6f7d93e5329ac2195ad5c16166b9d66d5247ed5da9b5d9e81810f998e2"
+  },
+  {
+    "file": "TeraTTSv2-LICENSE-OPENRAIL.txt",
+    "source": "https://huggingface.co/TeraSpace/TeraTTSv2/resolve/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE-OPENRAIL",
+    "sha256": "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f"
   }
 ]

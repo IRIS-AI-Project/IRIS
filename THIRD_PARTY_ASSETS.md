@@ -159,7 +159,7 @@ Huninn, Didact Gothic и Balsamiq Sans сохранены как локальн�
 | Silero VAD | MIT-текст закреплённого commit получен | Сохранить уведомление Silero Team |
 | Smart Turn | Карточка модели указывает BSD-2-Clause; полный текст взят из закреплённого commit upstream | Сохранить copyright и disclaimer при доставке |
 | RUAccent | MIT notice прямо включает адаптацию и модельные ассеты | Сохранить RUACCENT_NOTICE отдельно от лицензии TeraTTS |
-| TeraTTSv2 | В закреплённом snapshot есть RUAccent notice, но общая лицензия кода и весов не найдена | Получить основание именно для TeraTTS, ONNX-весов и голосовых референсов |
+| TeraTTSv2 | На 20 октября общая лицензия не была найдена; 22 октября автор опубликовал `TeraTTSv2 Model License` (Open RAIL-M with Commercial Attribution v1.0) и `LICENSE-OPENRAIL` (BigScience Open RAIL-M) | Сохранить прямую загрузку через Model Manager, включить `TeraTTSv2-LICENSE.txt`, `TeraTTSv2-LICENSE-OPENRAIL.txt` и `RUAccent-MIT.txt`, соблюдать ограничения Open RAIL-M и видимую коммерческую атрибуцию при необходимости |
 | PyAV/FFmpeg | Текущий wheel сообщает LGPLv3+, но включает x264/x265; метаданных недостаточно для всего состава | Выбран профиль из неизменённого FFmpeg без GPL/nonfree и внешних видеокодеков; пересборка и приёмка ещё нужны |
 
 Первичные тексты моделей и URL с SHA-256 находятся в
@@ -181,19 +181,26 @@ Huninn, Didact Gothic и Balsamiq Sans сохранены как локальн�
 ## Путь завершения TTS и FFmpeg
 
 [План поставки без лишних действий пользователя](Docs/tts-ffmpeg-delivery.md)
-отделяет проверку условий прямой загрузки TeraTTSv2 от сборочных работ Iris.
-У старого TeraTTS-кода есть MIT, но это не подтверждает автоматически условия
-всего выбранного v2 snapshot, весов и голосовых референсов. Подготовлен запрос
-об этих правах; переписка ещё не отправлялась. Условия Hugging Face дают
-пользователям права на публичный контент в рамках платформы; отдельное письмо
-автора не считается автоматически обязательным условием прямой загрузки.
-Проверяется конкретный объём прав для локального применения в Iris.
+сохраняет прямую загрузку весов TeraTTSv2 через Model Manager и фиксирует
+лицензию автора: 22 октября 2026 года (коммит `75983ac96062591d06ecd2ddb2aefb894104bc9e`,
+сохранено в `4c3bf2eb99c148cb657af10bd3bf717befb714c8`) TeraSpace опубликовал
+[`TeraTTSv2-LICENSE.txt`](third-party/model-notices/TeraTTSv2-LICENSE.txt)
+(**TeraTTSv2 Model License — Open RAIL-M with Commercial Attribution, version 1.0**)
+и [`TeraTTSv2-LICENSE-OPENRAIL.txt`](third-party/model-notices/TeraTTSv2-LICENSE-OPENRAIL.txt)
+(**BigScience Open RAIL-M**, с указанием компонентов `Supertone/supertonic`).
+ONNX-веса, стили голосов и код инференса не менялись относительно закреплённого
+snapshot `f05ea799094571a3553904a555df3834fb0b963b`. Лицензия разрешает
+некоммерческое и коммерческое использование без роялти при соблюдении ограничений
+Open RAIL-M, сохранении текстов лицензий и видимой атрибуции
+(`Text-to-speech powered by TeraTTSv2 by TeraSpace.` со ссылкой на
+`https://huggingface.co/TeraSpace/TeraTTSv2`) в публичном описании продукта,
+если продукт коммерческий. RUAccent остаётся под отдельной лицензией MIT
+([`RUAccent-MIT.txt`](third-party/model-notices/RUAccent-MIT.txt)).
 
 Прямая загрузка реализована через существующий Model Manager. Карточка содержит
-ссылки на закреплённый источник и условия Hugging Face. Перед упаковкой
+ссылки на закреплённый источник и лицензию автора. Перед упаковкой
 проверка ресурсов отклоняет TeraTTS snapshot/кэш и известные веса, включая
-переименованные. Это техническая граница поставки, а не автоматическое закрытие
-проверки прав.
+переименованные. Веса не включаются в установщик и не зеркалируются проектом.
 
 Для FFmpeg подготовлены профиль, проверенный исходный архив и полные тексты
 лицензий. Проверка профиля выполняется при упаковке; нынешний wheel её не проходит.

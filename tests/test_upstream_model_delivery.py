@@ -19,8 +19,8 @@ def test_upstream_metadata_survives_api_serialization_without_downloading(tmp_pa
     state = ManagedModelResponse(**manager.model_state("teratts-v2")).model_dump()
     assert state["delivery"] == "upstream_download"
     assert state["source_url"].endswith("/tree/f05ea799094571a3553904a555df3834fb0b963b")
-    assert state["terms_url"] == "https://huggingface.co/terms-of-service"
-    assert state["license"] is None  # Do not invent an SPDX license for v2.
+    assert state["terms_url"] == "https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE"
+    assert state["license"] == "terattsv2-openrail-m-commercial-attribution"
     assert not state["installed"] and state["status"] == "not_installed"
     assert not list(tmp_path.iterdir())
 

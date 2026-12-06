@@ -62,7 +62,8 @@
     "repository": "TeraSpace/TeraTTSv2",
     "delivery": "upstream_download",
     "source_url": "https://huggingface.co/TeraSpace/TeraTTSv2/tree/f05ea799094571a3553904a555df3834fb0b963b",
-    "terms_url": "https://huggingface.co/terms-of-service",
+    "terms_url": "https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE",
+    "license": "terattsv2-openrail-m-commercial-attribution",
     "relative_path": "teratts-v2/f05ea799094571a3553904a555df3834fb0b963b",
     "files": [
       {

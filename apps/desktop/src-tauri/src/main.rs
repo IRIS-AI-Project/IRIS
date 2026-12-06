@@ -2185,7 +2185,7 @@ mod tests {
         let source = model_information_url("teratts-v2", "source").unwrap();
         assert!(source.starts_with("https://huggingface.co/TeraSpace/TeraTTSv2/tree/"));
         assert!(source.ends_with("f05ea799094571a3553904a555df3834fb0b963b"));
-        assert_eq!(model_information_url("teratts-v2", "terms").unwrap(), "https://huggingface.co/terms-of-service");
+        assert_eq!(model_information_url("teratts-v2", "terms").unwrap(), "https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE");
         assert!(model_information_url("https://example.com/", "source").is_err());
         assert!(model_information_url("teratts-v2", "https://example.com/").is_err());
     }

@@ -1,0 +1,79 @@
+TeraTTSv2 Model License
+Open RAIL-M with Commercial Attribution, version 1.0
+
+Copyright 2026 TeraSpace, for the TeraTTSv2 contributions.
+
+1. Scope and upstream terms
+
+This license applies to the TeraTTSv2 model weights distributed in this repository,
+including the teacher and distilled student models and their ONNX representations
+(the "Model"). "Derivatives of the Model" has the meaning given in the accompanying
+BigScience Open RAIL-M License.
+
+The Model incorporates components derived from Supertone's Supertonic model:
+https://huggingface.co/Supertone/supertonic
+
+The BigScience Open RAIL-M License dated August 18, 2022, reproduced in full in
+LICENSE-OPENRAIL, is incorporated into this license and continues to apply to the
+Model and its derivatives. All of its conditions, including its use-based
+restrictions, redistribution requirements, and notice requirements, must be
+preserved and followed. Nothing in these additional terms removes or relaxes any
+upstream requirement or changes the license of independently licensed upstream
+material.
+
+Under section 4(d) of the upstream license, TeraSpace makes the TeraTTSv2
+contributions available under those upstream terms with the additional commercial
+attribution condition below. Subject to these terms, permission is granted to use,
+copy, modify, fine-tune, convert, distill, host, and redistribute the Model and its
+derivatives, including for commercial purposes, without any license fee or royalty
+payable to TeraSpace. Donations are voluntary and are not a condition of use.
+
+2. Additional commercial attribution condition
+
+If you incorporate TeraTTSv2, or a modified, fine-tuned, quantized, converted, or
+distilled version of it, into a commercial product or service, you must clearly
+acknowledge TeraTTSv2 by TeraSpace in that product's publicly accessible description,
+such as its official product page or app-store listing. Include a link to
+https://huggingface.co/TeraSpace/TeraTTSv2 wherever hyperlinks are supported.
+
+For this condition, a commercial product or service is one offered or operated
+primarily for commercial advantage or monetary compensation, including paid,
+subscription-based, and advertising-supported products or services. This condition
+applies whether the Model runs locally, is embedded in an application, or is used
+on a backend to provide the product's functionality.
+
+An acceptable acknowledgement for an unmodified Model is:
+"Text-to-speech powered by TeraTTSv2 by TeraSpace."
+
+An acceptable acknowledgement for a derivative is:
+"Text-to-speech based on TeraTTSv2 by TeraSpace."
+
+The acknowledgement must be reasonably visible and readable in the public product
+description. A credit present only in source code, a bundled license file, or a
+third-party notices page does not by itself satisfy this additional condition.
+Equivalent wording is permitted if it clearly identifies TeraTTSv2 and TeraSpace
+and includes the link wherever hyperlinks are supported.
+
+Redistributors of the Model or its derivatives must include both this LICENSE and
+LICENSE-OPENRAIL and preserve this additional condition for the TeraTTSv2
+contributions in the terms supplied to downstream recipients.
+
+This additional condition does not require disclosure of a commercial
+application's source code. It applies to products and services incorporating the
+Model or its derivatives; distributing generated audio alone does not trigger
+this additional attribution condition. The upstream provisions concerning
+generated output remain applicable.
+
+3. Independently licensed components
+
+This model license does not replace any existing separate license for application
+source code, dependencies, or other third-party components. In particular,
+RUAccent-derived code and assets remain subject to their MIT license and the
+notices in RUACCENT_NOTICE.txt.
+
+4. No endorsement; warranty and liability
+
+Attribution does not imply endorsement by TeraSpace or any upstream contributor.
+No trademark permission is granted beyond the identification needed to provide
+the required credit. The warranty disclaimers and limitations of liability in
+LICENSE-OPENRAIL apply to the Model and the TeraTTSv2 contributions.
