@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { clearTimelineHistory, deleteTimelineEpisode, getAvatarOverlay, getAvatarStatus, sendAvatarTestEmotion, sendAvatarTestGesture, sendAvatarTestPhrase, stopAvatar, updateAvatarOverlay } from "./api";
+import { ApiError, clearTimelineHistory, deleteTimelineEpisode, getAvatarOverlay, getAvatarStatus, requestJson, sendAvatarTestEmotion, sendAvatarTestGesture, sendAvatarTestPhrase, stopAvatar, updateAvatarOverlay } from "./api";
 
 describe("history deletion API", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -42,5 +42,25 @@ describe("avatar API", () => {
       "http://127.0.0.1:8000/avatar/stop",
     ]);
     expect(fetch.mock.calls[3][1].body).toContain("hello");
+  });
+});
+
+describe("HTTP errors", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("preserves a structured code and message for feature state decisions", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ detail: { code: "skill_busy", message: "A task is running." } }),
+    }));
+
+    await expect(requestJson("/skills/plugins/coding-agent", { method: "PATCH" })).rejects.toMatchObject({
+      name: "ApiError",
+      status: 409,
+      code: "skill_busy",
+      detail: { code: "skill_busy", message: "A task is running." },
+      message: "A task is running.",
+    } satisfies Partial<ApiError>);
   });
 });

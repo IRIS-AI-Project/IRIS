@@ -9,10 +9,19 @@ export interface EditorAvailability {
   quick_actions?: QuickAction[];
 }
 
+export interface BuiltinPluginStatus {
+  id: string;
+  title: string;
+  experimental: boolean;
+  enabled: boolean;
+  disabling: boolean;
+}
+
 export interface SkillsCatalog {
   web_search: boolean;
   reminders: boolean;
   text_editor: EditorAvailability;
+  plugins?: Record<string, BuiltinPluginStatus>;
 }
 
 export interface VoiceEditIntent {
@@ -38,6 +47,12 @@ export interface EditorUpdates {
 export const EDITOR_SETTING_EVENT = "text-editor-setting";
 
 export const getSkills = (signal?: AbortSignal) => requestJson<SkillsCatalog>("/skills", { signal });
+
+export const setPluginEnabled = (pluginId: string, enabled: boolean, when_active?: "wait" | "stop") =>
+  requestJson<BuiltinPluginStatus>(`/skills/plugins/${encodeURIComponent(pluginId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ enabled, ...(when_active ? { when_active } : {}) }),
+  });
 
 export const patchEditor = (patch: Partial<Pick<EditorAvailability, "enabled" | "quick_actions">>) =>
   requestJson<EditorAvailability>("/skills/text-editor", {

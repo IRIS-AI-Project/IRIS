@@ -65,7 +65,8 @@ def restore_archive(root: Path, name: str) -> dict[str, object]:
         settings = RuntimeSettingsStore(settings_path).load(RuntimeSettings())
         settings.voice_input_device_id = settings.voice_output_device_id = ""
         settings.coding_project_root = ""
-        settings.coding_agent_enabled = False
+        settings.skill_plugins = {name: False for name in settings.skill_plugins}
+        settings.skill_plugin_disabling.clear()
         RuntimeSettingsStore(settings_path).save(settings)
         database = staging / "data/neuroasist.sqlite3"
         TimelineStore(database).init_db()

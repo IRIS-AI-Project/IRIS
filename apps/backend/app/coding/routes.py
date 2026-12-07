@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from apps.backend.app.api.routes.conversation import require_active_session
-from apps.backend.app.schemas.coding import (
+from apps.backend.app.coding.plugin import SKILL_ID
+from apps.backend.app.coding.schemas import (
     CodingInstructionCreate,
     CodingStatusResponse,
     CodingTaskClearResponse,
@@ -14,7 +15,18 @@ from apps.backend.app.schemas.coding import (
     CodingTaskResponse,
 )
 
-router = APIRouter(prefix="/coding", tags=["coding"])
+def _plugin(request: Request, *, during_disable: bool = True):
+    plugin = request.app.state.skill_plugins.active(SKILL_ID, during_disable=during_disable)
+    if plugin is None:
+        raise HTTPException(409, "Coding Agent is unavailable. Manage it in Skills.")
+    return plugin
+
+
+def _enabled(request: Request):
+    _plugin(request)
+
+
+router = APIRouter(prefix="/coding", tags=["coding"], dependencies=[Depends(_enabled)])
 
 
 class ProjectRegistration(BaseModel):
@@ -23,38 +35,37 @@ class ProjectRegistration(BaseModel):
 
 @router.post("/projects")
 def register_coding_project(payload: ProjectRegistration, request: Request):
+    plugin = _plugin(request, during_disable=False)
     from apps.backend.app.coding.setup import register_project
     try:
-        return {"allowed_project_roots": register_project(request.app.state.settings, payload.path)}
+        return {"allowed_project_roots": register_project(plugin.service.settings, payload.path)}
     except (ValueError, OSError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @router.get("/image")
 def image_state(request: Request):
-    return dict(request.app.state.coding_image_preparation.state)
+    return dict(_plugin(request).image.state)
 
 
 @router.post("/image/prepare")
 async def prepare_image(request: Request):
-    return request.app.state.coding_image_preparation.start()
+    return _plugin(request, during_disable=False).image.start()
 
 
 @router.post("/image/cancel")
 async def cancel_image(request: Request):
-    await request.app.state.coding_image_preparation.close()
-    return dict(request.app.state.coding_image_preparation.state)
+    image = _plugin(request).image
+    await image.close()
+    return dict(image.state)
 
 
 def _service(request: Request):
-    service = getattr(request.app.state, "coding_agent_service", None)
-    if service is None:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Coding Agent is unavailable")
-    return service
+    return _plugin(request).service
 
 
 def _task_or_404(request: Request, task_id: str) -> dict[str, object]:
-    store = request.app.state.timeline_store
+    store = _service(request).store
     task = store.get_coding_task(task_id) if store is not None else None
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding task not found")
@@ -68,7 +79,7 @@ async def get_status(request: Request, refresh: bool = False) -> CodingStatusRes
 
 @router.get("/tasks", response_model=list[CodingTaskResponse])
 def list_tasks(request: Request, limit: int = 100) -> list[CodingTaskResponse]:
-    store = request.app.state.timeline_store
+    store = _service(request).store
     if store is None:
         return []
     return [CodingTaskResponse(**task) for task in store.list_coding_tasks(limit=limit)]
@@ -78,7 +89,7 @@ def list_tasks(request: Request, limit: int = 100) -> list[CodingTaskResponse]:
 def clear_tasks(request: Request) -> CodingTaskClearResponse:
     try:
         removed = _service(request).clear_completed_tasks()
-    except ValueError as error:
+    except (ValueError, PermissionError) as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
     return CodingTaskClearResponse(removed_tasks=removed)
 
@@ -109,7 +120,10 @@ def get_task(task_id: str, request: Request) -> CodingTaskResponse:
 @router.post("/tasks/{task_id}/instructions", response_model=CodingTaskResponse)
 def add_instruction(task_id: str, payload: CodingInstructionCreate, request: Request) -> CodingTaskResponse:
     _task_or_404(request, task_id)
-    task = _service(request).add_instruction(task_id, payload.text)
+    try:
+        task = _service(request).add_instruction(task_id, payload.text)
+    except PermissionError as error:
+        raise HTTPException(409, str(error)) from error
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding task not found")
     return CodingTaskResponse(**task)
@@ -127,7 +141,10 @@ async def cancel_task(task_id: str, request: Request) -> CodingTaskResponse:
 @router.post("/tasks/{task_id}/retry", response_model=CodingTaskResponse)
 def retry_task(task_id: str, request: Request) -> CodingTaskResponse:
     _task_or_404(request, task_id)
-    task = _service(request).retry(task_id)
+    try:
+        task = _service(request).retry(task_id)
+    except PermissionError as error:
+        raise HTTPException(409, str(error)) from error
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding task not found")
     return CodingTaskResponse(**task)
@@ -136,15 +153,15 @@ def retry_task(task_id: str, request: Request) -> CodingTaskResponse:
 @router.post("/tasks/{task_id}/apply", response_model=CodingTaskResponse)
 def apply_task(task_id: str, request: Request) -> CodingTaskResponse:
     try:
-        task = _service(request).apply(task_id)
+        task = _plugin(request, during_disable=False).service.apply(task_id)
     except KeyError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Coding task not found") from error
-    except ValueError as error:
+    except (ValueError, PermissionError) as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from error
     except RuntimeError as error:
         # The original source changed after snapshot creation.  The patch is
         # still available for review; it must not overwrite newer user edits.
-        store = request.app.state.timeline_store
+        store = _service(request).store
         if store is not None:
             store.update_coding_task(task_id, status="conflicted", error=str(error))
             store.append_coding_event(task_id, "task.conflicted", "warning", "Apply blocked by source conflict")

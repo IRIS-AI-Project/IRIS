@@ -9,6 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const api = vi.hoisted(() => ({
   requestJson: vi.fn().mockResolvedValue({ items: [], document: null }),
   getVoicePreview: vi.fn(),
+  getSkills: vi.fn().mockResolvedValue({ plugins: {} }),
+  getCodingStatus: vi.fn(), getCodingTasks: vi.fn(), getCodingTask: vi.fn(),
   getStatus: vi.fn(), getSettings: vi.fn(), getAvatarStatus: vi.fn(), getEvents: vi.fn(),
   getReadiness: vi.fn(),
   getTimelineMessages: vi.fn(), getConversationUsage: vi.fn(), getModels: vi.fn(), getBackups: vi.fn(), getAvatarOverlay: vi.fn(),
@@ -28,7 +30,8 @@ const api = vi.hoisted(() => ({
   getTimelineOverview: vi.fn(),
 }));
 
-vi.mock("./api", () => ({
+vi.mock("./api", async original => ({
+  ...await original<typeof import("./api")>(),
   ...api,
   isDesktopManaged: () => false,
   resolveApiUrl: (value: string) => value,
@@ -38,6 +41,7 @@ vi.mock("./api", () => ({
 }));
 
 import App from "./App";
+import { ApiError } from "./api";
 import { SettingsPage } from "./settings/SettingsPage";
 import { JournalPage } from "./journal";
 import { MemoryPage } from "./memory";
@@ -102,6 +106,14 @@ beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "scrollTo", { configurable: true, value: vi.fn() });
   Object.defineProperty(HTMLDialogElement.prototype, "showModal", { configurable: true, value() { this.setAttribute("open", ""); } });
   Object.defineProperty(HTMLDialogElement.prototype, "close", { configurable: true, value() { this.removeAttribute("open"); this.dispatchEvent(new Event("close")); } });
+  api.requestJson.mockResolvedValue({ items: [], document: null });
+  api.getCodingStatus.mockResolvedValue({
+    enabled: true, configured_enabled: true, available: true, availability_reason: null,
+    docker_cli_available: true, docker_daemon_available: true, docker_image_available: true,
+    docker_image_name: "neuroasist-sandbox:latest", model: "deepseek-coder", available_models: [],
+    project_root: "", allowed_project_roots: [], workspace_name: "work", workspace_root: "", auto_delegate: false, queued_count: 0,
+  });
+  api.getCodingTasks.mockResolvedValue([]);
   api.getStatus.mockResolvedValue({ app_name: "Iris", backend: "ok", database: "ok", version: "1.0.0", api_key_configured: true, llm_provider: "deepseek", llm_model: "deepseek-flash" });
   api.getSettings.mockResolvedValue(settings);
   api.getReadiness.mockResolvedValue({ live_ready: false, text_chat: "ready", stt: "loading", tts: "loading", vad: "ready", errors: [] });
@@ -148,6 +160,62 @@ afterEach(() => {
   cleanup();
   window.localStorage.clear();
   vi.clearAllMocks();
+});
+
+it("returns from the Coding Agent workbench when its disable drain finishes", async () => {
+  let plugin = { id: "coding-agent", title: "Coding Agent", experimental: true, enabled: false, disabling: false };
+  let finishDrain = false;
+  let disableChoiceRequired = false;
+  api.requestJson.mockImplementation((path: string, options?: RequestInit) => {
+    if (path === "/skills") {
+      const current = finishDrain ? { ...plugin, enabled: false, disabling: false } : plugin;
+      if (finishDrain) plugin = current;
+      return Promise.resolve({
+        web_search: true,
+        reminders: true,
+        text_editor: { enabled: false, revision: 1, model_available: true },
+        plugins: { "coding-agent": current },
+      });
+    }
+    if (path === "/skills/plugins/coding-agent") {
+      const request = JSON.parse(String(options?.body ?? "{}")) as { enabled: boolean; when_active?: "wait" | "stop" };
+      if (request.enabled) {
+        plugin = { ...plugin, enabled: true, disabling: false };
+        return Promise.resolve(plugin);
+      }
+      if (!request.when_active && !disableChoiceRequired) {
+        disableChoiceRequired = true;
+        return Promise.reject(new ApiError(409, { code: "skill_busy", message: "A task is running." }));
+      }
+      plugin = { ...plugin, enabled: true, disabling: true };
+      return Promise.resolve(plugin);
+    }
+    return Promise.resolve({});
+  });
+
+  render(<App />);
+  const nav = await screen.findByRole("navigation", { name: "Разделы приложения" });
+  await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "Навыки" })); });
+  const enableButton = await screen.findByRole("button", { name: "Включить" });
+  await waitFor(() => expect(enableButton).toBeEnabled());
+  fireEvent.click(enableButton);
+  await waitFor(() => expect(api.requestJson).toHaveBeenCalledWith("/skills/plugins/coding-agent", { method: "PATCH", body: JSON.stringify({ enabled: true }) }));
+  await act(async () => { fireEvent.click(await screen.findByRole("button", { name: "Открыть задачи" })); });
+  await screen.findByRole("heading", { name: "Задачи кодинг-агента" });
+
+  await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "Навыки" })); });
+  fireEvent.click(await screen.findByRole("button", { name: "Отключить" }));
+  await screen.findByRole("alertdialog", { name: "Отключить Coding Agent?" });
+  fireEvent.click(screen.getByRole("button", { name: "Дождаться завершения" }));
+  await screen.findByText("Отключение начнётся после завершения задачи.");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Открыть задачи" })); });
+  await screen.findByRole("heading", { name: "Задачи кодинг-агента" });
+
+  finishDrain = true;
+  await waitFor(() => {
+    expect(within(nav).getByRole("button", { name: "Навыки" })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("heading", { name: "Задачи кодинг-агента" })).toBeNull();
+  }, { timeout: 3000 });
 });
 
 describe("русский интерфейс", () => {

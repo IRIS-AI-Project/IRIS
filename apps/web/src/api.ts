@@ -82,6 +82,24 @@ export const WS_EVENTS_URL =
   ?? import.meta.env.VITE_WS_EVENTS_URL
   ?? `${API_BASE_URL.replace(/^http/, "ws")}/ws/events`;
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+  readonly code?: string;
+
+  constructor(status: number, detail: unknown) {
+    const objectDetail = detail && typeof detail === "object" ? detail as Record<string, unknown> : null;
+    const message = typeof detail === "string"
+      ? detail
+      : typeof objectDetail?.message === "string" ? objectDetail.message : `HTTP ${status}`;
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.code = typeof objectDetail?.code === "string" ? objectDetail.code : undefined;
+  }
+}
+
 /** Avatar commands use their own bidirectional protocol, not the events feed. */
 export function avatarWebSocketUrl(): string {
   const base = API_BASE_URL.replace(/^http/, "ws");
@@ -122,16 +140,14 @@ export async function requestJson<T>(
   });
 
   if (!response.ok) {
-    let detail = `HTTP ${response.status}`;
+    let detail: unknown;
     try {
       const payload = await response.json();
-      if (typeof payload.detail === "string") {
-        detail = payload.detail;
-      }
+      detail = payload && typeof payload === "object" && "detail" in payload ? payload.detail : undefined;
     } catch {
-      // Keep the status-only error.
+      // Keep the HTTP status when the server does not return JSON.
     }
-    throw new Error(detail);
+    throw new ApiError(response.status, detail);
   }
 
   if (response.status === 204) return undefined as T;
@@ -218,7 +234,6 @@ export function updateRuntimeSettings(payload: {
   avatar_in_app_visible?: boolean;
   avatar_in_app_quality?: PublicSettings["avatar_in_app_quality"];
   avatar_desktop_quality?: PublicSettings["avatar_desktop_quality"];
-  coding_agent_enabled?: boolean;
   coding_model?: PublicSettings["coding_model"];
   coding_project_root?: string;
   coding_workspace_name?: string;

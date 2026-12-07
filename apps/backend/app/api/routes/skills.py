@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, StrictBool
 
 from apps.backend.app.api.routes.settings import _commit_runtime_settings_patch
 from apps.backend.app.runtime.settings import QuickTextAction
+from apps.backend.app.skills.plugins import DisableMode, SkillBusy, SkillUnavailable
 from apps.backend.app.skills.text_editor import EditRequest, TextEditor
 
 router = APIRouter(prefix="/skills")
@@ -21,6 +22,7 @@ def catalog(request: Request):
     state = request.app.state
     editor = _editor(request)
     return {
+        "plugins": state.skill_plugins.catalog(),
         "web_search": bool(state.runtime_settings.web_search_enabled and state.situational_coordinator.search_service),
         "reminders": state.reminder_service is not None,
         "text_editor": {
@@ -29,6 +31,24 @@ def catalog(request: Request):
             "quick_actions": editor.runtime.text_editor_quick_actions,
         },
     }
+
+
+class TogglePlugin(BaseModel):
+    enabled: StrictBool
+    when_active: DisableMode | None = None
+
+
+@router.patch("/plugins/{skill_id}")
+async def toggle_plugin(skill_id: str, payload: TogglePlugin, request: Request):
+    plugins = request.app.state.skill_plugins
+    if skill_id not in plugins.builtins:
+        raise HTTPException(404, "Skill not found")
+    try:
+        return await plugins.set_enabled(skill_id, payload.enabled, payload.when_active)
+    except SkillBusy as error:
+        raise HTTPException(409, {"code": "skill_busy", "message": str(error)}) from error
+    except SkillUnavailable as error:
+        raise HTTPException(409, {"code": "skill_unavailable", "message": str(error)}) from error
 
 
 class ToggleEditor(BaseModel):

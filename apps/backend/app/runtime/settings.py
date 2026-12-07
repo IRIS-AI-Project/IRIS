@@ -108,9 +108,9 @@ class RuntimeSettings:
     avatar_overlay_y: float = 80.0
     avatar_overlay_width: float = 640.0
     avatar_overlay_height: float = 720.0
-    # Coding Agent preferences are deliberately non-secret.  The service
-    # receives credentials only from static Settings / the desktop keyring.
-    coding_agent_enabled: bool = False
+    skill_plugins: dict[str, bool] = field(default_factory=dict)
+    skill_plugin_disabling: dict[str, Literal["wait", "stop"]] = field(default_factory=dict)
+    # The desktop keyring supplies the Coding Agent key outside the profile.
     coding_model: str = DEEPSEEK_FLASH_MODEL
     # Empty means the first server-configured allowed project root.
     coding_project_root: str = ""
@@ -165,6 +165,18 @@ class RuntimeSettingsStore:
                 for key, value in payload["settings"].items()
                 if key in defaults_dict
                 and (defaults_dict[key] is None or isinstance(value, type(defaults_dict[key])))
+            }
+            choices = {
+                name: enabled for name, enabled in values.get("skill_plugins", {}).items()
+                if type(enabled) is bool
+            }
+            legacy_choice = payload["settings"].get("coding_agent_enabled")
+            if "coding-agent" not in choices and type(legacy_choice) is bool:
+                choices["coding-agent"] = legacy_choice
+            values["skill_plugins"] = choices
+            values["skill_plugin_disabling"] = {
+                name: mode for name, mode in values.get("skill_plugin_disabling", {}).items()
+                if mode in ("wait", "stop") and choices.get(name) is True
             }
             values["speech_discouraged_words"] = normalize_speech_words(
                 values.get("speech_discouraged_words", defaults.speech_discouraged_words)

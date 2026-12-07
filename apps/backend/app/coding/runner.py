@@ -155,6 +155,9 @@ class DockerSandboxRunner:
         try:
             result = await self._exec(docker_argv, timeout=self.settings.coding_command_timeout_seconds)
             return CommandResult(command=command, **result)
+        except asyncio.CancelledError:
+            await self.cancel(task_id)
+            raise
         finally:
             self._active_containers.pop(task_id, None)
 
@@ -177,6 +180,12 @@ class DockerSandboxRunner:
         try:
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
             timed_out = False
+        except asyncio.CancelledError:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+            await process.communicate()
+            raise
         except TimeoutError:
             process.kill()
             stdout, stderr = await process.communicate()

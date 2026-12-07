@@ -39,7 +39,7 @@ def classify_intent(user_text: str) -> Intent:
     return Intent.CASUAL_CHAT
 
 
-def parse_turn(payload: dict[str, Any], *, user_text: str = "") -> tuple[CharacterTurn, bool, str | None]:
+def parse_turn(payload: dict[str, Any], *, user_text: str = "", routed: bool = False) -> tuple[CharacterTurn, bool, str | None]:
     """Parse v3 natively and v1/v2 through a lossless compatibility adapter."""
     payload_copy = dict(payload)
     if "emotion" in payload_copy and "affect" not in payload_copy and ("delivery" in payload_copy or "memory_candidates" in payload_copy or isinstance(payload_copy.get("gesture"), dict)):
@@ -51,7 +51,7 @@ def parse_turn(payload: dict[str, Any], *, user_text: str = "") -> tuple[Charact
         "affect" in payload_copy
         or "delivery" in payload_copy
         or "memory_candidates" in payload_copy
-        or "coding_delegation" in payload_copy
+        or routed
         or "dialogue_style" in payload_copy
         or "cognitive_appraisal" in payload_copy
         or "diary_note" in payload_copy

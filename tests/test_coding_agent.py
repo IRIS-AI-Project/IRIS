@@ -149,7 +149,7 @@ def test_service_recovers_file_transaction_before_resuming_tasks(tmp_path, monke
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=True)
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": True})
     service = CodingAgentService(settings, runtime, store, lambda *_: None)
     task = service.create_task("change files", project_root=str(project))
     sandbox = TaskSandbox(settings, task_id=task["id"], project_root=project, workspace_name="default")
@@ -224,7 +224,7 @@ def test_coding_tasks_are_durable_and_main_bridge_queues_explicit_request(tmp_pa
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=True, coding_project_root=str(project))
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": True}, coding_project_root=str(project))
     service = CodingAgentService(settings, runtime, store, lambda *_: None)
     bridge = CodingBridge(service)
 
@@ -262,10 +262,10 @@ def test_disabled_coding_agent_never_allows_iris_to_claim_delegation(tmp_path: P
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    service = CodingAgentService(settings, RuntimeSettings(coding_agent_enabled=False), store, lambda *_: None)
+    service = CodingAgentService(settings, RuntimeSettings(skill_plugins={"coding-agent": False}), store, lambda *_: None)
     bridge = CodingBridge(service)
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=bridge)
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(bridge,))
 
     result = asyncio.run(agent.handle_user_message("session", "Сможешь сейчас дать задачу агенту и создать Python файл?"))
 
@@ -288,13 +288,13 @@ def test_enabling_agent_accepts_recent_deferred_task_without_model_hallucination
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=False, coding_auto_delegate=True)
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": False}, coding_auto_delegate=True)
     bridge = CodingBridge(CodingAgentService(settings, runtime, store, lambda *_: None))
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=bridge)
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(bridge,))
 
     disabled = asyncio.run(agent.handle_user_message("session", "Передай агенту задачу: напиши тестовый Python файл"))
-    runtime.coding_agent_enabled = True
+    runtime.skill_plugins["coding-agent"] = True
     queued = asyncio.run(agent.handle_user_message("session", "Ирис, ну а сейчас"))
 
     assert "выключен" in disabled["reply"]
@@ -318,9 +318,9 @@ def test_enabled_coding_request_is_queued_without_main_model_generating_code(tmp
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    service = CodingAgentService(settings, RuntimeSettings(coding_agent_enabled=True), store, lambda *_: None)
+    service = CodingAgentService(settings, RuntimeSettings(skill_plugins={"coding-agent": True}), store, lambda *_: None)
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Дай агенту задачу написать простой Python файл для теста"))
 
@@ -356,10 +356,10 @@ def test_spoken_natural_language_request_to_code_agent_is_queued_without_model_r
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True)
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True)
     service = CodingAgentService(settings, runtime, store, lambda *_: None)
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
     result = asyncio.run(agent.handle_user_message("session", user_request))
 
     assert "поставлена в очередь" in result["reply"]
@@ -389,10 +389,10 @@ def test_spoken_code_request_is_queued_from_live_voice_without_model_reply(tmp_p
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
     request = "Ирис я хочу чтобы агент накотил мне простую сортировку например бабл сорт на питоне"
 
     async def collect_reply() -> str:
@@ -434,15 +434,16 @@ def test_same_character_response_can_route_an_ambiguous_software_task_once(tmp_p
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = ModelRouteProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
     request = "Сделай калькулятор для списка покупок на Java"
 
     result = asyncio.run(agent.handle_user_message("session", request))
 
     assert "поставлена в очередь" in result["reply"]
+    assert "CODING_AGENT_FORCED_REPLY" not in result["reply"]
     assert provider.calls == 1
     assert sum("coding_delegation" in item.content for item in provider.messages) == 1
     tasks = store.list_coding_tasks()
@@ -472,10 +473,10 @@ def test_low_confidence_same_turn_routing_cue_never_creates_a_task(tmp_path: Pat
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = LowConfidenceProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Сделай калькулятор для списка покупок"))
 
@@ -499,10 +500,10 @@ def test_same_live_stream_routes_ambiguous_software_task_without_a_second_model_
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = LiveModelRouteProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
     request = "Сделай калькулятор для списка покупок"
 
     async def collect_reply() -> str:
@@ -538,10 +539,10 @@ def test_ordinary_chat_does_not_receive_the_model_routing_prompt(tmp_path: Path)
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = OrdinaryProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Расскажи короткий анекдот"))
 
@@ -563,12 +564,12 @@ def test_task_request_with_a_result_file_is_queued_not_misread_as_status(tmp_pat
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True)
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True)
     service = CodingAgentService(settings, runtime, store, lambda *_: None)
     previous = service.create_task("Старый Python файл")
     store.update_coding_task(str(previous["id"]), status="applied")
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
     request = (
         "Ирис, дай задачу Coding Agent: создай файл numbers.txt, запиши в него числа от 1 до 100, "
         "затем посчитай сумму и запиши результат в файл sum.txt"
@@ -596,10 +597,10 @@ def test_unspecified_new_task_request_never_claims_it_was_delegated(tmp_path: Pa
     store = TimelineStore(settings.database_path)
     store.init_db()
     service = CodingAgentService(
-        settings, RuntimeSettings(coding_agent_enabled=True, coding_auto_delegate=True), store, lambda *_: None,
+        settings, RuntimeSettings(skill_plugins={"coding-agent": True}, coding_auto_delegate=True), store, lambda *_: None,
     )
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Так новую задачу дай"))
 
@@ -622,11 +623,11 @@ def test_explicit_status_question_still_reports_the_latest_coding_task(tmp_path:
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    service = CodingAgentService(settings, RuntimeSettings(coding_agent_enabled=True), store, lambda *_: None)
+    service = CodingAgentService(settings, RuntimeSettings(skill_plugins={"coding-agent": True}), store, lambda *_: None)
     previous = service.create_task("Напиши Python файл")
     store.update_coding_task(str(previous["id"]), status="failed")
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Какой результат последней задачи Coding Agent?"))
 
@@ -648,14 +649,14 @@ def test_disabled_agent_keeps_follow_up_code_detail_for_a_later_confirmation(tmp
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    runtime = RuntimeSettings(coding_agent_enabled=False, coding_auto_delegate=True)
+    runtime = RuntimeSettings(skill_plugins={"coding-agent": False}, coding_auto_delegate=True)
     bridge = CodingBridge(CodingAgentService(settings, runtime, store, lambda *_: None))
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=bridge)
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(bridge,))
 
     asyncio.run(agent.handle_user_message("session", "Можешь передать задачу агенту?"))
     deferred = asyncio.run(agent.handle_user_message("session", "Простой Python файл для теста"))
-    runtime.coding_agent_enabled = True
+    runtime.skill_plugins["coding-agent"] = True
     queued = asyncio.run(agent.handle_user_message("session", "А сейчас"))
 
     assert "выключен" in deferred["reply"]
@@ -677,7 +678,7 @@ def test_coding_task_result_is_reported_without_returning_code_to_chat(tmp_path:
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    service = CodingAgentService(settings, RuntimeSettings(coding_agent_enabled=True), store, lambda *_: None)
+    service = CodingAgentService(settings, RuntimeSettings(skill_plugins={"coding-agent": True}), store, lambda *_: None)
     task = service.create_task("Напиши Python файл")
     store.update_coding_task(
         str(task["id"]),
@@ -685,7 +686,7 @@ def test_coding_task_result_is_reported_without_returning_code_to_chat(tmp_path:
         result={"summary": "Created hello.py with print('hello')"},
     )
     provider = NeverCalledProvider()
-    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, coding_bridge=CodingBridge(service))
+    agent = CharacterAgent(provider, TimelineHistoryAdapter(store), history_limit=5, chat_skills=(CodingBridge(service),))
 
     result = asyncio.run(agent.handle_user_message("session", "Что выполнил агент?"))
 
@@ -710,7 +711,7 @@ def test_review_ready_coding_task_notifies_its_source_chat_once(tmp_path: Path) 
 
     service = CodingAgentService(
         settings,
-        RuntimeSettings(coding_agent_enabled=True),
+        RuntimeSettings(skill_plugins={"coding-agent": True}),
         store,
         lambda event_type, level, message, metadata: events.append((event_type, level, message, metadata)),
         notification_speaker=speak,
@@ -758,7 +759,7 @@ def test_failed_coding_task_notifies_its_source_chat_once(tmp_path: Path) -> Non
 
     service = CodingAgentService(
         settings,
-        RuntimeSettings(coding_agent_enabled=True),
+        RuntimeSettings(skill_plugins={"coding-agent": True}),
         store,
         lambda event_type, level, message, metadata: events.append((event_type, level, message, metadata)),
         notification_speaker=speak,
@@ -801,7 +802,7 @@ def test_coding_notification_marks_live_voice_utterance_instead_of_batch_tts(tmp
 
     service = CodingAgentService(
         settings,
-        RuntimeSettings(coding_agent_enabled=True),
+        RuntimeSettings(skill_plugins={"coding-agent": True}),
         store,
         lambda event_type, level, message, metadata: events.append((event_type, level, message, metadata)),
         notification_speaker=lambda *_: NotificationSpeechDelivery("live", "live-utterance"),
@@ -843,11 +844,13 @@ def test_coding_settings_and_task_api_contract(monkeypatch, tmp_path: Path) -> N
     with TestClient(backend_main.create_app()) as client:
         initial = client.get("/settings/public")
         assert initial.status_code == 200
-        assert initial.json()["coding_agent_enabled"] is False
+        assert client.get("/skills").json()["plugins"]["coding-agent"]["enabled"] is False
         assert initial.json()["coding_allowed_project_roots"] == [str(project.resolve())]
 
+        assert client.patch("/settings/runtime", json={"coding_agent_enabled": True}).status_code == 422
+        assert client.post("/coding/tasks", json={"objective": "Ignored while disabled"}).status_code == 409
+        assert client.patch("/skills/plugins/coding-agent", json={"enabled": True}).status_code == 200
         patched = client.patch("/settings/runtime", json={
-            "coding_agent_enabled": True,
             "coding_model": "deepseek-v4-pro",
             "coding_project_root": str(project),
             "coding_workspace_name": "qa-workspace",
@@ -895,7 +898,7 @@ def test_docker_availability_accepts_successful_cli_and_image(monkeypatch, tmp_p
     assert availability.image_available is True
     assert availability.sandbox_available is True
     assert availability.reason is None
-    assert commands[1][-1] == "neuroasist-coding:latest"
+    assert commands[1][-1] == runner.settings.coding_docker_image
 
 
 def test_docker_runner_adds_latest_to_an_untagged_image_name(tmp_path: Path) -> None:
@@ -950,7 +953,7 @@ def test_status_rechecks_a_transient_docker_failure_without_manual_refresh(monke
     settings = coding_settings(tmp_path, project)
     store = TimelineStore(settings.database_path)
     store.init_db()
-    service = CodingAgentService(settings, RuntimeSettings(coding_agent_enabled=True), store, lambda *_: None)
+    service = CodingAgentService(settings, RuntimeSettings(skill_plugins={"coding-agent": True}), store, lambda *_: None)
     responses = iter([
         DockerAvailability(True, False, False, settings.coding_docker_image, "Docker daemon is unavailable"),
         DockerAvailability(True, True, True, settings.coding_docker_image),
@@ -1017,7 +1020,7 @@ def test_async_coding_paths_keep_store_and_sandbox_work_off_event_loop(
 
     service = CodingAgentService(
         settings,
-        RuntimeSettings(coding_agent_enabled=True),
+        RuntimeSettings(skill_plugins={"coding-agent": True}),
         BoundaryStore(),  # type: ignore[arg-type]
         lambda *_: None,
     )

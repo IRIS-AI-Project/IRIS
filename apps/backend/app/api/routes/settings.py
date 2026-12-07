@@ -1,7 +1,5 @@
 import asyncio
 from dataclasses import replace
-from pathlib import Path
-import re
 
 from fastapi import APIRouter, HTTPException, Request, status
 
@@ -13,7 +11,7 @@ from apps.backend.app.schemas.settings import (
     VoiceExpressionPatch,
     VoiceStylePatch,
 )
-from apps.backend.app.llm.models import SUPPORTED_DEEPSEEK_MODELS
+from apps.backend.app.coding.preferences import coding_preferences, coding_preferences_patch
 from apps.backend.app.environment.news_service import NEWS_CATEGORIES
 from apps.backend.app.avatar.schemas import RenderQualityPayload
 
@@ -42,8 +40,6 @@ MIN_PREBUFFER_MS = 0
 MAX_PREBUFFER_MS = 1500
 MEMORY_MODES = {"off", "balanced", "automatic", "ask"}
 AVATAR_PLACEMENTS = {"desktop_overlay", "in_app"}
-CODING_MODELS = SUPPORTED_DEEPSEEK_MODELS
-WORKSPACE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")
 LIVE_SETTING_VALUES = {
     "live_conversation_participant_mode": {"one_to_one", "group"},
     "live_conversation_engagement": {"low", "balanced", "high"},
@@ -61,20 +57,6 @@ LIVE_SETTING_VALUES = {
 def _available_tts_voices(request: Request) -> list[str]:
     voice_service = request.app.state.voice_service
     return voice_service.available_tts_voices()
-
-
-def _resolved_coding_project_root(settings, runtime_settings) -> str:
-    """Return a server-approved project root; never trust a stale preference."""
-    allowed_roots = settings.coding_allowed_project_paths
-    selected = runtime_settings.coding_project_root
-    if selected:
-        try:
-            resolved = Path(selected).resolve()
-        except OSError:
-            resolved = None
-        if resolved in allowed_roots:
-            return str(resolved)
-    return str(allowed_roots[0]) if allowed_roots else ""
 
 
 @router.get("/settings/public", response_model=PublicSettingsResponse)
@@ -147,14 +129,7 @@ def get_public_settings(request: Request) -> PublicSettingsResponse:
         live_conversation_echo_mode=runtime_settings.live_conversation_echo_mode,
         log_level=settings.log_level,
         api_key_configured=bool(settings.llm_api_key),
-        coding_api_key_configured=bool(settings.coding_llm_api_key),
-        coding_agent_enabled=runtime_settings.coding_agent_enabled,
-        coding_model=runtime_settings.coding_model,
-        coding_project_root=_resolved_coding_project_root(settings, runtime_settings),
-        coding_workspace_name=runtime_settings.coding_workspace_name,
-        coding_auto_delegate=runtime_settings.coding_auto_delegate,
-        coding_available_models=sorted(CODING_MODELS),
-        coding_allowed_project_roots=[str(path) for path in settings.coding_allowed_project_paths],
+        **coding_preferences(settings, runtime_settings, include_options=True),
         available_personalities=AVAILABLE_PERSONALITIES,
         available_voice_languages=AVAILABLE_VOICE_LANGUAGES,
         available_tts_voices=_available_tts_voices(request),
@@ -309,30 +284,10 @@ async def patch_runtime_settings(
         if quality is not None:
             setattr(runtime_settings, quality_key, quality)
 
-    if payload.coding_agent_enabled is not None:
-        runtime_settings.coding_agent_enabled = payload.coding_agent_enabled
-
-    if payload.coding_model is not None:
-        if payload.coding_model not in CODING_MODELS:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported coding model")
-        runtime_settings.coding_model = payload.coding_model
-
-    if payload.coding_project_root is not None:
-        try:
-            project_root = Path(payload.coding_project_root).resolve()
-        except OSError as error:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid coding project root") from error
-        if project_root not in settings.coding_allowed_project_paths:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported coding project root")
-        runtime_settings.coding_project_root = str(project_root)
-
-    if payload.coding_workspace_name is not None:
-        if not WORKSPACE_NAME_RE.fullmatch(payload.coding_workspace_name):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid coding workspace name")
-        runtime_settings.coding_workspace_name = payload.coding_workspace_name
-
-    if payload.coding_auto_delegate is not None:
-        runtime_settings.coding_auto_delegate = payload.coding_auto_delegate
+    try:
+        vars(runtime_settings).update(coding_preferences_patch(settings, payload))
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(error)) from error
 
     if payload.location_mode is not None:
         if payload.location_mode not in ("auto", "manual"):
@@ -451,11 +406,7 @@ async def patch_runtime_settings(
             "avatar_in_app_visible": runtime_settings.avatar_in_app_visible,
             "avatar_in_app_quality": runtime_settings.avatar_in_app_quality,
             "avatar_desktop_quality": runtime_settings.avatar_desktop_quality,
-            "coding_agent_enabled": runtime_settings.coding_agent_enabled,
-            "coding_model": runtime_settings.coding_model,
-            "coding_project_root": _resolved_coding_project_root(settings, runtime_settings),
-            "coding_workspace_name": runtime_settings.coding_workspace_name,
-            "coding_auto_delegate": runtime_settings.coding_auto_delegate,
+            **coding_preferences(settings, runtime_settings),
             **{
                 field_name: getattr(runtime_settings, field_name)
                 for field_name in LIVE_SETTING_VALUES

@@ -4,11 +4,56 @@ import asyncio
 import re
 import time
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from apps.backend.app.coding.service import CodingAgentService
 
 
+CODING_ROUTING_JSON_RULES = """
+Служебная подсказка маршрутизации. Она нужна только backend и не видна человеку.
+Если пользователь просит создать, изменить, исправить, запустить или проверить
+конкретный программный результат, который разумно передать Coding Agent, добавь
+в корень JSON только поле "coding_delegation": {"confidence": 0.90..1.00}.
+Во всех остальных случаях не добавляй это поле: вопрос об объяснении кода,
+совет, обсуждение идеи или неясная просьба не являются делегированием.
+Не утверждай в reply, что задача уже передана: backend сам проверит решение.
+"""
+
+
+CODING_ROUTING_LIVE_RULES = """
+Служебная подсказка маршрутизации. Только если пользователь просит создать,
+изменить, исправить, запустить или проверить конкретный программный результат,
+который разумно передать Coding Agent, начни ответ строго с
+[[coding_delegate confidence=0.90]] (укажи уверенность 0.90..1.00), а затем
+обычный avatar-заголовок. Иначе не пиши эту метку. Метка не является текстом
+реплики и не должна упоминаться. Не говори, что задача передана: backend сам
+проверит решение. Вопросы об объяснении кода, советы и неясные просьбы не
+делегируй.
+"""
+
+
+_LIVE_CODING_DELEGATION_RE = re.compile(
+    r"^\[\[coding_delegate\s+confidence=(?P<confidence>0(?:\.\d+)?|1(?:\.0+)?)\s*\]\]\s*",
+    re.IGNORECASE,
+)
+_LIVE_CODING_DELEGATION_PREFIX = "[[coding_delegate"
+
+
+class CodingDelegationCue(BaseModel):
+    """Untrusted, optional routing hint from the *same* Character response.
+
+    It is deliberately tolerant of unknown model fields.  The CodingBridge
+    validates the confidence and the original user request before it can create
+    a durable task; this cue is never visible to the user or sent to tools.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
 class CodingBridge:
-    """Narrow orchestration bridge owned by the main Character Agent.
+    """Narrow orchestration bridge for the main Character Agent.
 
     It deliberately does not expose filesystem or command tools to the
     conversational model. The main agent only creates, steers, cancels and
@@ -80,8 +125,53 @@ class CodingBridge:
     _model_delegation_confidence = 0.90
     _deferred_ttl_seconds = 10 * 60
 
-    def __init__(self, service: CodingAgentService) -> None:
+    @staticmethod
+    def routing_prompt(*, live: bool) -> str:
+        return CODING_ROUTING_LIVE_RULES if live else CODING_ROUTING_JSON_RULES
+
+    json_route_field = "coding_delegation"
+    live_route_prefix = _LIVE_CODING_DELEGATION_PREFIX
+
+    @staticmethod
+    def json_confidence(value: object) -> float | None:
+        if not isinstance(value, dict) or isinstance(value.get("confidence"), bool):
+            return None
+        try:
+            return CodingDelegationCue.model_validate(value).confidence
+        except ValidationError:
+            return None
+
+    @staticmethod
+    def extract_live_route(
+        value: str,
+        *,
+        final: bool = False,
+    ) -> tuple[bool, float | None, str]:
+        """Remove the optional leading live routing directive before UI/TTS.
+
+        ``False`` means an incomplete prefix is still being buffered.  A
+        malformed completed directive is discarded rather than being read aloud
+        as an internal instruction.
+        """
+        candidate = value.lstrip()
+        lowered = candidate.lower()
+        if _LIVE_CODING_DELEGATION_PREFIX.startswith(lowered):
+            return (True, None, "") if final else (False, None, "")
+        if not lowered.startswith(_LIVE_CODING_DELEGATION_PREFIX):
+            return True, None, value
+        match = _LIVE_CODING_DELEGATION_RE.match(candidate)
+        if match is not None:
+            return True, float(match.group("confidence")), candidate[match.end() :]
+        closing = candidate.find("]]")
+        if closing < 0 and not final and len(candidate) < 128:
+            return False, None, ""
+        if closing >= 0:
+            return True, None, candidate[closing + 2 :].lstrip()
+        return True, None, ""
+
+    def __init__(self, service: CodingAgentService, cancel_from_chat=None) -> None:
         self.service = service
+        self._cancel_from_chat = cancel_from_chat
         self._deferred_objectives: dict[str, tuple[str, float]] = {}
 
     def observe_user_message(self, session_id: str, user_text: str, source_message=None) -> str | None:
@@ -116,7 +206,10 @@ class CodingBridge:
         source_message_id = getattr(source_message, "id", None)
         deferred = self._take_deferred_objective(session_id, user_text)
         if deferred is not None:
-            task = self.service.create_task(deferred, session_id=session_id, source_message_id=source_message_id)
+            try:
+                task = self.service.create_task(deferred, session_id=session_id, source_message_id=source_message_id)
+            except PermissionError:
+                return self._forced_reply(self._disabled_reply(user_text))
             return self._forced_reply(self._queued_reply(task, user_text))
         coding_reference = self._is_coding_task_reference(user_text, has_tasks=bool(tasks))
         if self._stop_signal.search(user_text) and active and coding_reference:
@@ -126,15 +219,26 @@ class CodingBridge:
             # A running sandbox must be killed promptly, not only observed at
             # the next model-loop boundary. The persisted cancellation remains
             # authoritative if the current conversation is interrupted.
-            asyncio.get_running_loop().create_task(self.service.runner.cancel(str(active["id"])))
+            if self._cancel_from_chat is not None:
+                self._cancel_from_chat(str(active["id"]))
+            else:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    pass  # The worker also observes the persisted request.
+                else:
+                    loop.create_task(self.service.runner.cancel(str(active["id"])))
             return self._forced_reply(self._cancel_reply(user_text))
         # A concrete delegation can mention its output (for example, "write
         # the result to sum.txt").  It must win over a status query, otherwise
         # the task is never persisted and Iris can only report stale status.
         if self.service.runtime_settings.coding_auto_delegate and self._is_coding_delegation_request(user_text):
-            task = self.service.create_task(
-                user_text, session_id=session_id, source_message_id=source_message_id,
-            )
+            try:
+                task = self.service.create_task(
+                    user_text, session_id=session_id, source_message_id=source_message_id,
+                )
+            except PermissionError:
+                return self._forced_reply(self._disabled_reply(user_text))
             # The person may have repeated a request that was made while the
             # agent was off.  It has now become a real task, so a later
             # "а сейчас" must not queue that old request a second time.
@@ -175,7 +279,7 @@ class CodingBridge:
         as "сделай калькулятор", which avoids a separate classifier request.
         """
         return bool(
-            self.service.enabled
+            self.service.accepting
             and self.service.runtime_settings.coding_auto_delegate
             and not self._is_coding_delegation_request(user_text)
             and self._action_signal.search(user_text)
@@ -201,11 +305,12 @@ class CodingBridge:
         if not self._model_delegation_confidence <= score <= 1.0:
             return None
         source_message_id = getattr(source_message, "id", None)
-        task = self.service.create_task(
-            user_text,
-            session_id=session_id,
-            source_message_id=source_message_id,
-        )
+        try:
+            task = self.service.create_task(
+                user_text, session_id=session_id, source_message_id=source_message_id,
+            )
+        except PermissionError:
+            return None
         if self.service.event_publisher is not None:
             self.service.event_publisher(
                 "coding.model_route",
@@ -213,7 +318,7 @@ class CodingBridge:
                 "Coding task routed by same-turn model cue",
                 {"session_id": session_id, "confidence": score, "task_id": task["id"]},
             )
-        return self._forced_reply(self._queued_reply(task, user_text))
+        return self._queued_reply(task, user_text)
 
     def _is_coding_task_reference(self, user_text: str, *, has_tasks: bool) -> bool:
         """Recognise task control/status language without treating a generic agent as coding.
@@ -270,12 +375,12 @@ class CodingBridge:
         if re.search(r"[А-Яа-яЁё]", user_text):
             return (
                 "Coding Agent сейчас выключен, поэтому я не могу передать ему задачу "
-                "или выполнить её. Включи его в разделе Coding Agent и отправь запрос ещё раз. "
+                "или выполнить её. Включи его в разделе «Навыки» и отправь запрос ещё раз. "
                 "Я не буду утверждать, что файл создан или тесты запущены, пока задача реально не выполнена."
             )
         return (
             "Coding Agent is currently turned off, so I cannot delegate or execute this task. "
-            "Enable it in the Coding Agent section and send the request again. "
+            "Enable it in Skills and send the request again. "
             "I will not claim that a file was created or tests were run until a real task completes."
         )
 

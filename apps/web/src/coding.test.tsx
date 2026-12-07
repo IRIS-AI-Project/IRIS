@@ -89,7 +89,6 @@ const mockTasks: CodingTask[] = [
 ];
 
 const mockSettings = {
-  coding_agent_enabled: true,
   coding_auto_delegate: true,
   coding_api_key_configured: true,
   coding_model: "deepseek-coder",
@@ -221,7 +220,7 @@ describe("CodingAgentPage", () => {
     fireEvent.click(within(nav).getByRole("button", { name: /Параметры/i }));
     await waitFor(() => {
       expect(screen.getByText("Параметры кодинг-агента")).toBeInTheDocument();
-      expect(screen.getByText("Включить Coding Agent")).toBeInTheDocument();
+      expect(screen.queryByText("Включить Coding Agent")).toBeNull();
       expect(screen.getByText("Задачи с кодом из разговора")).toBeInTheDocument();
     });
   });

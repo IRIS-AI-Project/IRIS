@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 
 from apps.backend.app.coding.policy import CodingPolicyError
@@ -67,17 +68,13 @@ class CodingAgentService:
         self.event_publisher = event_publisher
         self.runner = DockerSandboxRunner(settings)
         self._active_task_id: str | None = None
+        self._admission_lock = RLock()
+        self._accepting = True
+        self._accepting_instructions = True
         self._availability: DockerAvailability | None = None
         self._availability_checked_at = 0.0
         self._llm_provider_factory = llm_provider_factory or self._provider
         self._notification_speaker = notification_speaker
-
-    def bind_notification_speaker(
-        self,
-        speaker: Callable[[str, str], NotificationSpeechDelivery | str | None] | None,
-    ) -> None:
-        """Bind the shared voice path after the application creates it."""
-        self._notification_speaker = speaker
 
     def _provider(self, model: str) -> LLMProvider:
         return DeepSeekProvider(
@@ -91,7 +88,25 @@ class CodingAgentService:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.settings.coding_agent_enabled and self.runtime_settings.coding_agent_enabled)
+        return self.settings.coding_agent_enabled and self.runtime_settings.skill_plugins.get("coding-agent") is True
+
+    @property
+    def accepting(self) -> bool:
+        return self._accepting and self.enabled
+
+    def pause_admission(self, *, allow_instructions: bool) -> None:
+        with self._admission_lock:
+            self._accepting = False
+            self._accepting_instructions = allow_instructions
+
+    def resume_admission(self) -> None:
+        with self._admission_lock:
+            self._accepting = True
+            self._accepting_instructions = True
+
+    def require_admission(self) -> None:
+        if not self.accepting:
+            raise PermissionError("Coding Agent is disabled or disabling. Manage it in Skills.")
 
     async def status(self, *, refresh: bool = False) -> dict[str, object]:
         docker = await self._docker_availability(refresh=refresh)
@@ -138,22 +153,22 @@ class CodingAgentService:
         context_files: list[str] | None = None,
         project_root: str | None = None,
     ) -> dict[str, object]:
-        if self.store is None:
-            raise RuntimeError("Coding Agent requires timeline storage")
-        if not self.enabled:
-            raise PermissionError("Coding Agent is disabled")
-        if workspace_issue := self._workspace_issue():
-            raise ValueError(workspace_issue)
-        # No source root means a standalone task: files live only in its
-        # configured workspace. Supplying context files opts into a read-only
-        # project snapshot of just those files.
-        root = self._project_root(project_root) if project_root or context_files else None
-        task = self.store.create_coding_task(
-            objective=objective.strip(), model=self.runtime_settings.coding_model,
-            project_root=str(root) if root is not None else "", workspace_name=self.runtime_settings.coding_workspace_name,
-            session_id=session_id, source_message_id=source_message_id, context_files=context_files,
-        )
-        return task
+        with self._admission_lock:
+            self.require_admission()
+            if self.store is None:
+                raise RuntimeError("Coding Agent requires timeline storage")
+            if workspace_issue := self._workspace_issue():
+                raise ValueError(workspace_issue)
+            # No source root means a standalone task: files live only in its
+            # configured workspace. Supplying context files opts into a read-only
+            # project snapshot of just those files.
+            root = self._project_root(project_root) if project_root or context_files else None
+            task = self.store.create_coding_task(
+                objective=objective.strip(), model=self.runtime_settings.coding_model,
+                project_root=str(root) if root is not None else "", workspace_name=self.runtime_settings.coding_workspace_name,
+                session_id=session_id, source_message_id=source_message_id, context_files=context_files,
+            )
+            return task
 
     async def run_once(self) -> bool:
         if self.store is None or not self.enabled or self._active_task_id is not None:
@@ -242,56 +257,65 @@ class CodingAgentService:
         return task
 
     def add_instruction(self, task_id: str, text: str) -> dict[str, object] | None:
-        if self.store is None:
-            return None
-        task = self.store.add_coding_instruction(task_id, text.strip())
-        if task is not None and task["status"] == "waiting_for_input":
-            task = self.store.requeue_coding_task(task_id)
-        return task
+        with self._admission_lock:
+            if not self.enabled or not self._accepting_instructions:
+                raise PermissionError("Coding Agent is disabled or stopping. Manage it in Skills.")
+            if self.store is None:
+                return None
+            task = self.store.add_coding_instruction(task_id, text.strip())
+            if task is not None and task["status"] == "waiting_for_input":
+                task = self.store.requeue_coding_task(task_id)
+            return task
 
     def retry(self, task_id: str) -> dict[str, object] | None:
-        if self.store is None:
-            return None
-        task = self.store.get_coding_task(task_id, include_events=False)
-        # Tasks created before standalone workspaces were introduced stored
-        # the selected project even with no requested context.  Retrying the
-        # reported snapshot-limit error must not repeat that unsafe full copy.
-        if (
-            task is not None
-            and not task.get("context_files")
-            and str(task.get("project_root") or "")
-            and "SnapshotLimitError" in str(task.get("error_text") or "")
-        ):
-            self.store.detach_coding_task_from_project(task_id)
-            self.store.append_coding_event(
-                task_id, "workspace.detached", "info",
-                "Retry changed to a new standalone task workspace",
-            )
-        return self.store.requeue_coding_task(task_id)
+        with self._admission_lock:
+            self.require_admission()
+            if self.store is None:
+                return None
+            task = self.store.get_coding_task(task_id, include_events=False)
+            # Tasks created before standalone workspaces were introduced stored
+            # the selected project even with no requested context.  Retrying the
+            # reported snapshot-limit error must not repeat that unsafe full copy.
+            if (
+                task is not None
+                and not task.get("context_files")
+                and str(task.get("project_root") or "")
+                and "SnapshotLimitError" in str(task.get("error_text") or "")
+            ):
+                self.store.detach_coding_task_from_project(task_id)
+                self.store.append_coding_event(
+                    task_id, "workspace.detached", "info",
+                    "Retry changed to a new standalone task workspace",
+                )
+            return self.store.requeue_coding_task(task_id)
 
     def clear_completed_tasks(self) -> int:
-        if self.store is None:
-            return 0
-        active_statuses = {"pending", "running", "waiting_for_input"}
-        if any(item["status"] in active_statuses for item in self.store.list_coding_tasks(limit=300)):
-            raise ValueError("Stop or finish the active Coding Agent task before clearing the task list")
-        return self.store.clear_completed_coding_tasks()
+        with self._admission_lock:
+            self.require_admission()
+            if self.store is None:
+                return 0
+            active_statuses = {"pending", "running", "waiting_for_input"}
+            if any(item["status"] in active_statuses for item in self.store.list_coding_tasks(limit=300)):
+                raise ValueError("Stop or finish the active Coding Agent task before clearing the task list")
+            return self.store.clear_completed_coding_tasks()
 
     def apply(self, task_id: str) -> dict[str, object]:
-        if self.store is None:
-            raise RuntimeError("Coding Agent requires timeline storage")
-        task = self.store.get_coding_task(task_id, include_events=False)
-        if task is None:
-            raise KeyError(task_id)
-        if task["status"] != "review_ready":
-            raise ValueError("Only a reviewed task can be applied")
-        sandbox = self._sandbox_from_task(task)
-        changes = sandbox.apply_to_source()
-        result = dict(task["result"])
-        result["applied_files"] = [item.path for item in changes]
-        self.store.update_coding_task(task_id, status="applied", result=result)
-        self.store.append_coding_event(task_id, "task.applied", "info", "Reviewed changes applied to source project", {"files": result["applied_files"]})
-        return self.store.get_coding_task(task_id) or task
+        with self._admission_lock:
+            self.require_admission()
+            if self.store is None:
+                raise RuntimeError("Coding Agent requires timeline storage")
+            task = self.store.get_coding_task(task_id, include_events=False)
+            if task is None:
+                raise KeyError(task_id)
+            if task["status"] != "review_ready":
+                raise ValueError("Only a reviewed task can be applied")
+            sandbox = self._sandbox_from_task(task)
+            changes = sandbox.apply_to_source()
+            result = dict(task["result"])
+            result["applied_files"] = [item.path for item in changes]
+            self.store.update_coding_task(task_id, status="applied", result=result)
+            self.store.append_coding_event(task_id, "task.applied", "info", "Reviewed changes applied to source project", {"files": result["applied_files"]})
+            return self.store.get_coding_task(task_id) or task
 
     def recover_apply_transactions(self) -> None:
         if self.store is None:
@@ -362,23 +386,7 @@ class CodingAgentService:
         provider = self._llm_provider_factory(str(task["model"]))
         successful_command = False
         for iteration in range(1, self.settings.coding_max_iterations + 1):
-            cancel_requested = await asyncio.to_thread(
-                self.store.coding_task_cancel_requested,
-                task_id,
-            )
-            if cancel_requested:
-                await asyncio.to_thread(
-                    self.store.update_coding_task,
-                    task_id,
-                    status="cancelled",
-                )
-                await asyncio.to_thread(
-                    self.store.append_coding_event,
-                    task_id,
-                    "task.cancelled",
-                    "warning",
-                    "Coding task cancelled",
-                )
+            if await self._record_cancellation(task_id):
                 return
             instructions = await asyncio.to_thread(
                 self.store.consume_coding_instructions,
@@ -407,7 +415,11 @@ class CodingAgentService:
                     {"error": str(error)[:500]},
                 )
                 continue
+            if await self._record_cancellation(task_id):
+                return
             tool_result, terminal = await self._dispatch(task_id, sandbox, action)
+            if await self._record_cancellation(task_id):
+                return
             if action.get("action") == "run_command" and bool(tool_result.get("ok")):
                 successful_command = True
             changed_files = (
@@ -474,6 +486,16 @@ class CodingAgentService:
                 )
                 return
         raise RuntimeError("Coding Agent reached the iteration limit without a reviewable result")
+
+    async def _record_cancellation(self, task_id: str) -> bool:
+        assert self.store is not None
+        if not await asyncio.to_thread(self.store.coding_task_cancel_requested, task_id):
+            return False
+        await asyncio.to_thread(self.store.update_coding_task, task_id, status="cancelled")
+        await asyncio.to_thread(
+            self.store.append_coding_event, task_id, "task.cancelled", "warning", "Coding task cancelled",
+        )
+        return True
 
     def _prepare_sandbox(
         self,

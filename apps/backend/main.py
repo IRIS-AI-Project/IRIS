@@ -8,8 +8,9 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 # Prevent OpenMP / Intel MKL worker threads from busy-waiting/spinning when idle.
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
@@ -37,7 +38,6 @@ from apps.backend.app.api.routes.opinions import router as opinions_router
 from apps.backend.app.api.routes.models import router as models_router
 from apps.backend.app.api.routes.maintenance import router as maintenance_router
 from apps.backend.app.api.routes.conversation import router as conversation_router
-from apps.backend.app.api.routes.coding import router as coding_router
 from apps.backend.app.api.routes.environment import router as environment_router
 from apps.backend.app.api.websocket import router as websocket_router
 from apps.backend.app.environment.coordinator import SituationalCoordinator
@@ -88,8 +88,8 @@ from apps.backend.app.conversation.usage import ConversationUsageTracker
 from apps.backend.app.conversation.turn import SmartTurnDetector
 from apps.backend.app.llm.providers.deepseek import DeepSeekProvider, close_shared_clients
 from apps.backend.app.llm.telemetry import llm_telemetry
-from apps.backend.app.coding.service import CodingAgentService, NotificationSpeechDelivery
-from apps.backend.app.coding.orchestration import CodingBridge
+from apps.backend.app.skills.builtins import builtin_skills
+from apps.backend.app.skills.plugins import DisableMode, SkillHost, SkillPlugins
 
 logger = logging.getLogger(__name__)
 
@@ -227,11 +227,6 @@ def create_app() -> FastAPI:
         if conversation_usage is not None and not runtime_settings.memory_incognito:
             conversation_usage.record_activity(event_id)
 
-    coding_agent_service = CodingAgentService(settings, runtime_settings, timeline_store, event_bus.publish)
-    from apps.backend.app.coding.setup import CodingImagePreparation
-    coding_image_preparation = CodingImagePreparation(settings)
-    app.state.coding_image_preparation = coding_image_preparation
-    coding_bridge = CodingBridge(coding_agent_service)
     situational_coordinator = SituationalCoordinator(search_service=SearchService(
         runtime_settings=runtime_settings,
         credentials={"deepseek": settings.llm_api_key, **{p: getattr(settings, f"{p}_api_key", None) for p in ("brave", "tavily", "serper")}},
@@ -442,8 +437,8 @@ def create_app() -> FastAPI:
     voice_session_manager.bind_avatar_service(avatar_service)
     speech_orchestrator = SpeechOrchestrator(voice_service, event_bus, settings, avatar_service)
 
-    def speak_coding_notification(session_id: str, text: str) -> NotificationSpeechDelivery | None:
-        """Deliver Coding Agent notices through normal Iris live output first."""
+    def speak_skill_notification(session_id: str, text: str, intent: str) -> tuple[Literal["live", "batch"], str] | None:
+        """Deliver a skill notice through normal Iris live output first."""
         active_voice = selected_voice()
         if not settings.voice_tts_enabled or not text.strip() or not voice_reply_ready(active_voice):
             return None
@@ -460,7 +455,7 @@ def create_app() -> FastAPI:
             playback_rate=runtime_settings.voice_playback_rate,
         )
         if utterance_id is not None:
-            return NotificationSpeechDelivery("live", utterance_id)
+            return "live", utterance_id
 
         # A task can finish while its chat is closed or reconnecting. In that
         # case retain the existing batch path instead of dropping the notice.
@@ -468,14 +463,22 @@ def create_app() -> FastAPI:
             session_id=session_id,
             reply=text,
             emotion="neutral",
-            intent="coding_task_notification",
+            intent=intent,
             gesture="auto",
             voice=voice,
             style=app.state.voice_tts_style,
         )
-        return NotificationSpeechDelivery("batch", request_id)
+        return "batch", request_id
 
-    coding_agent_service.bind_notification_speaker(speak_coding_notification)
+    def save_skill_choice(skill_id: str, enabled: bool, mode: DisableMode | None) -> None:
+        with runtime_settings_store.transaction():
+            choices = {**runtime_settings.skill_plugins, skill_id: enabled}
+            pending = {key: value for key, value in runtime_settings.skill_plugin_disabling.items() if key != skill_id}
+            if mode is not None:
+                pending[skill_id] = mode
+            runtime_settings_store.save(replace(runtime_settings, skill_plugins=choices, skill_plugin_disabling=pending))
+            runtime_settings.skill_plugins = choices
+            runtime_settings.skill_plugin_disabling = pending
 
     async def avatar_playback_finished(utterance_id: str) -> None:
         await voice_session_manager.avatar_playback_finished(utterance_id)
@@ -562,7 +565,7 @@ def create_app() -> FastAPI:
                 context_manager=context_manager,
                 memory_service=memory_service,
                 persona_name=runtime_settings.personality,
-                coding_bridge=coding_bridge,
+                skill_plugins=skill_plugins,
                 situational_coordinator=situational_coordinator,
                 runtime_settings=runtime_settings,
                 dialogue_style_service=dialogue_style_service,
@@ -713,7 +716,7 @@ def create_app() -> FastAPI:
             llm_provider=provider, history=history, history_limit=settings.chat_history_limit,
             event_publisher=event_bus.publish, context_manager=context_manager, memory_service=memory_service,
             persona_name=runtime_settings.personality,
-            coding_bridge=coding_bridge,
+            skill_plugins=skill_plugins,
             situational_coordinator=situational_coordinator,
             runtime_settings=runtime_settings,
             dialogue_style_service=dialogue_style_service,
@@ -952,7 +955,6 @@ def create_app() -> FastAPI:
     summary_worker_task: asyncio.Task[None] | None = None
     semantic_sync_worker_task: asyncio.Task[None] | None = None
     memory_extraction_worker_task: asyncio.Task[None] | None = None
-    coding_worker_task: asyncio.Task[None] | None = None
     conversation_usage_task: asyncio.Task[None] | None = None
 
     async def checkpoint_conversation_usage() -> None:
@@ -1014,8 +1016,21 @@ def create_app() -> FastAPI:
             return
         await poll_worker_forever(character_state_service.run_reflection_once)
 
-    async def run_coding_forever() -> None:
-        await poll_worker_forever(coding_agent_service.run_once)
+    def start_skill_worker(name: str, work: Callable[[], Awaitable[bool]]) -> asyncio.Task:
+        return asyncio.create_task(
+            _supervise_worker(name, lambda: poll_worker_forever(work), event_bus.publish),
+            name=f"worker:{name}",
+        )
+
+    skill_plugins = SkillPlugins(
+        builtin_skills(SkillHost(
+            settings=settings, runtime=runtime_settings, timeline=timeline_store,
+            publish=event_bus.publish, start_worker=start_skill_worker, speak=speak_skill_notification,
+        )),
+        lambda: runtime_settings.skill_plugins,
+        save_skill_choice,
+        lambda: runtime_settings.skill_plugin_disabling,
+    )
 
     def run_storage_migrations() -> None:
         """Apply schema migrations required before text chat is exposed."""
@@ -1031,8 +1046,6 @@ def create_app() -> FastAPI:
         if timeline_store is not None:
             timeline_store.recover_active_episode()
             timeline_store.recover_memory_index_jobs()
-            timeline_store.recover_coding_task_jobs()
-            coding_agent_service.recover_apply_transactions()
         if memory_service is None:
             return events
 
@@ -1405,7 +1418,7 @@ def create_app() -> FastAPI:
 
     async def startup() -> None:
         nonlocal tts_audio_cleanup_task, storage_maintenance_task, avatar_start_task
-        nonlocal summary_worker_task, semantic_sync_worker_task, memory_extraction_worker_task, reflection_worker_task, coding_worker_task
+        nonlocal summary_worker_task, semantic_sync_worker_task, memory_extraction_worker_task, reflection_worker_task
         nonlocal conversation_usage_task
 
         voice_preparation.preferences_changed()
@@ -1509,17 +1522,14 @@ def create_app() -> FastAPI:
                 _supervise_worker("character_reflection", reflect_forever, event_bus.publish),
                 name="worker:character-reflection",
             )
-        coding_worker_task = asyncio.create_task(
-            _supervise_worker("coding", run_coding_forever, event_bus.publish),
-            name="worker:coding",
-        )
+        await skill_plugins.startup()
         # Let zero-cost preload failures/events be observed by the first
         # request without waiting for model downloads or Torch import.
         await asyncio.sleep(0)
         situational_coordinator.news_service.start_background(lambda: runtime_settings.news_enabled)
 
     async def shutdown() -> None:
-        await coding_image_preparation.close()
+        await skill_plugins.close()
         for task in (storage_maintenance_task, voice_preparation.task, avatar_start_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -1533,7 +1543,6 @@ def create_app() -> FastAPI:
         worker_tasks = tuple(
             task for task in (
                 reflection_worker_task,
-                coding_worker_task,
                 summary_worker_task,
                 semantic_sync_worker_task,
                 memory_extraction_worker_task,
@@ -1700,8 +1709,7 @@ def create_app() -> FastAPI:
     app.state.runtime_settings_store = runtime_settings_store
     app.state.text_editor = text_editor
     app.state.text_editor_settings_lock = asyncio.Lock()
-    app.state.coding_agent_service = coding_agent_service
-    app.state.coding_bridge = coding_bridge
+    app.state.skill_plugins = skill_plugins
     app.state.situational_coordinator = situational_coordinator
     app.state.model_manager = model_manager
     app.state.backup_service = backup_service
@@ -1738,7 +1746,9 @@ def create_app() -> FastAPI:
     app.include_router(models_router)
     app.include_router(maintenance_router)
     app.include_router(conversation_router)
-    app.include_router(coding_router)
+    for builtin in skill_plugins.builtins.values():
+        if builtin.router is not None:
+            app.include_router(builtin.router)
     app.include_router(websocket_router)
     return app
 

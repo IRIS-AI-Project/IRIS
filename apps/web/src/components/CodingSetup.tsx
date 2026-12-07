@@ -6,20 +6,20 @@ import type { PublicSettings } from "../types";
 import { notify } from "../notifications";
 import { MaterialButton } from "./MaterialButton";
 
-export function CodingSetup({ onSettingsChanged, onProjectRegistered, includeImage = false }:
-  { onSettingsChanged: (settings: PublicSettings) => void; onProjectRegistered: (path: string) => void; includeImage?: boolean }) {
+export function CodingSetup({ onSettingsChanged, onProjectRegistered, includeImage = false, disabled = false }:
+  { onSettingsChanged: (settings: PublicSettings) => void; onProjectRegistered: (path: string) => void; includeImage?: boolean; disabled?: boolean }) {
   const connectionFailed = useRef(false);
   const [state, setState] = useState<CodingImageState>({ status: "idle", output: "", error: null });
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    if (!includeImage) return;
+    if (!includeImage || disabled) return;
     let stopped = false; let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try { const next = await getCodingImage(); if (!stopped) { setState(next); connectionFailed.current = false; } } catch (error) { if (!stopped && !connectionFailed.current) { connectionFailed.current = true; notify.error("Coding Agent", String(error), { id: "coding.setup" }); } }
       if (!stopped) timer = setTimeout(() => void poll(), 1500);
     };
     void poll(); return () => { stopped = true; clearTimeout(timer); };
-  }, [includeImage]);
+  }, [includeImage, disabled]);
   const choose = async () => {
     setBusy(true);
     try {
@@ -28,6 +28,7 @@ export function CodingSetup({ onSettingsChanged, onProjectRegistered, includeIma
     } catch (error) { notify.error("Coding Agent", String(error), { id: "coding.setup" }); } finally { setBusy(false); }
   };
   const prepare = async (cancel = false) => {
+    if (disabled && !cancel) return;
     setBusy(true);
     try { setState(await (cancel ? cancelCodingImage() : prepareCodingImage())); }
     catch (error) { notify.error("Coding Agent", String(error), { id: "coding.setup" }); } finally { setBusy(false); }
@@ -37,7 +38,7 @@ export function CodingSetup({ onSettingsChanged, onProjectRegistered, includeIma
     {!isDesktopApp() && <p>Выбор проекта доступен в настольном приложении.</p>}
     {includeImage && <>
       <p>Docker устанавливается отдельно. Для подготовки песочницы потребуется интернет.</p>
-      <MaterialButton materialKey="CodingSetup.2" className="secondary" disabled={busy} onClick={() => void prepare(state.status === "preparing")}>
+      <MaterialButton materialKey="CodingSetup.2" className="secondary" disabled={busy || (disabled && state.status !== "preparing")} onClick={() => void prepare(state.status === "preparing")}>
         {state.status === "preparing" ? "Отменить подготовку" : state.status === "failed" || state.status === "cancelled" ? "Повторить подготовку" : "Подготовить песочницу"}
       </MaterialButton>
       {state.status === "ready" && <p role="status">Песочница подготовлена. Обновите состояние Docker.</p>}

@@ -1300,6 +1300,13 @@ class TimelineStore:
                 (now,),
             )
 
+    def active_coding_task_ids(self) -> list[str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT id FROM coding_tasks WHERE status IN ('pending', 'running', 'waiting_for_input')"
+            ).fetchall()
+        return [str(row["id"]) for row in rows]
+
     def get_coding_task(self, task_id: str, *, include_events: bool = True) -> dict[str, object] | None:
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM coding_tasks WHERE id = ?", (task_id,)).fetchone()

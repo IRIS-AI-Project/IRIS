@@ -109,12 +109,14 @@ export function CodingAgentPage({
   settings,
   events,
   sessionId,
+  pluginDisabling = false,
   onOpenApiSettings,
   onSettingsChanged,
 }: {
   settings: PublicSettings | null;
   events: BackendEvent[];
   sessionId: string | null;
+  pluginDisabling?: boolean;
   onOpenApiSettings: () => void;
   onSettingsChanged: (settings: PublicSettings) => void;
 }) {
@@ -261,7 +263,7 @@ export function CodingAgentPage({
 
   const submitTask = async (event: FormEvent) => {
     event.preventDefault();
-    if (!objective.trim()) return;
+    if (pluginDisabling || !objective.trim()) return;
     const requestedFiles = contextFiles
       .split(/[\n,]/)
       .map((val) => val.trim())
@@ -350,6 +352,7 @@ export function CodingAgentPage({
             type="button"
             className={`settings-nav-direct${activeSection === id ? " is-active" : ""}`}
             aria-current={activeSection === id ? "page" : undefined}
+            disabled={pluginDisabling && id === "new-task"}
             onClick={(e) => {
               animateButtonPress(e.currentTarget);
               setActiveSection(id);
@@ -407,7 +410,7 @@ export function CodingAgentPage({
                       <MaterialButton materialKey={"coding.button-4"}
                         className="secondary"
                         type="button"
-                        disabled={busy || loadedTaskId !== selected.id || selectedId !== selected.id}
+                        disabled={busy || pluginDisabling || loadedTaskId !== selected.id || selectedId !== selected.id}
                         onClick={(e) => {
                           animateButtonPress(e.currentTarget);
                           void act(() => retryCodingTask(selected.id));
@@ -579,6 +582,7 @@ export function CodingAgentPage({
                       hidden={tasks.length === 0}
                       className="primary-button"
                       type="button"
+                      disabled={pluginDisabling}
                       onClick={(e) => {
                         animateButtonPress(e.currentTarget);
                         setActiveSection("new-task");
@@ -688,6 +692,7 @@ export function CodingAgentPage({
                       <MaterialButton materialKey={"coding.button-13"}
                         className="primary-button"
                         type="button"
+                        disabled={pluginDisabling}
                         onClick={(e) => {
                           animateButtonPress(e.currentTarget);
                           setActiveSection("new-task");
@@ -742,7 +747,7 @@ export function CodingAgentPage({
           <>
             <header className="settings-heading">
               <h2>Новая задача кодинг-агента</h2>
-              <p>Опишите, что нужно сделать. Агент подготовит изменения в отдельной рабочей папке.</p>
+              <p>{pluginDisabling ? "Навык отключается после текущей задачи. Новые задачи пока недоступны." : "Опишите, что нужно сделать. Агент подготовит изменения в отдельной рабочей папке."}</p>
             </header>
 
             {error && (
@@ -851,7 +856,7 @@ export function CodingAgentPage({
                 <MaterialButton materialKey={"coding.button-16"}
                   className="primary-button"
                   type="submit"
-                  disabled={busy || !status?.enabled || !dockerReady || objective.trim().length < 3}
+                  disabled={busy || pluginDisabling || !status?.enabled || !dockerReady || objective.trim().length < 3}
                   onClick={(e) => animateButtonPress(e.currentTarget)}
                 >
                   <IconInterfaceCursorArrow2 size={16} /> Передать агенту
@@ -980,7 +985,7 @@ export function CodingAgentPage({
               <div className="settings-grid system-status-grid">
                 <InfoCard label="Docker CLI" value={status?.docker_cli_available ? "Доступен в PATH" : "Не найден"} />
                 <InfoCard label="Образ песочницы" value={status?.docker_image_name || "neuroasist-sandbox"} />
-                <CodingSetup includeImage onSettingsChanged={onSettingsChanged} onProjectRegistered={path => { setTargetProjectRoot(path); void refresh(true); }} />
+                <CodingSetup includeImage disabled={pluginDisabling} onSettingsChanged={onSettingsChanged} onProjectRegistered={path => { setTargetProjectRoot(path); void refresh(true); }} />
                 <InfoCard label="Workspace Root" value={status?.workspace_root || "Не задан"} />
                 <InfoCard label="Текущая модель" value={status?.model || settings?.coding_model || "—"} />
                 <InfoCard label="Задач в очереди" value={String(status?.queued_count ?? 0)} />
@@ -1026,18 +1031,10 @@ export function CodingAgentPage({
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                   <CodingSwitch
-                    checked={settings.coding_agent_enabled}
-                    label="Включить Coding Agent"
-                    description="Включает создание и выполнение задач с кодом."
-                    disabled={busy || !settings.coding_api_key_configured}
-                    onChange={(checked) => void changeSettings({ coding_agent_enabled: checked })}
-                  />
-
-                  <CodingSwitch
                     checked={settings.coding_auto_delegate}
                     label="Задачи с кодом из разговора"
                     description="Iris будет создавать задачи с кодом по просьбе в разговоре."
-                    disabled={busy || !settings.coding_agent_enabled}
+                    disabled={busy || pluginDisabling}
                     onChange={(checked) => void changeSettings({ coding_auto_delegate: checked })}
                   />
                 </div>

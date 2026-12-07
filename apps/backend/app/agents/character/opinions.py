@@ -224,7 +224,7 @@ class OpinionStore:
         return rule
 
 
-async def opinion_stream(stream, accept):
+async def opinion_stream(stream, accept, *, route_prefix: str | None = None):
     """Strip a split hidden leading header before relevance guards, UI and TTS.
 
     Malformed/truncated headers are swallowed; they never become ordinary speech.
@@ -234,7 +234,7 @@ async def opinion_stream(stream, accept):
     opening = True
     seen = False
     prefix = "[[opinion"
-    controls = ("[[avatar", "[[voice", "[[coding_delegate")
+    controls = ("[[avatar", "[[voice") + ((route_prefix,) if route_prefix else ())
     async with aclosing(stream):
         async for delta in stream:
             buffered += delta

@@ -289,7 +289,6 @@ export type PublicSettings = {
   log_level: string;
   api_key_configured: boolean;
   coding_api_key_configured: boolean;
-  coding_agent_enabled: boolean;
   coding_model: DeepSeekModel;
   coding_project_root: string;
   coding_workspace_name: string;

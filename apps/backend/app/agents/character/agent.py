@@ -18,7 +18,6 @@ from apps.backend.app.voice.latency import latency_mark, latency_once, latency_s
 from apps.backend.app.agents.character.prompts import (
     CHARACTER_REPAIR_PROMPT,
     AVATAR_CONTROL_RULES,
-    character_coding_routing_prompt,
     character_json_prompt,
     character_live_prompt,
     character_state_prompt,
@@ -58,17 +57,13 @@ from apps.backend.app.schemas.character import (
     GestureCue,
 )
 from apps.backend.app.storage.sqlite_history import SQLiteMessageHistory
+from apps.backend.app.skills.plugins import ChatSkill, SkillPlugins
 from apps.backend.app.skills.runtime import (
     Skill, SkillCall, SkillRegistry, SkillResult, SearchArguments, parse_skill, pending_skill, MAX_SKILL_COMMAND_CHARS,
 )
 
 logger = logging.getLogger(__name__)
 
-_LIVE_CODING_DELEGATION_RE = re.compile(
-    r"^\[\[coding_delegate\s+confidence=(?P<confidence>0(?:\.\d+)?|1(?:\.0+)?)\s*\]\]\s*",
-    re.IGNORECASE,
-)
-_LIVE_CODING_DELEGATION_PREFIX = "[[coding_delegate"
 _LIVE_WEB_SEARCH_PREFIX = "[[web_search"
 _SEARCH_ACK_DELAY_SECONDS = .8
 _SEARCH_BRIDGE_RULE = ('Проверка ещё идёт. Придумай одну короткую живую реакцию ожидания по контексту, 1–10 слов. '
@@ -97,6 +92,7 @@ class _ParseResult:
     valid: bool
     reason: str | None = None
     turn: CharacterTurn | None = None
+    routing_cue: object = None
 
 
 # A single turn normalises the same `previous_assistant_reply` and `user_text`
@@ -119,7 +115,8 @@ class CharacterAgent:
         context_manager=None,
         memory_service=None,
         persona_name: str = "default",
-        coding_bridge=None,
+        skill_plugins: SkillPlugins | None = None,
+        chat_skills: tuple[ChatSkill, ...] = (),
         situational_coordinator=None,
         runtime_settings=None,
         dialogue_style_service: DialogueStyleService | None = None,
@@ -138,7 +135,9 @@ class CharacterAgent:
         self._memory_service = memory_service
         self._voice_input = VoiceInputInterpreter(memory_service)
         self._persona = get_persona(persona_name)
-        self._coding_bridge = coding_bridge
+        self._skill_plugins = skill_plugins
+        self._chat_skills = chat_skills
+        self._model_router: ChatSkill | None = None
         self._situational_coordinator = situational_coordinator
         self._runtime_settings = runtime_settings
         self._dialogue_style_service = dialogue_style_service
@@ -223,7 +222,7 @@ class CharacterAgent:
             lambda: (not self._uses_builtin_web and self._web_search_enabled() and getattr(self._situational_coordinator, "search_service", None) is not None
                      and not self._search_performed and not (self.last_news_metadata or {}).get("sources")),
         ))
-        for skill in skills:
+        for skill in (*skills, *(skill_plugins.tools() if skill_plugins is not None else ())):
             self._skills.register(skill)
         self._skill_called = False
         self._turn_native_calls = None
@@ -1510,32 +1509,18 @@ class CharacterAgent:
             if built_context is not None and built_context.effective_user_text
             else effective_text
         )
-        coding_context = (
-            await asyncio.to_thread(
-                self._coding_bridge.observe_user_message,
-                session_id,
-                effective_text,
-                self._last_user_message,
-            )
-            if self._coding_bridge is not None
-            else None
-        )
-        forced_coding_reply = (
-            self._coding_bridge.forced_reply(coding_context)
-            if self._coding_bridge is not None
-            else None
-        )
-        if forced_coding_reply is not None:
+        skill_context, forced_skill_reply = await self._observe_chat_skills(session_id, effective_text)
+        if forced_skill_reply is not None:
             return await asyncio.to_thread(
                 self._complete_forced_reply,
                 session_id,
-                forced_coding_reply,
+                forced_skill_reply,
                 prompt_user_text,
                 input_mode,
                 persist_reply=persist_reply, persist_reply_callback=persist_reply_callback,
             )
-        if coding_context:
-            state_context = "\n\n".join(part for part in (state_context, f"CODING AGENT COORDINATION:\n{coding_context}") if part)
+        if skill_context:
+            state_context = "\n\n".join(part for part in (state_context, skill_context) if part)
         context = (
             built_context.messages if built_context is not None
             else await asyncio.to_thread(self._history.get_recent_messages, session_id, limit=self._history_limit)
@@ -1552,7 +1537,7 @@ class CharacterAgent:
         self._task_reasoning = bool(turn_frame.relation and len(re.findall(r"\w+", prompt_user_text)) <= 2)
         planned_search = await self._plan_turn_search(session_id, prompt_user_text, context)
         situational_context = await self._resolve_turn_context(prompt_user_text, planned_search, live=False)
-        model_routing_candidate = await self._should_request_model_delegation(effective_text)
+        model_router = self._model_router = await self._select_model_router(effective_text)
         required_anchors = [] if frame_from_context(context, prompt_user_text).active else self._required_response_anchors(prompt_user_text)
         if built_context is not None:
             built_context.diagnostics["relevance_guard"] = {
@@ -1588,9 +1573,9 @@ class CharacterAgent:
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
         skill_rule = self._skills.prompt(live=False, native=getattr(self._llm_provider, "supports_native_tools", False))
-        if model_routing_candidate:
+        if model_router is not None:
             messages.append(
-                ChatMessage(role="system", content=character_coding_routing_prompt(live=False))
+                ChatMessage(role="system", content=model_router.routing_prompt(live=False))
             )
         if skill_rule:
             messages.append(ChatMessage(role="system", content=skill_rule))
@@ -1888,17 +1873,17 @@ class CharacterAgent:
             parsed = repaired if repaired is not None and repaired.valid and not self._violates_word_contract(repaired.payload["reply"]) else self._word_contract_fallback()
 
         parsed.payload["reply"] = self._truthful_search_reply(parsed.payload["reply"])
-        model_coding_reply = await self._accept_model_coding_delegation(
+        model_skill_reply = await self._accept_model_delegation(
             parsed,
             session_id=session_id,
             user_text=effective_text,
-            routing_candidate=model_routing_candidate,
+            router=model_router,
         )
-        if model_coding_reply is not None:
+        if model_skill_reply is not None:
             return await asyncio.to_thread(
                 self._complete_forced_reply,
                 session_id,
-                model_coding_reply,
+                model_skill_reply,
                 prompt_user_text,
                 input_mode,
                 persist_reply=persist_reply,
@@ -2414,23 +2399,9 @@ class CharacterAgent:
             if built_context is not None and built_context.effective_user_text
             else effective_text
         )
-        coding_context = (
-            await asyncio.to_thread(
-                self._coding_bridge.observe_user_message,
-                session_id,
-                effective_text,
-                self._last_user_message,
-            )
-            if self._coding_bridge is not None
-            else None
-        )
-        forced_coding_reply = (
-            self._coding_bridge.forced_reply(coding_context)
-            if self._coding_bridge is not None
-            else None
-        )
-        if forced_coding_reply is not None:
-            reply = stored_reply_transform(forced_coding_reply) if stored_reply_transform is not None else forced_coding_reply
+        skill_context, forced_skill_reply = await self._observe_chat_skills(session_id, effective_text)
+        if forced_skill_reply is not None:
+            reply = stored_reply_transform(forced_skill_reply) if stored_reply_transform is not None else forced_skill_reply
             if persist_reply is None:
                 persist_reply = source_message is None
             result = await asyncio.to_thread(
@@ -2443,8 +2414,8 @@ class CharacterAgent:
             )
             yield str(result["reply"])
             return
-        if coding_context:
-            state_context = "\n\n".join(part for part in (state_context, f"CODING AGENT COORDINATION:\n{coding_context}") if part)
+        if skill_context:
+            state_context = "\n\n".join(part for part in (state_context, skill_context) if part)
         context = (
             built_context.messages if built_context is not None
             else await asyncio.to_thread(self._history.get_recent_messages, session_id, limit=self._history_limit)
@@ -2477,7 +2448,7 @@ class CharacterAgent:
                     yield acknowledgement
                 else:
                     situational_context = result
-        model_routing_candidate = await self._should_request_model_delegation(effective_text)
+        model_router = self._model_router = await self._select_model_router(effective_text)
         required_anchors = [] if frame_from_context(context, prompt_user_text).active else self._required_response_anchors(prompt_user_text)
         if built_context is not None:
             built_context.diagnostics["relevance_guard"] = {
@@ -2504,9 +2475,9 @@ class CharacterAgent:
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
         skill_rule = self._skills.prompt(live=True, native=getattr(self._llm_provider, "supports_native_tools", False))
-        if model_routing_candidate:
+        if model_router is not None:
             messages.append(
-                ChatMessage(role="system", content=character_coding_routing_prompt(live=True))
+                ChatMessage(role="system", content=model_router.routing_prompt(live=True))
             )
         if skill_rule:
             messages.append(ChatMessage(role="system", content=skill_rule))
@@ -2565,7 +2536,7 @@ class CharacterAgent:
             latency_once("agent.guard_hold", hold_reason="reminder")
         hold_opinion = False
         route_buffer = ""
-        route_checked = not model_routing_candidate
+        route_checked = model_router is None
         guard_options: dict[str, Any] = {
             "require_pending_response": pending_followup,
             "previous_assistant_reply": previous_assistant_reply,
@@ -2587,25 +2558,25 @@ class CharacterAgent:
                 hold_opinion = hold_opinion or self._opinion_proposed
                 if not delta:
                     continue
-                if not route_checked:
+                if model_router is not None and not route_checked:
                     route_buffer += delta
-                    route_checked, confidence, delta = self._extract_live_coding_delegation(route_buffer)
+                    route_checked, confidence, delta = model_router.extract_live_route(route_buffer)
                     if not route_checked:
                         continue
                     route_buffer = ""
                     if confidence is not None:
-                        model_coding_reply = await self._accept_model_coding_delegation(
+                        model_skill_reply = await self._accept_model_delegation(
                             None,
                             session_id=session_id,
                             user_text=effective_text,
-                            routing_candidate=True,
+                            router=model_router,
                             confidence=confidence,
                         )
-                        if model_coding_reply is not None:
+                        if model_skill_reply is not None:
                             reply = (
-                                stored_reply_transform(model_coding_reply)
+                                stored_reply_transform(model_skill_reply)
                                 if stored_reply_transform is not None
-                                else model_coding_reply
+                                else model_skill_reply
                             )
                             if persist_reply is None:
                                 persist_reply = source_message is None
@@ -2622,8 +2593,8 @@ class CharacterAgent:
                 chunks.append(delta)
                 if not hold_reminder and not hold_opinion:
                     yield delta
-        if not route_checked and route_buffer:
-            _, _, remainder = self._extract_live_coding_delegation(route_buffer, final=True)
+        if model_router is not None and not route_checked and route_buffer:
+            _, _, remainder = model_router.extract_live_route(route_buffer, final=True)
             if remainder:
                 chunks.append(remainder)
                 if not hold_reminder and not hold_opinion:
@@ -2826,68 +2797,59 @@ class CharacterAgent:
                 self._memory_service.memory_update(memory) for memory in created
             )
 
-    async def _accept_model_coding_delegation(
+    async def _accept_model_delegation(
         self,
         parsed: _ParseResult | None,
         *,
         session_id: str,
         user_text: str,
-        routing_candidate: bool,
+        router: ChatSkill | None,
         confidence: float | None = None,
     ) -> str | None:
         """Validate an optional same-turn routing cue without another LLM call."""
-        if not routing_candidate or self._coding_bridge is None:
+        if router is None:
             return None
         cue_confidence = confidence
         if cue_confidence is None and parsed is not None and parsed.turn is not None:
-            cue = parsed.turn.coding_delegation
-            cue_confidence = cue.confidence if cue is not None else None
+            cue_confidence = router.json_confidence(parsed.routing_cue)
         if cue_confidence is None:
             return None
         return await asyncio.to_thread(
-            self._coding_bridge.accept_model_delegation,
+            router.accept_model_delegation,
             session_id,
             user_text,
             cue_confidence,
             self._last_user_message,
         )
 
-    async def _should_request_model_delegation(self, user_text: str) -> bool:
-        """Ask the optional bridge off-loop whether one response needs routing."""
-        if self._coding_bridge is None:
-            return False
-        checker = getattr(self._coding_bridge, "should_request_model_delegation", None)
-        if not callable(checker):
-            return False
-        return bool(await asyncio.to_thread(checker, user_text))
+    def _active_chat_skills(self) -> tuple[ChatSkill, ...]:
+        if self._skill_plugins is None:
+            return self._chat_skills
+        return (*self._chat_skills, *self._skill_plugins.chat_skills())
 
-    @staticmethod
-    def _extract_live_coding_delegation(
-        value: str,
-        *,
-        final: bool = False,
-    ) -> tuple[bool, float | None, str]:
-        """Remove the optional leading live routing directive before UI/TTS.
+    async def _observe_chat_skills(self, session_id: str, text: str) -> tuple[str, str | None]:
+        if self._skill_plugins is not None and (reply := self._skill_plugins.disabled_reply(text)):
+            return "", reply
+        contexts = []
+        for skill in self._active_chat_skills():
+            context = await asyncio.to_thread(
+                skill.observe_user_message, session_id, text, self._last_user_message,
+            )
+            if (reply := skill.forced_reply(context)) is not None:
+                return "", reply
+            if context:
+                contexts.append(context)
+        return "\n\n".join(contexts), None
 
-        ``False`` means an incomplete prefix is still being buffered.  A
-        malformed completed directive is discarded rather than being read aloud
-        as an internal instruction.
-        """
-        candidate = value.lstrip()
-        lowered = candidate.lower()
-        if _LIVE_CODING_DELEGATION_PREFIX.startswith(lowered):
-            return (True, None, "") if final else (False, None, "")
-        if not lowered.startswith(_LIVE_CODING_DELEGATION_PREFIX):
-            return True, None, value
-        match = _LIVE_CODING_DELEGATION_RE.match(candidate)
-        if match is not None:
-            return True, float(match.group("confidence")), candidate[match.end() :]
-        closing = candidate.find("]]")
-        if closing < 0 and not final and len(candidate) < 128:
-            return False, None, ""
-        if closing >= 0:
-            return True, None, candidate[closing + 2 :].lstrip()
-        return True, None, ""
+    def _route_prefix(self) -> str | None:
+        return self._model_router.live_route_prefix if self._model_router is not None else None
+
+    async def _select_model_router(self, text: str) -> ChatSkill | None:
+        for skill in self._active_chat_skills():
+            checker = getattr(skill, "should_request_model_delegation", None)
+            if callable(checker) and await asyncio.to_thread(checker, text):
+                return skill
+        return None
 
     def _persist_user_message(self, session_id: str, user_text: str, input_mode: str, interpreted) -> list[dict[str, str]]:
         user_message = self._save_message(session_id, "user", user_text, input_mode)
@@ -3011,8 +2973,11 @@ class CharacterAgent:
             )
 
         opinion = payload.pop("opinion", None)
+        route_field = self._model_router.json_route_field if self._model_router is not None else None
+        has_route = route_field in payload
+        routing_cue = payload.pop(route_field) if has_route else None
         try:
-            turn, valid_metadata, adapter_reason = parse_turn(payload, user_text=user_text)
+            turn, valid_metadata, adapter_reason = parse_turn(payload, user_text=user_text, routed=has_route)
         except ValueError:
             return self._fallback_response(
                 raw_content,
@@ -3042,7 +3007,7 @@ class CharacterAgent:
         if not valid_metadata:
             self._report_invalid_metadata(raw_content, adapter_reason or "invalid_metadata", session_id, event_type)
             return _ParseResult(result_payload, valid=True, reason=adapter_reason, turn=turn)
-        return _ParseResult(result_payload, valid=True, reason=adapter_reason, turn=turn)
+        return _ParseResult(result_payload, valid=True, reason=adapter_reason, turn=turn, routing_cue=routing_cue)
 
     @staticmethod
     def _arbitrate_presentation(parsed: _ParseResult, guide: "BehaviorGuide") -> _ParseResult:
@@ -3209,7 +3174,7 @@ class CharacterAgent:
         duplicate_guard = bool(previous_assistant_reply and not allows_repetition)
         previous_normalized = self._normalized_for_similarity(previous_assistant_reply)
         self._stage_opinion(None)
-        async with aclosing(opinion_stream(self._skill_model_stream(messages), self._stage_opinion)) as guarded_stream:
+        async with aclosing(opinion_stream(self._skill_model_stream(messages), self._stage_opinion, route_prefix=self._route_prefix())) as guarded_stream:
             async for delta in guarded_stream:
                 if released:
                     yield delta
@@ -3358,7 +3323,7 @@ class CharacterAgent:
                                 single_word=self._single_word_required,
                             ),
                         ),
-                    ]), self._stage_opinion)
+                    ]), self._stage_opinion, route_prefix=self._route_prefix())
                 ]
         except Exception:
             return self._stale_reply_fallback().payload["reply"]

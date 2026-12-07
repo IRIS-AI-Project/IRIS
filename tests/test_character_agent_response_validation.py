@@ -158,7 +158,7 @@ def test_character_sync_persistence_and_coding_bridge_stay_off_event_loop() -> N
         provider,
         RecordingHistory(),
         history_limit=5,
-        coding_bridge=RecordingCodingBridge(),
+        chat_skills=(RecordingCodingBridge(),),
     )
 
     async def invoke() -> int:

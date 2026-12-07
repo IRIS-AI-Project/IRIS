@@ -1,7 +1,9 @@
-import type { SkillsCatalog } from "./api";
+import { IconProgrammingScript2 } from "../CustomIcons";
+
+export type SkillArtworkId = "web_search" | "reminders" | "text_editor" | "coding_agent";
 
 /** Decorative spot illustrations. A card can supply its own image instead. */
-export function SkillArtwork({ id }: { id: keyof SkillsCatalog }) {
+export function SkillArtwork({ id }: { id: SkillArtworkId }) {
   if (id === "reminders") {
     return (
       <svg viewBox="0 0 112 112" fill="none" focusable="false">
@@ -11,6 +13,10 @@ export function SkillArtwork({ id }: { id: keyof SkillsCatalog }) {
         <path d="M34 34a27 27 0 0 0-6 15m50-15a27 27 0 0 1 6 15" stroke="var(--skill-art-face)" strokeWidth="4" strokeLinecap="round" />
       </svg>
     );
+  }
+
+  if (id === "coding_agent") {
+    return <IconProgrammingScript2 size={54} aria-hidden="true" />;
   }
 
   return (

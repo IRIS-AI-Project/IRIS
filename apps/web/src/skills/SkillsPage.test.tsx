@@ -1,16 +1,18 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { ApiError } from "../api";
 import { SkillsPage } from "./SkillsPage";
 import type { SkillsCatalog } from "./api";
 
 const mock = vi.hoisted(() => ({
-  desktop: vi.fn(), get: vi.fn(), toggle: vi.fn(), patch: vi.fn(), emit: vi.fn(), close: vi.fn(),
+  desktop: vi.fn(), get: vi.fn(), toggle: vi.fn(), patch: vi.fn(), plugin: vi.fn(), emit: vi.fn(), close: vi.fn(),
 }));
 vi.mock("../desktop", () => ({ isDesktopApp: mock.desktop }));
 vi.mock("@tauri-apps/api/event", () => ({ emit: mock.emit }));
-vi.mock("./api", () => ({
-  getSkills: mock.get, toggleEditor: mock.toggle, patchEditor: mock.patch, closeEditor: mock.close,
+vi.mock("./api", async importOriginal => ({
+  ...await importOriginal<typeof import("./api")>(),
+  getSkills: mock.get, toggleEditor: mock.toggle, patchEditor: mock.patch, setPluginEnabled: mock.plugin, closeEditor: mock.close,
   EDITOR_SETTING_EVENT: "text-editor-setting",
 }));
 
@@ -18,13 +20,18 @@ const catalog: SkillsCatalog = {
   web_search: true,
   reminders: true,
   text_editor: { enabled: false, revision: 1, model_available: true },
+  plugins: { "coding-agent": { id: "coding-agent", title: "Coding Agent", experimental: true, enabled: false, disabling: false } },
 };
 
 function open() {
   const onOpenInternet = vi.fn();
   const onOpenDeepSeek = vi.fn();
-  render(<SkillsPage active onOpenInternet={onOpenInternet} onOpenDeepSeek={onOpenDeepSeek} />);
-  return { onOpenInternet, onOpenDeepSeek };
+  const onOpenCoding = vi.fn();
+  const onOpenCodingApi = vi.fn();
+  const onCodingAgentStatusChanged = vi.fn();
+  render(<SkillsPage active onOpenInternet={onOpenInternet} onOpenDeepSeek={onOpenDeepSeek} onOpenCoding={onOpenCoding}
+    onOpenCodingApi={onOpenCodingApi} onCodingAgentStatusChanged={onCodingAgentStatusChanged} />);
+  return { onOpenInternet, onOpenDeepSeek, onOpenCoding, onOpenCodingApi };
 }
 
 beforeEach(() => {
@@ -33,6 +40,7 @@ beforeEach(() => {
   mock.get.mockResolvedValue(catalog);
   mock.emit.mockResolvedValue(undefined);
   mock.close.mockResolvedValue(undefined);
+  mock.plugin.mockReset();
 });
 
 test("saves which quick icons appear without toggling the skill", async () => {
@@ -85,4 +93,62 @@ test("retries native synchronization without resaving the editor preference", as
   expect(mock.toggle.mock.calls).toEqual([[true], [false]]);
   expect(mock.emit.mock.calls).toEqual([enabled, disabled, disabled].map(state => ["text-editor-setting", state]));
   expect(mock.close.mock.calls).toEqual([[null], [null]]);
+});
+
+test("enables Coding Agent from Skills and opens its existing task view", async () => {
+  const enabled = { ...catalog.plugins!["coding-agent"], enabled: true };
+  mock.plugin.mockResolvedValue(enabled);
+  const { onOpenCoding } = open();
+
+  expect(await screen.findByText("Экспериментальный")).toBeTruthy();
+  expect(screen.getByText("Выключен по умолчанию.")).toBeTruthy();
+  const enableButton = screen.getByRole("button", { name: "Включить" });
+  await waitFor(() => expect(enableButton.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(enableButton);
+  await waitFor(() => expect(mock.plugin).toHaveBeenCalledWith("coding-agent", true, undefined));
+  fireEvent.click(await screen.findByRole("button", { name: "Открыть задачи" }));
+  expect(onOpenCoding).toHaveBeenCalledOnce();
+});
+
+test.each([
+  ["Дождаться завершения", "wait"],
+  ["Остановить задачу", "stop"],
+] as const)("asks for an explicit %s choice before disabling a running task", async (choice, resolution) => {
+  const running = new ApiError(409, { code: "skill_busy", message: "A task is running." });
+  const draining = { ...catalog.plugins!["coding-agent"], enabled: true, disabling: true };
+  const disabled = { ...catalog.plugins!["coding-agent"], enabled: false, disabling: false };
+  const enabledCatalog = { ...catalog, plugins: { "coding-agent": { ...catalog.plugins!["coding-agent"], enabled: true } } };
+  mock.plugin.mockRejectedValueOnce(running).mockResolvedValueOnce(draining);
+  mock.get.mockResolvedValueOnce(enabledCatalog).mockResolvedValue(disabled);
+  open();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Отключить" }));
+  await screen.findByRole("alertdialog", { name: "Отключить Coding Agent?" });
+  fireEvent.click(screen.getByRole("button", { name: choice }));
+  await waitFor(() => expect(mock.plugin).toHaveBeenLastCalledWith("coding-agent", false, resolution));
+  await waitFor(() => expect(screen.getByText("Выключен по умолчанию.")).toBeTruthy(), { timeout: 3000 });
+});
+
+test("keeps the workbench open while disabling and reports an unavailable plugin", async () => {
+  const draining = { ...catalog.plugins!["coding-agent"], enabled: true, disabling: true };
+  const enabledCatalog = { ...catalog, plugins: { "coding-agent": { ...catalog.plugins!["coding-agent"], enabled: true } } };
+  mock.plugin.mockResolvedValueOnce(draining);
+  mock.get.mockResolvedValueOnce(enabledCatalog).mockResolvedValue(catalog);
+  const { onOpenCoding } = open();
+  fireEvent.click(await screen.findByRole("button", { name: "Отключить" }));
+  await waitFor(() => expect(mock.plugin).toHaveBeenCalledWith("coding-agent", false, undefined));
+  expect(screen.getByRole("button", { name: "Отключается…" }).hasAttribute("disabled")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Открыть задачи" }));
+  expect(onOpenCoding).toHaveBeenCalledOnce();
+
+  cleanup();
+  mock.get.mockResolvedValue(catalog);
+  mock.plugin.mockRejectedValue(new ApiError(409, { code: "skill_unavailable", message: "Coding Agent is unavailable." }));
+  const { onOpenCodingApi } = open();
+  const enableButton = await screen.findByRole("button", { name: "Включить" });
+  await waitFor(() => expect(enableButton.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(enableButton);
+  expect((await screen.findByRole("alert")).textContent).toContain("Coding Agent is unavailable.");
+  fireEvent.click(screen.getByRole("button", { name: "Настройки API" }));
+  expect(onOpenCodingApi).toHaveBeenCalledOnce();
 });

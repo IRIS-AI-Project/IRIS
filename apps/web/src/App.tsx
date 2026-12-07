@@ -2,10 +2,11 @@ import type { SettingsSection, SettingsNavigationRequest } from "./settings/regi
 import { MaterialButton } from "./components/MaterialButton";
 import { CorpusSurface } from "./components/CorpusSurface";
 import { DOCUMENT_CHANGED } from "./desktop-avatar-bridge";
-import { IconInterfaceHome2, IconMailChatBubbleTextSquare, IconInterfaceTimeStopWatchCircle, IconComputerRobotCyborg1, IconInterfacePageControllerSettings, IconProgrammingScript2, IconProgrammingModulePuzzle2, IconInterfaceCursorArrow2 } from "./CustomIcons";
+import { IconInterfaceHome2, IconMailChatBubbleTextSquare, IconInterfaceTimeStopWatchCircle, IconComputerRobotCyborg1, IconInterfacePageControllerSettings, IconProgrammingModulePuzzle2, IconInterfaceCursorArrow2 } from "./CustomIcons";
 import { lazy, memo, startTransition, Suspense, use, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
 import { FigmaSettingsIcon } from "./FigmaIcons";
 import { getAvatarStatus, getAvatarOverlay, getEvents, getConversationSession, getModels, getSettings, getStatus, getReadiness, isDesktopManaged, resetConversationSession, WS_EVENTS_URL, type ConversationBoundaryReason } from "./api";
+import { getSkills, type BuiltinPluginStatus } from "./skills/api";
 import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, ManagedModel, PublicSettings, ReadinessResponse, StatusResponse, TimelineJournalItem, InterfaceLocale } from "./types";
 import { LoadingRing } from "./components/LoadingRing";
 import { WorkspaceView } from "./components/WorkspaceView";
@@ -72,7 +73,7 @@ function preloadView(view: AppView) {
   if (view !== "overview") return routes[view].preload();
 }
 
-const WORKSPACE_PRELOAD_ORDER = ["journal", "memory", "state", "chat", "skills", "settings", "coding"] as const;
+const WORKSPACE_PRELOAD_ORDER = ["journal", "memory", "state", "chat", "skills", "settings"] as const;
 
 function preloadWorkspace() {
   const views = WORKSPACE_PRELOAD_ORDER.values();
@@ -190,6 +191,45 @@ function MainApp() {
   const [activeView, setActiveView] = useState<AppView>("overview");
   const [navigationView, setNavigationView] = useState<AppView>("overview");
   const navigationRevision = useRef(0);
+  const codingAgentEnabledRef = useRef(false);
+  const [codingAgentAccessible, setCodingAgentAccessible] = useState(false);
+  const [codingAgentDisabling, setCodingAgentDisabling] = useState(false);
+  const rememberCodingAgentStatus = useCallback((status: BuiltinPluginStatus | null) => {
+    const accessible = Boolean(status?.enabled || status?.disabling);
+    codingAgentEnabledRef.current = accessible;
+    setCodingAgentAccessible(accessible);
+    setCodingAgentDisabling(Boolean(status?.disabling));
+  }, []);
+  useEffect(() => {
+    let current = true;
+    void getSkills().then(catalog => {
+      if (current) rememberCodingAgentStatus(catalog.plugins?.["coding-agent"] ?? null);
+    }).catch(() => {
+      if (current) rememberCodingAgentStatus(null);
+    });
+    return () => { current = false; };
+  }, [rememberCodingAgentStatus]);
+  useEffect(() => {
+    if (!codingAgentDisabling || activeView === "skills") return;
+    let cancelled = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const catalog = await getSkills();
+        if (cancelled) return;
+        const status = catalog.plugins?.["coding-agent"] ?? null;
+        rememberCodingAgentStatus(status);
+        if (status?.disabling) timer = window.setTimeout(() => void poll(), 1200);
+      } catch {
+        if (!cancelled) timer = window.setTimeout(() => void poll(), 2500);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeView, codingAgentDisabling, rememberCodingAgentStatus]);
   useInterfaceMotion(appShellRef, activeView, !showStartup);
   useEffect(() => {
     if (!showStartup) return preloadWorkspace();
@@ -217,20 +257,26 @@ function MainApp() {
     window.setTimeout(() => menuToggleRef.current?.focus(), 0);
   }, []);
   const switchView = useCallback((view: AppView) => {
+    const targetView = view === "coding" && !codingAgentEnabledRef.current ? "skills" : view;
     const revision = ++navigationRevision.current;
-    setNavigationView(view);
+    setNavigationView(targetView);
     closeNavigation();
     const activate = () => {
       if (revision !== navigationRevision.current) return;
       startTransition(() => {
-        setVisitedViews(previous => previous.has(view) ? previous : new Set([...previous, view]));
-        setActiveView(view);
+        setVisitedViews(previous => previous.has(targetView) ? previous : new Set([...previous, targetView]));
+        setActiveView(targetView);
       });
     };
-    const loading = preloadView(view);
+    const loading = preloadView(targetView);
     if (loading) void loading.then(activate, activate);
     else activate();
   }, [closeNavigation]);
+  useEffect(() => {
+    if (!codingAgentAccessible && (activeView === "coding" || navigationView === "coding")) {
+      switchView("skills");
+    }
+  }, [activeView, codingAgentAccessible, navigationView, switchView]);
   const openChat = useCallback(() => switchView("chat"), [switchView]);
   const openMemory = useCallback(() => switchView("memory"), [switchView]);
   const openSettings = useCallback(() => switchView("settings"), [switchView]);
@@ -909,13 +955,14 @@ function MainApp() {
               </Suspense>
             </WorkspaceView>
           )}
-          {visitedViews.has("coding") && (
+          {visitedViews.has("coding") && codingAgentAccessible && (
             <WorkspaceView active={activeView === "coding"}>
               <Suspense fallback={<LoadingRing className="page-loading" />}>
                 <CodingAgentPage
                   settings={settings}
                   events={events}
                   sessionId={sessionId}
+                  pluginDisabling={codingAgentDisabling}
                   onOpenApiSettings={() => {
                     setSettingsNavigationRequest(current => ({ section: "api-keys", target: "coding", id: (current?.id ?? 0) + 1 }));
                     switchView("settings");
@@ -931,11 +978,15 @@ function MainApp() {
           {visitedViews.has("skills") && (
             <WorkspaceView active={activeView === "skills"}>
               <Suspense fallback={<LoadingRing className="page-loading" />}>
-                <SkillsPage active={activeView === "skills"} onOpenInternet={() => {
+                <SkillsPage active={activeView === "skills"} onOpenCoding={() => switchView("coding")}
+                  onCodingAgentStatusChanged={rememberCodingAgentStatus} onOpenInternet={() => {
                   setSettingsNavigationRequest({ section: "internet", id: Date.now() });
                   switchView("settings");
                 }} onOpenDeepSeek={() => {
                   setSettingsNavigationRequest({ section: "api-keys", target: "deepseek", id: Date.now() });
+                  switchView("settings");
+                }} onOpenCodingApi={() => {
+                  setSettingsNavigationRequest({ section: "api-keys", target: "coding", id: Date.now() });
                   switchView("settings");
                 }} />
               </Suspense>
@@ -1036,7 +1087,6 @@ const MAIN_NAVIGATION: Array<{ id: Exclude<AppView, "settings">; label: string; 
   { id: "journal", label: "История", icon: IconInterfaceTimeStopWatchCircle },
   { id: "memory", label: "Память", icon: IconComputerRobotCyborg1 },
   { id: "state", label: "Состояние", icon: IconInterfacePageControllerSettings },
-  { id: "coding", label: "Coding Agent", icon: IconProgrammingScript2 },
   { id: "skills", label: "Навыки", icon: IconProgrammingModulePuzzle2 },
 ];
 
