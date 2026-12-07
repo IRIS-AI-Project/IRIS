@@ -94,13 +94,13 @@
     {
       "id": "proxima-nova",
       "component": "Proxima Nova WOFF fonts",
-      "status": "runtime_replaced_source_cleanup_pending",
-      "delivery": "Unused legacy source files retained; no longer imported by web entrypoints or included in the current Vite bundle",
+      "status": "removed_from_current_tree_public_history_retained",
+      "delivery": "The five legacy WOFF files and proxima-nova.css were removed from the current release source tree. The application uses Geologica; the web bundle and NSIS build have no dependency on the removed files.",
       "license": "Commercial; desktop redistribution evidence not supplied",
       "source": "https://www.marksimonson.com/licensing/",
-      "evidence": "Owner stated on 2026-10-20 that no confirmation is available and requested keeping current materials for now, replacing later.",
-      "required": "Runtime font replaced by Huninn on 2026-10-21. Review/remove legacy font files from public source delivery and history, or record appropriate redistribution permission.",
-      "source_files": {
+      "evidence": "The files were introduced in commit 9e1c8f30 and remain accessible through older public Git history, including origin/v0.9.1. The hashes below identify the historical WOFF files.",
+      "required": "Resolve redistribution rights or separately approve a cleanup of the older public Git history.",
+      "historical_source_files": {
         "apps/web/src/fonts/ProximaNova-Bold.woff": "18d46403e20e98a00c045f42dbfa9e66de58a433a4cf78e097cf517bb688639e",
         "apps/web/src/fonts/ProximaNova-Extrabld.woff": "b84b7524176bef10524f6fce14299ab5f925e3524f9daece1b9768b50f5e1955",
         "apps/web/src/fonts/ProximaNova-Light.woff": "2a070c103043ac8405ef9a2625d7cd910c39ebe0526a70c40509fe0028d711a1",
