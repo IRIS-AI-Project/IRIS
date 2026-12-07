@@ -7,7 +7,7 @@ URL закреплённых источников и SHA-256 записаны в
 - GigaAM — MIT, закреплённый ONNX snapshot.
 - Silero VAD — MIT, закреплённый commit репозитория.
 - RUAccent — MIT notice из закреплённого TeraTTS snapshot.
-- TeraTTSv2 — TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0, `TeraTTSv2-LICENSE.txt`) и включённая BigScience Open RAIL-M License (`TeraTTSv2-LICENSE-OPENRAIL.txt`) из коммита `4c3bf2eb99c148cb657af10bd3bf717befb714c8` (`TeraSpace/TeraTTSv2`); веса загружаются пользователем напрямую через Model Manager, RUAccent учитывается отдельно по `RUAccent-MIT.txt`.
+- Два закреплённых ONNX-сэмплера TeraTTSv2 — TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0, `TeraTTSv2-LICENSE.txt`) и включённая BigScience Open RAIL-M License (`TeraTTSv2-LICENSE-OPENRAIL.txt`) из коммита `4c3bf2eb99c148cb657af10bd3bf717befb714c8` (`TeraSpace/TeraTTSv2`); веса загружаются пользователем напрямую через Model Manager, RUAccent учитывается отдельно по `RUAccent-MIT.txt`.
 - Smart Turn — BSD-2-Clause из закреплённого commit upstream; модельная карточка
   выбранного snapshot также указывает BSD-2-Clause.
 

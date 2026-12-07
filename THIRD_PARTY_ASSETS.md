@@ -159,7 +159,7 @@ Huninn, Didact Gothic и Balsamiq Sans сохранены как локальн�
 | Silero VAD | MIT-текст закреплённого commit получен | Сохранить уведомление Silero Team |
 | Smart Turn | Карточка модели указывает BSD-2-Clause; полный текст взят из закреплённого commit upstream | Сохранить copyright и disclaimer при доставке |
 | RUAccent | MIT notice прямо включает адаптацию и модельные ассеты | Сохранить RUACCENT_NOTICE отдельно от лицензии TeraTTS |
-| TeraTTSv2 | На 20 октября общая лицензия не была найдена; 22 октября автор опубликовал `TeraTTSv2 Model License` (Open RAIL-M with Commercial Attribution v1.0) и `LICENSE-OPENRAIL` (BigScience Open RAIL-M) | Сохранить прямую загрузку через Model Manager, включить `TeraTTSv2-LICENSE.txt`, `TeraTTSv2-LICENSE-OPENRAIL.txt` и `RUAccent-MIT.txt`, соблюдать ограничения Open RAIL-M и видимую коммерческую атрибуцию при необходимости |
+| TeraTTSv2 | Для двух закреплённых ONNX-сэмплеров подтверждены `TeraTTSv2 Model License` (Open RAIL-M with Commercial Attribution v1.0) и `LICENSE-OPENRAIL` (BigScience Open RAIL-M). Для остальных файлов TeraTTSv2 нужны отдельные подтверждения | Сохранить прямую загрузку через Model Manager, включить `TeraTTSv2-LICENSE.txt`, `TeraTTSv2-LICENSE-OPENRAIL.txt` и `RUAccent-MIT.txt`, соблюдать ограничения Open RAIL-M и видимую коммерческую атрибуцию при необходимости |
 | PyAV/FFmpeg | Текущий wheel сообщает LGPLv3+, но включает x264/x265; метаданных недостаточно для всего состава | Выбран профиль из неизменённого FFmpeg без GPL/nonfree и внешних видеокодеков; пересборка и приёмка ещё нужны |
 
 Первичные тексты моделей и URL с SHA-256 находятся в
@@ -188,8 +188,11 @@ Huninn, Didact Gothic и Balsamiq Sans сохранены как локальн�
 (**TeraTTSv2 Model License — Open RAIL-M with Commercial Attribution, version 1.0**)
 и [`TeraTTSv2-LICENSE-OPENRAIL.txt`](third-party/model-notices/TeraTTSv2-LICENSE-OPENRAIL.txt)
 (**BigScience Open RAIL-M**, с указанием компонентов `Supertone/supertonic`).
-ONNX-веса, стили голосов и код инференса не менялись относительно закреплённого
-snapshot `f05ea799094571a3553904a555df3834fb0b963b`. Лицензия разрешает
+SHA-256 двух сэмплеров, `sampler_distilled_cfg3_8step.onnx` и
+`sampler_teacher_8step.onnx`, совпадают с закреплённым snapshot
+`f05ea799094571a3553904a555df3834fb0b963b`. Условия для остальных файлов
+TeraTTSv2, включая код инференса и голосовые референсы, требуют отдельных
+подтверждений. Лицензия этих весов разрешает
 некоммерческое и коммерческое использование без роялти при соблюдении ограничений
 Open RAIL-M, сохранении текстов лицензий и видимой атрибуции
 (`Text-to-speech powered by TeraTTSv2 by TeraSpace.` со ссылкой на

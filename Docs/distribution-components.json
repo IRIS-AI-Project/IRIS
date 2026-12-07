@@ -159,13 +159,13 @@
     },
     {
       "id": "teratts-v2",
-      "component": "TeraTTSv2 code and weights",
-      "status": "notice_required",
+      "component": "TeraTTSv2 ONNX samplers and other snapshot files",
+      "status": "artifact_review_pending",
       "delivery": "Direct author Hugging Face download through Model Manager, pinned revision and SHA-256; never bundled or mirrored by Iris; optional source/terms links and pre-packaging resource guard implemented 2026-10-21",
-      "license": "TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0 / terattsv2-openrail-m-commercial-attribution); incorporates BigScience Open RAIL-M (2022-08-18) and upstream Supertone/supertonic terms; RUAccent MIT is separate",
+      "license": "Confirmed for sampler_distilled_cfg3_8step.onnx and sampler_teacher_8step.onnx: TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0 / terattsv2-openrail-m-commercial-attribution), incorporating BigScience Open RAIL-M (2022-08-18) and upstream Supertone/supertonic terms. RUAccent MIT is separate.",
       "source": "https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE",
-      "required": "Keep direct author Hugging Face download through Model Manager without bundling or mirroring weights; include TeraTTSv2-LICENSE.txt, TeraTTSv2-LICENSE-OPENRAIL.txt and RUAccent-MIT.txt in licenses/models/; follow BigScience Open RAIL-M use restrictions; for commercial products or services include visible attribution ('Text-to-speech powered by TeraTTSv2 by TeraSpace.' with link to https://huggingface.co/TeraSpace/TeraTTSv2) in the public product description.",
-      "evidence": "On 2026-10-22 (commit 75983ac96062591d06ecd2ddb2aefb894104bc9e, preserved in 4c3bf2eb99c148cb657af10bd3bf717befb714c8), TeraSpace published LICENSE and LICENSE-OPENRAIL for the TeraTTSv2 model weights. ONNX weights, bundled voice styles, and inference code are unchanged from pinned snapshot f05ea799094571a3553904a555df3834fb0b963b. Direct user download through Model Manager is preserved."
+      "required": "Keep direct author Hugging Face download through Model Manager without bundling or mirroring weights; include TeraTTSv2-LICENSE.txt, TeraTTSv2-LICENSE-OPENRAIL.txt and RUAccent-MIT.txt in licenses/models/; follow BigScience Open RAIL-M use restrictions; for commercial products or services include visible attribution ('Text-to-speech powered by TeraTTSv2 by TeraSpace.' with link to https://huggingface.co/TeraSpace/TeraTTSv2) in the public product description. Review license evidence separately for the remaining TeraTTSv2 files, including inference code and voice references.",
+      "evidence": "On 2026-10-22 (commit 75983ac96062591d06ecd2ddb2aefb894104bc9e, preserved in 4c3bf2eb99c148cb657af10bd3bf717befb714c8), TeraSpace published LICENSE and LICENSE-OPENRAIL for the TeraTTSv2 model weights. The SHA-256 values of the two pinned ONNX samplers match between f05ea799094571a3553904a555df3834fb0b963b and 4c3bf2eb99c148cb657af10bd3bf717befb714c8. License review for the remaining TeraTTSv2 files is open."
     },
     {
       "id": "ruaccent",
