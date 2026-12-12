@@ -16,12 +16,26 @@ def layout(monitor="left", height=400):
     return {"monitor": monitor, "x_ratio": 0.25, "y_ratio": 0.4, "height_dip": height}
 
 
+def test_new_overlay_defaults_to_movable_full_body():
+    overlay = _overlay_from_runtime(RuntimeSettings())
+    assert overlay.desktop_mode == OverlayPayload().desktop_mode == "full_body"
+    assert not overlay.locked
+    assert not OverlayPayload().locked
+
+
+def test_existing_overlay_lock_is_preserved(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"schema_version": 1, "settings": {"avatar_overlay_locked": True}}))
+    settings = RuntimeSettingsStore(path).load(RuntimeSettings())
+    assert _overlay_from_runtime(settings).locked
+
+
 def test_legacy_preferences_keep_defaults_and_new_layouts_survive_reload(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(json.dumps({"schema_version": 1, "settings": {"avatar_overlay_height": 600.0}}))
     store = RuntimeSettingsStore(path)
     settings = store.load(RuntimeSettings())
-    assert _overlay_from_runtime(settings).desktop_mode == "waist"
+    assert _overlay_from_runtime(settings).desktop_mode == "full_body"
     assert settings.avatar_overlay_height == 600
     settings.avatar_overlay_layouts = {"waist": layout(), "full_body": layout("right", 560)}
     settings.avatar_overlay_desktop_mode = "full_body"
@@ -32,6 +46,30 @@ def test_legacy_preferences_keep_defaults_and_new_layouts_survive_reload(tmp_pat
     assert restored.layouts["waist"].monitor == "left"
     assert restored.layouts["full_body"].height_dip == 560
     assert restored.subtitle_position == "left"
+
+
+def test_existing_chest_framing_choice_is_preserved(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"schema_version": 1, "settings": {"avatar_overlay_desktop_mode": "waist"}}))
+    settings = RuntimeSettingsStore(path).load(RuntimeSettings())
+    assert _overlay_from_runtime(settings).desktop_mode == "waist"
+
+
+@pytest.mark.anyio
+async def test_selected_framing_survives_runtime_settings_reload(tmp_path):
+    settings = RuntimeSettings()
+    store = RuntimeSettingsStore(tmp_path / "settings.json")
+    async def configure(overlay):
+        return SimpleNamespace(sent=1)
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        runtime_settings=settings,
+        runtime_settings_store=store,
+        avatar_service=SimpleNamespace(configure_overlay=configure),
+        event_bus=SimpleNamespace(publish=lambda *args: None),
+    )))
+    response = await update_avatar_overlay(AvatarOverlayPatch(desktop_mode="waist"), request)
+    assert response.desktop_mode == "waist"
+    assert _overlay_from_runtime(store.load(RuntimeSettings())).desktop_mode == "waist"
 
 
 @pytest.mark.parametrize("patch", [
@@ -53,7 +91,7 @@ def test_corrupt_nested_preferences_fall_back_without_losing_other_settings(tmp_
     }}))
     restored = RuntimeSettingsStore(path).load(RuntimeSettings())
     assert _overlay_from_runtime(restored).layouts == {}
-    assert restored.avatar_overlay_desktop_mode == "waist"
+    assert restored.avatar_overlay_desktop_mode == "full_body"
     assert restored.avatar_overlay_subtitle_position == "above"
     assert not restored.avatar_overlay_visible
 

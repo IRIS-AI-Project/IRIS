@@ -19,12 +19,17 @@ async def preview_voice(request: Request):
     import asyncio
     from starlette.background import BackgroundTask
 
+    if not getattr(request.app.state, "tts_models_available", lambda: True)():
+        raise HTTPException(503, "Голосовые модели ещё не готовы")
     lock = getattr(request.app.state, "voice_preview_lock", None)
     if lock is None:
         lock = request.app.state.voice_preview_lock = asyncio.Lock()
     if lock.locked():
         raise HTTPException(429, "Проба голоса уже готовится")
     service = request.app.state.voice_service
+    require_tts = getattr(service, "require_tts", None)
+    if callable(require_tts):
+        require_tts()
     runtime = request.app.state.runtime_settings
     path = service.next_tts_path("preview")
     try:

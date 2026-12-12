@@ -1011,28 +1011,31 @@ class TimelineStore:
 
     def enqueue_memory_index_job(self, memory_id: str, namespace: str = "memory") -> None:
         """Durably coalesce Chroma updates; SQLite remains the source of truth."""
-        now = self._now()
         with self._connect() as connection:
-            connection.execute(
-                """UPDATE background_jobs SET status = 'completed'
-                   WHERE type = 'memory_index' AND status = 'pending'
-                     AND json_extract(payload_json, '$.memory_id') = ?
-                     AND COALESCE(json_extract(payload_json, '$.namespace'), 'memory') = ?""",
-                (memory_id, namespace),
-            )
-            connection.execute(
-                """INSERT INTO background_jobs (id, type, status, payload_json, idempotency_key, available_at, created_at, updated_at)
-                   VALUES (?, 'memory_index', 'pending', ?, ?, ?, ?, ?)
-                   ON CONFLICT(type, idempotency_key) WHERE idempotency_key IS NOT NULL DO UPDATE SET
-                     status = 'pending', payload_json = excluded.payload_json, available_at = excluded.available_at,
-                     updated_at = excluded.updated_at, lease_owner = NULL, lease_until = NULL""",
-                (
-                    uuid4().hex,
-                    json.dumps({"memory_id": memory_id, "namespace": namespace}),
-                    f"memory-index:{namespace}:{memory_id}",
-                    now, now, now,
-                ),
-            )
+            self._enqueue_memory_index_job(connection, memory_id, namespace)
+
+    def _enqueue_memory_index_job(self, connection: sqlite3.Connection, memory_id: str, namespace: str) -> None:
+        now = self._now()
+        connection.execute(
+            """UPDATE background_jobs SET status = 'completed'
+               WHERE type = 'memory_index' AND status = 'pending'
+                 AND json_extract(payload_json, '$.memory_id') = ?
+                 AND COALESCE(json_extract(payload_json, '$.namespace'), 'memory') = ?""",
+            (memory_id, namespace),
+        )
+        connection.execute(
+            """INSERT INTO background_jobs (id, type, status, payload_json, idempotency_key, available_at, created_at, updated_at)
+               VALUES (?, 'memory_index', 'pending', ?, ?, ?, ?, ?)
+               ON CONFLICT(type, idempotency_key) WHERE idempotency_key IS NOT NULL DO UPDATE SET
+                 status = 'pending', payload_json = excluded.payload_json, available_at = excluded.available_at,
+                 updated_at = excluded.updated_at, lease_owner = NULL, lease_until = NULL""",
+            (
+                uuid4().hex,
+                json.dumps({"memory_id": memory_id, "namespace": namespace}),
+                f"memory-index:{namespace}:{memory_id}",
+                now, now, now,
+            ),
+        )
 
     def enqueue_memory_extraction_job(self, message_id: str) -> None:
         """Queue one durable DeepSeek extraction pass for a user turn.
@@ -2938,8 +2941,8 @@ class TimelineStore:
             after = self._memory_row(connection.execute("SELECT * FROM memory_items WHERE id = ?", (old_id,)).fetchone())
             self._audit_memory(connection, old_id, "superseded", "policy", before, after, f"Superseded by {new_id}", after["source_message_ids"])
 
-    def clear_memories(self, status: str | None = None) -> int:
-        with self._connect() as connection:
+    def clear_memories(self, status: str | None = None, *, defer_vector_cleanup: bool = False) -> int:
+        with self.consolidation_transaction() as connection:
             rows = connection.execute("SELECT * FROM memory_items WHERE relationship_id = ? AND status != 'deleted' AND (? IS NULL OR status = ?)", (PRIMARY_RELATIONSHIP_ID, status, status)).fetchall()
             now = self._now()
             for row in rows:
@@ -2947,6 +2950,8 @@ class TimelineStore:
                 self._suppress_memory_conn(connection, before)
                 connection.execute("UPDATE memory_items SET status = 'deleted', updated_at = ? WHERE id = ?", (now, row["id"]))
                 connection.execute("DELETE FROM memory_fts WHERE memory_id = ?", (row["id"],))
+                if defer_vector_cleanup:
+                    self._enqueue_memory_index_job(connection, row["id"], "memory")
                 after = {**before, "status": "deleted", "updated_at": now}
                 self._audit_memory(connection, row["id"], "deleted", "user", before, after, "Memory center clear", before["source_message_ids"])
             return len(rows)

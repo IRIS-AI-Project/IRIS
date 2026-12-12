@@ -4,7 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { isDesktopApp } from "../desktop";
 import { getReminders, acknowledgeReminder, updateReminder, type Reminder } from "../product-api";
 import { notify } from "../notifications";
-import { DESKTOP_REMINDER_READ } from "../reminder-events";
+import { DESKTOP_REMINDER_READ, REMINDERS_CHANGED } from "../reminder-events";
+import type { ReminderSnoozeMinutes } from "../types";
 
 const displayed = new Set<string>();
 const pending = new Set<string>();
@@ -24,8 +25,8 @@ export async function showSystemReminder(item: Reminder): Promise<boolean> {
   return false;
 }
 
-async function deliver(item: Reminder) {
-  if (pending.has(item.delivery_token)) return;
+async function deliver(item: Reminder, systemNotifications: boolean, snoozeMinutes: ReminderSnoozeMinutes, signal: AbortSignal) {
+  if (signal.aborted || pending.has(item.delivery_token)) return;
   pending.add(item.delivery_token);
   try {
     const key = `iris.reminder-delivered.${item.delivery_token}`;
@@ -38,18 +39,23 @@ async function deliver(item: Reminder) {
       };
       notify.reminder("Iris · Напоминание", item.title, { id: `reminder.${item.delivery_token}`, actions: [
         { label: "Готово", onClick: () => { void change({ status: "completed" }); } },
-        { label: "Через 15 минут", onClick: () => { void change({ due_at: new Date(Date.now() + 15 * 60_000).toISOString() }); } },
+        { label: `Через ${snoozeMinutes} минут`, onClick: () => { void change({ due_at: new Date(Date.now() + snoozeMinutes * 60_000).toISOString() }); } },
       ] });
-      try { await showSystemReminder(item); } catch { /* The in-app reminder remains available. */ }
+      if (systemNotifications) {
+        try { await showSystemReminder(item); } catch { /* The in-app reminder remains available. */ }
+      }
       displayed.add(item.delivery_token);
       try { localStorage.setItem(key, "1"); } catch { /* Do not lose the in-app result. */ }
     }
-    await acknowledgeReminder(item);
+    if (!signal.aborted) await acknowledgeReminder(item);
   } finally { pending.delete(item.delivery_token); }
 }
 
-export function ReminderDelivery({ enabled }: { enabled: boolean }) {
+export function ReminderDelivery({ enabled, systemNotifications = true, snoozeMinutes = 15 }: {
+  enabled: boolean; systemNotifications?: boolean; snoozeMinutes?: ReminderSnoozeMinutes;
+}) {
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     const desktopListener = isDesktopApp() ? listen<string>(DESKTOP_REMINDER_READ, ({ payload }) => {
       if (!controller.signal.aborted && typeof payload === "string" && payload) {
@@ -58,29 +64,29 @@ export function ReminderDelivery({ enabled }: { enabled: boolean }) {
     }).catch(() => undefined) : Promise.resolve(undefined);
     let busy = false;
     const poll = async () => {
-      if (!enabled || busy || controller.signal.aborted) return;
+      if (busy || controller.signal.aborted) return;
       busy = true;
       try {
         const response = await getReminders(true, controller.signal);
         for (const item of response.items) {
           if (controller.signal.aborted) break;
-          await deliver(item);
+          await deliver(item, systemNotifications, snoozeMinutes, controller.signal);
         }
       } catch { /* A transient connection failure retries on the next tick. */ }
       finally { busy = false; }
     };
     const pollWhenReady = () => { void desktopListener.then(poll); };
-    const timer = enabled ? window.setInterval(pollWhenReady, 5000) : undefined;
-    if (enabled) {
-      pollWhenReady();
-      window.addEventListener("focus", pollWhenReady);
-    }
+    const timer = window.setInterval(pollWhenReady, 5000);
+    pollWhenReady();
+    window.addEventListener("focus", pollWhenReady);
+    window.addEventListener(REMINDERS_CHANGED, pollWhenReady);
     return () => {
       controller.abort();
       clearInterval(timer);
       window.removeEventListener("focus", pollWhenReady);
+      window.removeEventListener(REMINDERS_CHANGED, pollWhenReady);
       void desktopListener.then(unlisten => unlisten?.());
     };
-  }, [enabled]);
+  }, [enabled, systemNotifications, snoozeMinutes]);
   return null;
 }

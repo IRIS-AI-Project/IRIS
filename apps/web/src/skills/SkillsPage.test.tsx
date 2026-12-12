@@ -6,19 +6,22 @@ import { SkillsPage } from "./SkillsPage";
 import type { SkillsCatalog } from "./api";
 
 const mock = vi.hoisted(() => ({
-  desktop: vi.fn(), get: vi.fn(), toggle: vi.fn(), patch: vi.fn(), plugin: vi.fn(), emit: vi.fn(), close: vi.fn(),
+  desktop: vi.fn(), get: vi.fn(), toggle: vi.fn(), reminders: vi.fn(), search: vi.fn(), patch: vi.fn(), plugin: vi.fn(), emit: vi.fn(), close: vi.fn(), sync: vi.fn(),
 }));
 vi.mock("../desktop", () => ({ isDesktopApp: mock.desktop }));
 vi.mock("@tauri-apps/api/event", () => ({ emit: mock.emit }));
 vi.mock("./api", async importOriginal => ({
   ...await importOriginal<typeof import("./api")>(),
   getSkills: mock.get, toggleEditor: mock.toggle, patchEditor: mock.patch, setPluginEnabled: mock.plugin, closeEditor: mock.close,
+  toggleReminders: mock.reminders, configureExternalSearch: mock.search, syncEditor: mock.sync,
   EDITOR_SETTING_EVENT: "text-editor-setting",
 }));
 
 const catalog: SkillsCatalog = {
   web_search: true,
+  external_web_search: { provider: "off", tavily_configured: false },
   reminders: true,
+  reminders_installed: true,
   text_editor: { enabled: false, revision: 1, model_available: true },
   plugins: { "coding-agent": { id: "coding-agent", title: "Coding Agent", experimental: true, enabled: false, disabling: false } },
 };
@@ -41,6 +44,7 @@ beforeEach(() => {
   mock.emit.mockResolvedValue(undefined);
   mock.close.mockResolvedValue(undefined);
   mock.plugin.mockReset();
+  mock.sync.mockResolvedValue(undefined);
 });
 
 test("saves which quick icons appear without toggling the skill", async () => {
@@ -119,7 +123,9 @@ test.each([
   const disabled = { ...catalog.plugins!["coding-agent"], enabled: false, disabling: false };
   const enabledCatalog = { ...catalog, plugins: { "coding-agent": { ...catalog.plugins!["coding-agent"], enabled: true } } };
   mock.plugin.mockRejectedValueOnce(running).mockResolvedValueOnce(draining);
-  mock.get.mockResolvedValueOnce(enabledCatalog).mockResolvedValue(disabled);
+  mock.get.mockResolvedValueOnce(enabledCatalog).mockResolvedValue({
+    ...catalog, plugins: { "coding-agent": disabled },
+  });
   open();
 
   fireEvent.click(await screen.findByRole("button", { name: "Отключить" }));
@@ -151,4 +157,86 @@ test("keeps the workbench open while disabling and reports an unavailable plugin
   expect((await screen.findByRole("alert")).textContent).toContain("Coding Agent is unavailable.");
   fireEvent.click(screen.getByRole("button", { name: "Настройки API" }));
   expect(onOpenCodingApi).toHaveBeenCalledOnce();
+});
+
+test("disconnects and reconnects reminders from their existing card", async () => {
+  mock.reminders.mockResolvedValueOnce({ enabled: false }).mockResolvedValueOnce({ enabled: true });
+  const onRemindersChanged = vi.fn();
+  render(<SkillsPage active onOpenInternet={vi.fn()} onOpenDeepSeek={vi.fn()} onRemindersChanged={onRemindersChanged} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Отключить напоминания" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Подключить напоминания" }));
+  await waitFor(() => expect(onRemindersChanged.mock.calls).toEqual([[false], [true]]));
+  expect(mock.reminders.mock.calls).toEqual([[false], [true]]);
+  expect(mock.toggle).not.toHaveBeenCalled();
+});
+
+test("saves the external provider independently and links to the Tavily key", async () => {
+  const onOpenTavily = vi.fn();
+  mock.search.mockResolvedValueOnce({ provider: "tavily", tavily_configured: false })
+    .mockResolvedValueOnce(catalog.external_web_search);
+  render(<SkillsPage active onOpenInternet={vi.fn()} onOpenDeepSeek={vi.fn()} onOpenTavily={onOpenTavily} />);
+  const select = await screen.findByLabelText("Источник внешнего поиска");
+  fireEvent.click(select);
+  fireEvent.click(screen.getByRole("option", { name: "Tavily" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Настроить ключ Tavily" }));
+  expect(onOpenTavily).toHaveBeenCalledOnce();
+  expect(screen.getByText("Включён")).toBeTruthy();
+  fireEvent.click(select);
+  fireEvent.click(screen.getByRole("option", { name: "Отключён" }));
+  await waitFor(() => expect(select.textContent).toBe("Отключён"));
+  expect(mock.search.mock.calls).toEqual([["tavily"], ["off"]]);
+});
+
+test("filters skills by category and activity and updates when a skill toggles", async () => {
+  mock.reminders.mockResolvedValueOnce({ enabled: false });
+  open();
+  await screen.findByText("Поиск DeepSeek");
+  expect(screen.getByTestId("skills-active-count").textContent).toBe("2 из 5");
+
+  fireEvent.click(screen.getByRole("button", { name: "Встроенные" }));
+  expect(screen.getByText("Поиск DeepSeek")).toBeTruthy();
+  expect(screen.queryByText("Напоминания")).toBeNull();
+  expect(screen.queryByText("Редактор текста")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Подключаемые" }));
+  expect(screen.queryByText("Поиск DeepSeek")).toBeNull();
+  expect(screen.getByText("Напоминания")).toBeTruthy();
+  expect(screen.getByText("Редактор текста")).toBeTruthy();
+  expect(screen.getByText("Внешний веб-поиск")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: /Активные/ }));
+  expect(screen.getByText("Поиск DeepSeek")).toBeTruthy();
+  expect(screen.getByText("Напоминания")).toBeTruthy();
+  expect(screen.queryByText("Редактор текста")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Отключить напоминания" }));
+  await waitFor(() => expect(screen.getByTestId("skills-active-count").textContent).toBe("1 из 5"));
+  expect(screen.queryByText("Напоминания")).toBeNull();
+});
+
+test("shows an empty state for the active filter when all skills are off and resets back to all", async () => {
+  mock.get.mockResolvedValue({
+    ...catalog,
+    web_search: false,
+    reminders: false,
+  });
+  open();
+  await screen.findByText("Поиск DeepSeek");
+  expect(screen.getByTestId("skills-active-count").textContent).toBe("0 из 5");
+
+  fireEvent.click(screen.getByRole("button", { name: /Активные/ }));
+  expect(screen.getByText("Сейчас нет активных навыков")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "Показать все навыки" }));
+  expect(screen.getByText("Поиск DeepSeek")).toBeTruthy();
+  expect(screen.getByText("Напоминания")).toBeTruthy();
+});
+
+test("refreshes the skills catalog from the header button", async () => {
+  open();
+  await screen.findByText("Поиск DeepSeek");
+  expect(mock.get).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Обновить список навыков" }));
+  await waitFor(() => expect(mock.get).toHaveBeenCalledTimes(2));
 });

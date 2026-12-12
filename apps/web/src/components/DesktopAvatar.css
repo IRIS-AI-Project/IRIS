@@ -55,6 +55,29 @@ html.desktop-avatar-root, .desktop-avatar-root body, .desktop-avatar-root #root 
 .desktop-document-current button { min-height: 44px; padding: 4px 8px; font-size: 12px; }
 .desktop-avatar-captions { position: absolute; box-sizing: border-box; padding: 14px 20px; pointer-events: none; }
 .desktop-avatar-captions p { margin: 0; font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif); font-size: 18px; font-weight: 700; line-height: 24px; text-shadow: 0 1px 3px rgb(0 0 0 / .35); overflow-wrap: anywhere; white-space: normal; max-height: 48px; overflow: hidden; }
+.desktop-pose-debug { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgb(225 221 239 / .1); }
+.desktop-pose-debug .iris-disclosure-trigger { min-height: 36px; padding: 6px 10px; font-size: 12px; }
+.desktop-pose-debug-body { display: grid; gap: 8px; padding: 6px 4px 2px; }
+.desktop-pose-debug-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.desktop-pose-chip {
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid rgb(225 221 239 / .14);
+  border-radius: var(--radius-control-sm, 8px);
+  background: rgb(225 221 239 / .06);
+  color: var(--color-text-soft);
+  font: 500 11.5px/1.2 var(--font-ui);
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+.desktop-pose-chip:hover, .desktop-pose-chip:focus-visible { background: rgb(225 221 239 / .14); color: var(--color-text); }
+.desktop-pose-chip:active { transform: scale(.98); }
+.desktop-pose-chip.is-active {
+  background: var(--color-accent-soft);
+  border-color: var(--color-accent-border);
+  color: var(--color-accent-ink);
+}
+.desktop-pose-debug-note { margin: 0; font: 400 11px/1.4 var(--font-ui); color: var(--color-text-muted); }
 @media (forced-colors: active) {
   .desktop-avatar-glass { background: Canvas; border: 1px solid CanvasText; }
   .desktop-avatar-glass::before { display: none; }

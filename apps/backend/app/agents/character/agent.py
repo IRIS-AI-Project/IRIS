@@ -58,6 +58,12 @@ from apps.backend.app.schemas.character import (
 )
 from apps.backend.app.storage.sqlite_history import SQLiteMessageHistory
 from apps.backend.app.skills.plugins import ChatSkill, SkillPlugins
+from apps.backend.app.conversation.skill_intents import (
+    explicit_external_edit, explicit_reminder, explicitly_named_skill, retries_disabled_reminder,
+)
+from apps.backend.app.skills.connection import (
+    EDITOR_TITLE, NOT_SUPPORTED, REMINDERS_TITLE, UNSUPPORTED_ACTION_RULE, SkillConnection, unavailable_reply,
+)
 from apps.backend.app.skills.runtime import (
     Skill, SkillCall, SkillRegistry, SkillResult, SearchArguments, parse_skill, pending_skill, MAX_SKILL_COMMAND_CHARS,
 )
@@ -124,6 +130,7 @@ class CharacterAgent:
         meme_library: MemeLibrary | None = None,
         avatar_service=None,
         reminder_service=None,
+        editor_connection: SkillConnection | None = None,
         document_service=None,
         opinion_store: OpinionStore | None = None,
     ) -> None:
@@ -197,7 +204,9 @@ class CharacterAgent:
         self._speech_feedback_prompt = ""
         self._web_reference_context = ""
         self._body_session_id = "default"
-        self._reminder_user_text = ""
+        self._reminder_service = reminder_service
+        self._reminder_turn = None
+        self._editor_connection = editor_connection
         self._current_user_action_text = ""
         self._document_service = document_service
         self._document_prompt = ""
@@ -205,12 +214,10 @@ class CharacterAgent:
         self.last_document_context = None
         self.last_context_memories: list[dict] = []
         self._skills = SkillRegistry()
+        self._skill_instruction: ChatMessage | None = None
         if reminder_service is not None:
             from apps.backend.app.reminders import reminder_skill
-            self._skills.register(reminder_skill(reminder_service, lambda: {
-                "text": self._reminder_user_text,
-                "source_id": getattr(self._last_user_message, "id", None) or self._active_turn_id,
-            }))
+            self._skills.register(reminder_skill(reminder_service, self._reminder_context))
         if avatar_service is not None:
             from apps.backend.app.avatar.body import body_skill
             body = body_skill(avatar_service, lambda: self._body_session_id)
@@ -330,7 +337,8 @@ class CharacterAgent:
         voice_corrections: tuple[dict[str, object], ...] = (),
     ):
         """Perform synchronous persistence/context work outside the event loop."""
-        self._reminder_user_text = user_text
+        self._reminder_turn = None
+        self._skill_instruction = None
         self._current_user_action_text = user_text
         self._response_guard_failure = None
         self._single_word_required = False
@@ -798,11 +806,16 @@ class CharacterAgent:
         return text, False
 
     def _web_search_enabled(self) -> bool:
+        enabled = getattr(self._runtime_settings, "web_search_enabled", True)
+        if not self._uses_builtin_web:
+            service = getattr(self._situational_coordinator, "search_service", None)
+            if isinstance(service, SearchService) and (skill_enabled := service.skill_enabled) is not None:
+                enabled = skill_enabled
         return bool(
             self._situational_coordinator is not None
             and not self._turn_web_forbidden
             and not self._turn_lookup_suppressed
-            and getattr(self._runtime_settings, "web_search_enabled", True)
+            and enabled
         )
 
     @property
@@ -883,22 +896,43 @@ class CharacterAgent:
                                              "sources": [], "attempts": [], "cached": False}
         return result
 
-    async def _direct_reminder_reply(self, context) -> str | None:
-        from apps.backend.app.reminders import (
-            explicit_reminder, explicit_reminder_time, failed_reminder_reply, generic_reminder_title,
-            reminder_request_from_context, reschedule_request,
-        )
+    def _reminder_context(self) -> dict:
+        turn = self._reminder_turn
+        return {
+            "text": turn.text, "source_id": turn.source_id, "revision": turn.revision, "resumed": turn.resumed,
+        } if turn is not None else {}
 
-        text = self._reminder_user_text = reminder_request_from_context(self._reminder_user_text, context)
-        if not explicit_reminder(text):
+    def _reminder_reply(self, model_reply: str = "") -> str | None:
+        turn = self._reminder_turn
+        if turn is None or not turn.recognized:
             return None
-        title = generic_reminder_title(text)
-        if reschedule_request(text) or not explicit_reminder_time(text):
-            title = title or "Напоминание"
-        if title is None:
-            return None
-        await self._perform_skill(SkillCall(name="create_reminder", arguments={"title": title}))
-        return failed_reminder_reply(self.last_skill_metadata, text)
+        if not turn.connection.enabled:
+            return unavailable_reply(REMINDERS_TITLE)
+        if not turn.active:
+            return "Состояние навыка изменилось во время запроса. Проверь напоминания в планах."
+        return turn.reply(self.last_skill_metadata, model_reply)
+
+    async def _connected_action_reply(self, context) -> str | None:
+        text = self._current_user_action_text
+        service = self._reminder_service
+        if service is not None and service.connection.enabled:
+            from apps.backend.app.reminders import ReminderTurn
+
+            source_id = getattr(self._last_user_message, "id", None) or self._active_turn_id
+            self._reminder_turn = ReminderTurn(service, text, context, source_id)
+            call = self._reminder_turn.direct_call()
+            if call is not None:
+                await self._perform_skill(call)
+                return self._reminder_reply()
+        elif (explicit_reminder(text) or explicitly_named_skill(text, REMINDERS_TITLE)
+              or retries_disabled_reminder(text, context)):
+            return unavailable_reply(REMINDERS_TITLE) if service is not None else NOT_SUPPORTED
+
+        editor = self._editor_connection
+        if editor is None or not editor.enabled:
+            if explicit_external_edit(text) or explicitly_named_skill(text, EDITOR_TITLE):
+                return unavailable_reply(EDITOR_TITLE) if editor is not None else NOT_SUPPORTED
+        return None
 
     @staticmethod
     def _coalesce_search_calls(calls) -> SkillCall | None:
@@ -973,23 +1007,31 @@ class CharacterAgent:
         tools = self._skills.tools()
         if not tools:
             return tools
-        from apps.backend.app.reminders import explicit_reminder
-        excluded: set[str] = set()
-        if not self._body_tool_needed():
-            excluded.add("avatar_body")
-        if not explicit_reminder(self._reminder_user_text):
-            excluded.add("create_reminder")
-        if not excluded:
+        if self._body_tool_needed():
             return tools
-        return [tool for tool in tools if tool.get("function", {}).get("name") not in excluded]
+        return [tool for tool in tools if tool.get("function", {}).get("name") != "avatar_body"]
+
+    def _active_skill_instructions(self, messages, *, live: bool):
+        turn = self._reminder_turn
+        previous = self._skill_instruction
+        if previous is None or turn is None or not turn.recognized or turn.active:
+            return messages
+        # A follow-up may reuse messages assembled before a disconnect.
+        rule = self._skills.prompt(live=live, native=getattr(self._llm_provider, "supports_native_tools", False))
+        return [
+            message if message is not previous else ChatMessage(role="system", content=rule)
+            for message in messages if message is not previous or rule
+        ]
 
     async def _skill_model_generate(self, messages):
+        messages = self._active_skill_instructions(messages, live=False)
         tools = self._conversation_tools()
         generate = getattr(self._llm_provider, "generate_with_tools", None)
         with self._builtin_scope(), llm_call_purpose("chat_task") if self._task_reasoning else nullcontext():
             return await generate(messages, tools=tools) if tools and callable(generate) else await self._llm_provider.generate(messages)
 
     async def _skill_model_stream(self, messages):
+        messages = self._active_skill_instructions(messages, live=True)
         tools = self._conversation_tools()
         stream = getattr(self._llm_provider, "stream_with_tools", None)
         async_stream = stream(messages, tools=tools) if tools and callable(stream) else self._llm_provider.stream(messages)
@@ -1525,7 +1567,7 @@ class CharacterAgent:
             built_context.messages if built_context is not None
             else await asyncio.to_thread(self._history.get_recent_messages, session_id, limit=self._history_limit)
         )
-        reminder_reply = await self._direct_reminder_reply(context)
+        reminder_reply = await self._connected_action_reply(context)
         if reminder_reply is not None:
             return await asyncio.to_thread(
                 self._complete_forced_reply, session_id, reminder_reply, prompt_user_text, input_mode,
@@ -1572,13 +1614,15 @@ class CharacterAgent:
         ]
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
+        messages.append(ChatMessage(role="system", content=UNSUPPORTED_ACTION_RULE))
         skill_rule = self._skills.prompt(live=False, native=getattr(self._llm_provider, "supports_native_tools", False))
         if model_router is not None:
             messages.append(
                 ChatMessage(role="system", content=model_router.routing_prompt(live=False))
             )
         if skill_rule:
-            messages.append(ChatMessage(role="system", content=skill_rule))
+            self._skill_instruction = ChatMessage(role="system", content=skill_rule)
+            messages.append(self._skill_instruction)
             if not self._uses_builtin_web:
                 messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
         messages.extend(context)
@@ -1640,10 +1684,16 @@ class CharacterAgent:
         if search_requested:
             self._remember_search_usage()
             skill_result = await self._perform_skill(skill_call, legacy_search='"web_search"' in llm_response.content)
+            if skill_result.name == "create_reminder" or skill_result.status == "unknown":
+                reminder_reply = self._reminder_reply() or NOT_SUPPORTED
+                return await asyncio.to_thread(
+                    self._complete_forced_reply, session_id, reminder_reply, prompt_user_text, input_mode,
+                    persist_reply=persist_reply, persist_reply_callback=persist_reply_callback,
+                )
             search_messages = self._skill_followup_messages(messages, skill_result, live=False,
                                                               command=llm_response.content)
             with llm_call_purpose("chat_web_search"):
-                llm_response = await self._llm_provider.generate(search_messages)
+                llm_response = await self._llm_provider.generate(self._active_skill_instructions(search_messages, live=False))
             if skill_result.name == "avatar_body":
                 from apps.backend.app.avatar.body import action_succeeded, measured_reply
                 grounded_reply = measured_reply(skill_result.status, skill_result.value)
@@ -1707,7 +1757,7 @@ class CharacterAgent:
             # standalone repair prompt often caused another empty answer.
             repair_messages = [*messages, ChatMessage(role="system", content=CHARACTER_REPAIR_PROMPT)]
             with llm_call_purpose("chat_json_repair"):
-                repair_response = await self._llm_provider.generate(repair_messages)
+                repair_response = await self._llm_provider.generate(self._active_skill_instructions(repair_messages, live=False))
             parsed = self._parse_response_result(
                 repair_response.content,
                 session_id=session_id,
@@ -1952,8 +2002,10 @@ class CharacterAgent:
         guard_options: dict[str, Any],
     ) -> AsyncIterator[str]:
         """Prevent a repeated or malformed search directive from reaching UI/TTS."""
-        from apps.backend.app.reminders import failed_reminder_reply
-        reminder_reply = failed_reminder_reply(self.last_skill_metadata)
+        reminder_reply = self._reminder_reply()
+        metadata = self.last_skill_metadata or {}
+        if reminder_reply is None and (metadata.get("name") == "create_reminder" or metadata.get("status") == "unknown"):
+            reminder_reply = NOT_SUPPORTED
         if reminder_reply is not None:
             yield reminder_reply
             return
@@ -2292,7 +2344,8 @@ class CharacterAgent:
                         with llm_call_purpose("chat_search_plan"):
                             repair_messages = [*messages, ChatMessage(role="system", content=instruction if not native else
                                 "Ответ остановился на обещании проверки. Выполни доступную функцию поиска сейчас: восстанови предмет из диалога и исправь ошибки речи. Не заменяй вызов обещанием или просьбой назвать уже известное событие. Если предмет действительно неизвестен, задай один вопрос в JSON Character Protocol.")]
-                            response = await self._skill_model_generate(repair_messages) if native else await self._llm_provider.generate_structured(repair_messages)
+                            response = await self._skill_model_generate(repair_messages) if native else await self._llm_provider.generate_structured(
+                                self._active_skill_instructions(repair_messages, live=live))
                     self._remember_search_usage(response=response)
                     requested, call = parse_skill(response.content, live=False)
                     if requested:
@@ -2318,9 +2371,9 @@ class CharacterAgent:
         followup.append(ChatMessage(role="system", content="Сразу ответь по полученным данным или назови конкретную причину отсутствия ответа. Реплика только с обещанием проверки запрещена."))
         with llm_call_purpose("chat_search_answer_repair"):
             if live:
-                content = "".join([d async for d in self._llm_provider.stream(followup)])
+                content = "".join([d async for d in self._llm_provider.stream(self._active_skill_instructions(followup, live=True))])
             else:
-                content = (await self._llm_provider.generate(followup)).content
+                content = (await self._llm_provider.generate(self._active_skill_instructions(followup, live=False))).content
         visible = content
         if not live:
             try:
@@ -2420,7 +2473,7 @@ class CharacterAgent:
             built_context.messages if built_context is not None
             else await asyncio.to_thread(self._history.get_recent_messages, session_id, limit=self._history_limit)
         )
-        reminder_reply = await self._direct_reminder_reply(context)
+        reminder_reply = await self._connected_action_reply(context)
         if reminder_reply is not None:
             reply = stored_reply_transform(reminder_reply) if stored_reply_transform is not None else reminder_reply
             result = await asyncio.to_thread(
@@ -2474,13 +2527,15 @@ class CharacterAgent:
         ]
         _, dialogue_style = self._dialogue_style_context()
         self._prompt_dialogue_style = dialogue_style
+        messages.append(ChatMessage(role="system", content=UNSUPPORTED_ACTION_RULE))
         skill_rule = self._skills.prompt(live=True, native=getattr(self._llm_provider, "supports_native_tools", False))
         if model_router is not None:
             messages.append(
                 ChatMessage(role="system", content=model_router.routing_prompt(live=True))
             )
         if skill_rule:
-            messages.append(ChatMessage(role="system", content=skill_rule))
+            self._skill_instruction = ChatMessage(role="system", content=skill_rule)
+            messages.append(self._skill_instruction)
             if not self._uses_builtin_web:
                 messages.append(ChatMessage(role="system", content=_SKILL_DECISION_RULE.format(date=datetime.now().astimezone().date().isoformat())))
         messages.extend(context)
@@ -2530,8 +2585,7 @@ class CharacterAgent:
         if self._search_bridge_spoken:
             messages.append(self._bridge_continuation_message())
         chunks: list[str] = [search_acknowledgement] if search_acknowledgement else []
-        from apps.backend.app.reminders import explicit_reminder, failed_reminder_reply
-        hold_reminder = explicit_reminder(self._reminder_user_text)
+        hold_reminder = self._reminder_turn is not None and self._reminder_turn.recognized
         if hold_reminder:
             latency_once("agent.guard_hold", hold_reason="reminder")
         hold_opinion = False
@@ -2601,7 +2655,7 @@ class CharacterAgent:
                     yield remainder
         reply = "".join(chunks).strip()
         if hold_reminder:
-            reply = failed_reminder_reply(self.last_skill_metadata, self._reminder_user_text, reply) or reply
+            reply = self._reminder_reply(reply) or reply
         if stored_reply_transform is not None and not hold_opinion:
             reply = stored_reply_transform(reply)
         if hold_opinion:
@@ -2643,8 +2697,7 @@ class CharacterAgent:
         persist_reply_callback: Callable[[str], Any] | None,
     ) -> dict[str, Any]:
         """Commit a batch reply and memory effects on an I/O worker thread."""
-        from apps.backend.app.reminders import failed_reminder_reply
-        reminder_reply = failed_reminder_reply(self.last_skill_metadata, self._reminder_user_text, parsed.payload.get("reply", ""))
+        reminder_reply = self._reminder_reply(parsed.payload.get("reply", ""))
         if reminder_reply is not None:
             turn = deterministic_turn(reminder_reply)
             parsed = _ParseResult(legacy_result(turn), True, None, turn)

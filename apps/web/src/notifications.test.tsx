@@ -32,9 +32,12 @@ describe("Unified Notification System", () => {
       const refresh = vi.fn(async () => null);
       const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}"));
       function VoiceStatus({ phase }: { phase: VoicePreparation["phase"] }) {
+        const voiceReady = phase === "ready";
         const readiness: ReadinessResponse = {
-          phase: "text_ready", text_chat: "ready", stt: "deferred", tts: "deferred", vad: "fallback",
-          live_ready: false, errors: [], voice_preparation: { ...base, phase },
+          phase: voiceReady ? "ready" : "text_ready", text_chat: "ready",
+          stt: voiceReady ? "ready" : "deferred", tts: voiceReady ? "ready" : "deferred",
+          vad: voiceReady ? "ready" : "fallback", live_ready: voiceReady,
+          errors: [], voice_preparation: { ...base, phase },
         };
         useVoicePreparation(readiness, true, false, 1, refresh);
         return <NotificationHost maxVisible={1} />;
@@ -100,6 +103,21 @@ describe("Unified Notification System", () => {
       notifyBackendEvent({ ...event, type: "models.installed", level: "info" }, open);
       expect(notificationStore.getSnapshot()).toHaveLength(1);
       expect(notificationStore.getSnapshot()[0].type).toBe("success");
+    });
+
+    it("keeps index maintenance in the event log and shows a readable memory search warning", () => {
+      const event = {
+        id: "index", type: "memory.index_reconciled", level: "warning",
+        message: "Rebuildable memory index reconciled with SQLite",
+        metadata: { semantic_enabled: false }, created_at: "2026-10-01T00:00:00Z",
+      } satisfies BackendEvent;
+      notifyBackendEvent(event);
+      expect(notificationStore.getSnapshot()).toHaveLength(0);
+
+      notifyBackendEvent({ ...event, type: "memory.semantic_index_unavailable" });
+      expect(notificationStore.getSnapshot()).toMatchObject([{
+        type: "warning", title: "Поиск по смыслу недоступен", message: "Поиск по словам продолжает работать.",
+      }]);
     });
 
     it("keeps avatar dispatch diagnostics out of toasts while showing playback failures", () => {

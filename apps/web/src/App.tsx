@@ -2,6 +2,7 @@ import type { SettingsSection, SettingsNavigationRequest } from "./settings/regi
 import { MaterialButton } from "./components/MaterialButton";
 import { CorpusSurface } from "./components/CorpusSurface";
 import { DOCUMENT_CHANGED } from "./desktop-avatar-bridge";
+import { REMINDERS_CHANGED } from "./reminder-events";
 import { IconInterfaceHome2, IconMailChatBubbleTextSquare, IconInterfaceTimeStopWatchCircle, IconComputerRobotCyborg1, IconInterfacePageControllerSettings, IconProgrammingModulePuzzle2, IconInterfaceCursorArrow2 } from "./CustomIcons";
 import { lazy, memo, startTransition, Suspense, use, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
 import { FigmaSettingsIcon } from "./FigmaIcons";
@@ -15,7 +16,7 @@ import { acknowledgeChangelog, CHANGELOG_NOTICE_ID, watchChangelogNotice } from 
 import { useShortcutCommands } from "./shortcuts";
 import type { SearchFocus } from "./search-navigation";
 import { ReminderDelivery } from "./components/ReminderDelivery";
-import { configureAvatarPlacement, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
+import { configureAvatarPlacement, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, isUnityAvatarBuild, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { StartupScreen } from "./components/StartupScreen";
 import { getStartupProgress, getStartupStage } from "./startup";
@@ -26,11 +27,13 @@ import { RetrievalNotifications } from "./retrievalNotifications";
 import { NotificationHost } from "./components/NotificationHost";
 import { notify, notifyBackendEvent } from "./notifications";
 import { useVoicePreparation } from "./voice-preparation";
+import { useGameModeStatus } from "./game-mode";
 import { initialInterfaceLocale, INTERFACE_LOCALE_CHANGED_EVENT, setInterfaceLocalePreference, useInterfaceLocale } from "./i18n";
 import { animateButtonPress, animateTabSwitch, useInterfaceMotion, useDrawerMotion, usePresence } from "./animations";
 
 
 const AvatarDevStudioStandalonePage = lazy(() => import("./components/AvatarDevPanel").then(module => ({ default: module.AvatarDevStudioStandalonePage })));
+const Avatar2DPreviewPage = lazy(() => import("./components/Avatar2DPreview").then(module => ({ default: module.Avatar2DPreview })));
 const DesktopAvatarPage = lazy(() => import("./components/DesktopAvatar").then(module => ({ default: module.DesktopAvatar })));
 const TextEditorPage = lazy(() => import("./skills/TextEditorWindow").then(module => ({ default: module.TextEditorWindow })));
 
@@ -151,6 +154,13 @@ export default function App() {
         </Suspense>
       );
     }
+    if (params.get("view") === "avatar-2d-preview") {
+      return (
+        <Suspense fallback={<p role="status">Загрузка превью 2D-аватара…</p>}>
+          <Avatar2DPreviewPage />
+        </Suspense>
+      );
+    }
   }
   if ((window as unknown as { __IRIS_VIEW__?: string }).__IRIS_VIEW__ === "desktop-avatar") {
     return <Suspense fallback={null}><DesktopAvatarPage /></Suspense>;
@@ -175,6 +185,7 @@ function MainApp() {
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const desktopManaged = isDesktopManaged();
+  const gameMode = useGameModeStatus();
   const [coreStatus, setCoreStatus] = useState<CoreStatus>(initialCoreStatus);
   const [coreError, setCoreError] = useState<string | null>(window.__NEUROASIST_DESKTOP_CONFIG__?.coreError ?? null);
   const [showStartup, setShowStartup] = useState(desktopManaged);
@@ -474,7 +485,8 @@ function MainApp() {
   }, [desktopManaged]);
 
   const avatarPlacement = settings?.avatar_placement;
-  const avatarInChat = avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true);
+  const avatarInChat = avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true)
+    && !window.__NEUROASIST_DESKTOP_CONFIG__?.safeMode && avatarHostStatus?.phase !== "disabled";
   const avatarStarting = !avatarHostStatus || avatarHostStatus.phase === "starting" || avatarHostStatus.phase === "warming";
   const shouldCheckAvatar = !isClosing && desktopManaged && avatarStarting && (showStartup || (activeView === "chat" && avatarInChat));
   useEffect(() => {
@@ -494,7 +506,7 @@ function MainApp() {
     return () => { disposed = true; window.clearTimeout(timer); };
   }, [shouldCheckAvatar]);
 
-  const isWaitingForAvatar = shouldWaitForInAppAvatar(desktopManaged, avatarHostStatus);
+  const isWaitingForAvatar = shouldWaitForInAppAvatar(desktopManaged && isUnityAvatarBuild(), avatarHostStatus);
   const [managedModels, setManagedModels] = useState<ManagedModel[]>([]);
   const refreshManagedModels = useCallback(async () => {
     const epoch = readinessEpoch.current;
@@ -671,6 +683,10 @@ function MainApp() {
     });
   }, []);
 
+  const applyReminderAvailability = useCallback((enabled: boolean) => {
+    setSettings(current => current ? { ...current, reminders_enabled: enabled } : current);
+  }, []);
+
   useEffect(() => {
     if (!servicesReady) return;
     let disposed = false;
@@ -683,7 +699,8 @@ function MainApp() {
     const pollReadiness = async () => {
       const result = await refreshReadiness();
       if (!disposed) {
-        const busy = !result || ["loading", "stopping"].includes(result.voice_preparation?.phase ?? "")
+        const busy = !result || result.game_mode_transitioning === true
+          || ["loading", "stopping", "unloading", "suspending"].includes(result.voice_preparation?.phase ?? "")
           || [result.text_chat, result.stt, result.tts, result.vad].includes("loading");
         readinessTimer = window.setTimeout(pollReadiness, busy ? 700 : 10_000);
       }
@@ -817,9 +834,19 @@ function MainApp() {
         try {
           const event = JSON.parse(message.data) as BackendEvent;
           if (event.type === "documents.changed") window.dispatchEvent(new Event(DOCUMENT_CHANGED));
+          if (event.type === "reminder.created" || event.type === "reminder.due") window.dispatchEvent(new Event(REMINDERS_CHANGED));
+          if (event.type === "skills.reminders_changed" && typeof event.metadata.enabled === "boolean") {
+            applyReminderAvailability(event.metadata.enabled);
+          }
+          if (event.type === "skills.text_editor_changed" && desktopManaged) {
+            void Promise.all([import("./skills/api"), import("@tauri-apps/api/event")]).then(async ([editor, { emit }]) => {
+              const { text_editor } = await editor.getSkills();
+              if (!closed) await Promise.all([editor.syncEditor(), emit(editor.EDITOR_SETTING_EVENT, text_editor)]);
+            }).catch(() => undefined);
+          }
           if (desktopManaged && ["models.installed", "models.removed"].includes(event.type)) void refreshManagedModels();
           setEvents((current) => dedupeEvents([...current, event]));
-          if (event.type === "voice.preparation_changed") void refreshReadiness();
+          if (["voice.preparation_changed", "game_mode.changed"].includes(event.type)) void refreshReadiness();
           else if (!["voice.stt_preload_failed", "voice.tts_preload_failed", "voice.vad_fallback", "voice.smart_turn_fallback"].includes(event.type)) {
             notifyBackendEvent(event, () => { setSettingsNavigationRequest(current => ({ section: "models", id: (current?.id ?? 0) + 1 })); switchView("settings"); });
           }
@@ -851,7 +878,7 @@ function MainApp() {
       window.clearTimeout(backlogTimer);
       socket?.close();
     };
-  }, [desktopManaged, refreshEvents, refreshManagedModels, refreshReadiness, servicesReady, switchView]);
+  }, [applyReminderAvailability, desktopManaged, refreshEvents, refreshManagedModels, refreshReadiness, servicesReady, switchView]);
 
   const toggleNavigation = () => {
     setNavigationOpen((current) => {
@@ -920,6 +947,8 @@ function MainApp() {
                 events={events}
                 settings={settings}
                 readiness={readiness}
+                gameModeVoicePaused={gameMode.profile === "voice" || gameMode.profile === "all"}
+                gameModeTtsPaused={gameMode.profile !== null || gameMode.phase === "restoring"}
                 avatarStatus={avatarStatus}
                 avatarHostStatus={avatarHostStatus}
                 showInAppAvatar={avatarInChat}
@@ -944,7 +973,8 @@ function MainApp() {
           {visitedViews.has("memory") && (
             <WorkspaceView active={activeView === "memory"}>
               <Suspense fallback={<LoadingRing className="page-loading" />}>
-                <MemoryPage focusRequest={memoryFocus} developerMode={settings?.developer_mode_enabled ?? false} onOpenSource={openHistorySource} />
+                <MemoryPage focusRequest={memoryFocus} developerMode={settings?.developer_mode_enabled ?? false}
+                  remindersEnabled={settings?.reminders_enabled !== false} onOpenSource={openHistorySource} />
               </Suspense>
             </WorkspaceView>
           )}
@@ -979,7 +1009,7 @@ function MainApp() {
             <WorkspaceView active={activeView === "skills"}>
               <Suspense fallback={<LoadingRing className="page-loading" />}>
                 <SkillsPage active={activeView === "skills"} onOpenCoding={() => switchView("coding")}
-                  onCodingAgentStatusChanged={rememberCodingAgentStatus} onOpenInternet={() => {
+                  onCodingAgentStatusChanged={rememberCodingAgentStatus} onRemindersChanged={applyReminderAvailability} onOpenInternet={() => {
                   setSettingsNavigationRequest({ section: "internet", id: Date.now() });
                   switchView("settings");
                 }} onOpenDeepSeek={() => {
@@ -987,6 +1017,9 @@ function MainApp() {
                   switchView("settings");
                 }} onOpenCodingApi={() => {
                   setSettingsNavigationRequest({ section: "api-keys", target: "coding", id: Date.now() });
+                  switchView("settings");
+                }} onOpenTavily={() => {
+                  setSettingsNavigationRequest({ section: "api-keys", target: "tavily", id: Date.now() });
                   switchView("settings");
                 }} />
               </Suspense>
@@ -1021,6 +1054,9 @@ function MainApp() {
                     void refreshReadiness();
                   }}
                   onShowVoicePreparation={voicePreparation.canShowNotice ? voicePreparation.showNotice : undefined}
+                  readiness={readiness}
+                  onVoicePreparationAction={voicePreparation.run}
+                  onRefreshReadiness={refreshReadiness}
                   qaStudioEnabled={qaStudioOpen}
                   onToggleQaStudioEnabled={handleToggleQaStudio}
                   onOpenQaStudio={() => void handleToggleQaStudio(true)}
@@ -1039,7 +1075,8 @@ function MainApp() {
           {changelogDialog && <ChangelogDialog open={changelogOpen} onClose={() => setChangelogDialog("closed")} />}
           {setupDialog && <FirstConversationSetup open={setupOpen} settings={settings} onSettingsChanged={setSettings} onClose={() => setSetupDialog("closed")} onStart={openChat} />}
         </Suspense>
-        <ReminderDelivery enabled={status?.backend === "ok"} />
+        <ReminderDelivery enabled={status?.backend === "ok" && settings !== null && settings.reminders_enabled !== false} systemNotifications={settings?.reminder_system_notifications_enabled}
+          snoozeMinutes={settings?.reminder_snooze_minutes} />
         <AppDialog open={confirmDiscardSettings} title="Есть несохранённые настройки" description="Город, словарь или новый API-ключ ещё не сохранены. Можно вернуться к настройкам или закрыть Iris без сохранения черновиков." onClose={() => setConfirmDiscardSettings(false)} variant="warning">
           <MaterialButton materialKey="settings.close.keep-drafts" className="secondary" onClick={() => { setConfirmDiscardSettings(false); switchView("settings"); }}>Вернуться к настройкам</MaterialButton>
           <MaterialButton materialKey="settings.close.discard-drafts" className="danger-button" onClick={() => { handleSettingsDraft(false); setConfirmDiscardSettings(false); handleAppClose(); }}>Закрыть без сохранения</MaterialButton>

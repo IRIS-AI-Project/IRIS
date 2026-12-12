@@ -23,7 +23,7 @@ def anyio_backend():
 
 
 def bridge(enabled=False):
-    return CodingBridge(SimpleNamespace(enabled=enabled, store=None,
+    return CodingBridge(SimpleNamespace(enabled=enabled, accepting=enabled, store=None,
         runtime_settings=SimpleNamespace(coding_auto_delegate=True)))
 
 

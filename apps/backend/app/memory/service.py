@@ -9,7 +9,8 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from threading import RLock
+from contextlib import contextmanager
+from threading import Condition, RLock
 from typing import Any, Literal
 
 from apps.backend.app.runtime.settings import RuntimeSettings
@@ -179,6 +180,9 @@ class MemoryService:
         self._vector_index = vector_index or NullVectorIndex()
         self._semantic_requested = semantic_enabled if semantic_requested is None else semantic_requested
         self._semantic_enabled = semantic_enabled and getattr(self._vector_index, "available", False)
+        self._semantic_paused = False
+        self._semantic_activity = Condition()
+        self._semantic_operations = 0
         self._semantic_limit = semantic_limit
         self._semantic_degraded_reason: str | None = None
         self._llm_extraction_enabled = llm_extraction_enabled
@@ -607,7 +611,33 @@ class MemoryService:
 
     @property
     def semantic_enabled(self) -> bool:
-        return self._semantic_enabled and self._semantic_degraded_reason is None
+        return self._semantic_enabled and not self._semantic_paused and self._semantic_degraded_reason is None
+
+    def set_semantic_paused(self, paused: bool) -> None:
+        with self._semantic_activity:
+            self._semantic_paused = paused
+
+    def release_semantic_model(self) -> None:
+        with self._semantic_activity:
+            self._semantic_activity.wait_for(lambda: self._semantic_operations == 0)
+        unload = getattr(getattr(self._vector_index, "embedding_provider", None), "unload", None)
+        if callable(unload):
+            unload()
+
+    @contextmanager
+    def _semantic_access(self):
+        with self._semantic_activity:
+            allowed = not self._semantic_paused
+            if allowed:
+                self._semantic_operations += 1
+        try:
+            yield allowed
+        finally:
+            if allowed:
+                with self._semantic_activity:
+                    self._semantic_operations -= 1
+                    if self._semantic_operations == 0:
+                        self._semantic_activity.notify_all()
 
     def capabilities(self) -> dict[str, object]:
         if not self._enabled or self._runtime.memory_mode == "off":
@@ -2304,31 +2334,41 @@ class MemoryService:
 
     def reindex(self) -> dict[str, object]:
         fts_indexed = self._store.reindex_memories()
-        if not self.semantic_enabled:
-            return {"indexed": fts_indexed, "fts_indexed": fts_indexed, "semantic_indexed": 0, "semantic_enabled": False}
-        try:
-            namespaces = ("memory", "topic_memory", "commitment_memory", "episode_summary")
-            for namespace in namespaces:
-                self._vector_index.rebuild_sync(namespace)
-            semantic_indexed = sum(len(self._store.semantic_index_items(namespace)) for namespace in namespaces)
-            self._semantic_degraded_reason = None
-            return {
-                "fts_indexed": fts_indexed,
-                "indexed": fts_indexed,
-                "semantic_indexed": semantic_indexed,
-                "semantic_enabled": True,
-            }
-        except Exception as exc:
-            self._degrade_semantic(exc)
-            return {"indexed": fts_indexed, "fts_indexed": fts_indexed, "semantic_indexed": 0, "semantic_enabled": False}
+        report: dict[str, object] = {
+            "indexed": fts_indexed,
+            "fts_indexed": fts_indexed,
+            "semantic_indexed": 0,
+            "semantic_enabled": False,
+        }
+        with self._semantic_access() as allowed:
+            if not allowed:
+                return report
+            if self.semantic_enabled:
+                try:
+                    namespaces = ("memory", "topic_memory", "commitment_memory", "episode_summary")
+                    for namespace in namespaces:
+                        self._vector_index.rebuild_sync(namespace)
+                    report["semantic_indexed"] = sum(
+                        len(self._store.semantic_index_items(namespace)) for namespace in namespaces
+                    )
+                    self._semantic_degraded_reason = None
+                    report["semantic_enabled"] = True
+                except Exception as exc:
+                    self._degrade_semantic(exc)
+            if self._semantic_degraded_reason:
+                report["semantic_error"] = self._semantic_degraded_reason
+        return report
 
     def clear(self, status: str | None = None) -> int:
-        deleted = self._store.clear_memories(status)
-        if self.semantic_enabled:
-            try:
-                self._vector_index.rebuild_sync("memory")
-            except Exception as exc:
-                self._degrade_semantic(exc)
+        with self._semantic_access() as allowed:
+            deleted = self._store.clear_memories(
+                status, defer_vector_cleanup=not allowed and self._semantic_enabled,
+            )
+            if allowed and self.semantic_enabled:
+                try:
+                    self._vector_index.rebuild_sync("memory")
+                except Exception as exc:
+                    self._degrade_semantic(exc)
         return deleted
 
     def reset_all(self) -> dict[str, int]:
@@ -2337,12 +2377,14 @@ class MemoryService:
         if callable(reset_storage):
             reset_storage()
             result["chroma_cleanup_pending"] = 1
-        elif self.semantic_enabled:
-            try:
-                for namespace in ("memory", "topic_memory", "commitment_memory", "episode_summary"):
-                    self._vector_index.rebuild_sync(namespace)
-            except Exception as exc:
-                self._degrade_semantic(exc)
+        else:
+            with self._semantic_access() as allowed:
+                if allowed and self.semantic_enabled:
+                    try:
+                        for namespace in ("memory", "topic_memory", "commitment_memory", "episode_summary"):
+                            self._vector_index.rebuild_sync(namespace)
+                    except Exception as exc:
+                        self._degrade_semantic(exc)
         return result
 
     def index_episode_summary(self, summary: dict[str, object] | None) -> None:
@@ -2668,6 +2710,10 @@ class MemoryService:
         self._store.enqueue_memory_index_job(str(memory["id"]))
 
     def sync_next_index_job(self) -> bool:
+        with self._semantic_access() as allowed:
+            return self._sync_next_index_job() if allowed else False
+
+    def _sync_next_index_job(self) -> bool:
         job = self._store.claim_memory_index_job()
         if job is None:
             return False
@@ -2687,10 +2733,14 @@ class MemoryService:
         return True
 
     def semantic_diagnostics(self) -> dict[str, object]:
+        with self._semantic_access() as allowed:
+            return self._semantic_diagnostics(include_index=allowed)
+
+    def _semantic_diagnostics(self, *, include_index: bool) -> dict[str, object]:
         namespaces: dict[str, object] = {}
         overall_missing: list[str] = []
         overall_stale: list[str] = []
-        snapshot_method = getattr(self._vector_index, "snapshot_sync", None)
+        snapshot_method = getattr(self._vector_index, "snapshot_sync", None) if include_index else None
         for namespace in ("memory", "topic_memory", "commitment_memory", "episode_summary"):
             source = dict(self._store.semantic_index_items(namespace))
             source_fingerprint = hashlib.sha256(
@@ -2815,14 +2865,18 @@ class MemoryService:
     def _semantic_namespace_scores(
         self, query: str, namespace: str, limit: int,
     ) -> dict[str, float]:
+        with self._semantic_access() as allowed:
+            return self._search_semantic_namespace(query, namespace, limit) if allowed and self.semantic_enabled else {}
+
+    def _search_semantic_namespace(
+        self, query: str, namespace: str, limit: int,
+    ) -> dict[str, float]:
         """Search one rebuildable namespace and bridge only truly missing rows.
 
         The previous implementation mistook the top-k result IDs for the full
         index inventory.  Once more than ``k`` items existed it re-embedded the
         entire SQLite source on every query, effectively bypassing Chroma.
         """
-        if not self.semantic_enabled:
-            return {}
         try:
             results = list(self._vector_index.search_sync(query, namespace, limit))
             snapshot_method = getattr(self._vector_index, "snapshot_sync", None)

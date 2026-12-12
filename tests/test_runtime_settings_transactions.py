@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from apps.backend.app.api.routes import settings as settings_route
 from apps.backend.app.runtime.settings import RuntimeSettings, RuntimeSettingsStore
@@ -68,6 +69,22 @@ def test_old_settings_keep_data_and_default_voice_preferences(tmp_path):
     loaded = RuntimeSettingsStore(path).load(RuntimeSettings())
     assert (loaded.voice_tts_style, loaded.voice_tts_expression_level) == ("auto", "natural")
     assert loaded.location_city == "Москва" and loaded.memory_incognito
+    assert (loaded.reminder_voice_enabled, loaded.reminder_system_notifications_enabled, loaded.reminder_snooze_minutes) == (True, True, 15)
+
+
+def test_reminder_preferences_survive_runtime_settings_reload(monkeypatch, tmp_path):
+    runtime = RuntimeSettings()
+    store = RuntimeSettingsStore(tmp_path / "settings.json")
+    request = _request(runtime, store, tmp_path)
+    monkeypatch.setattr(settings_route, "get_public_settings", lambda _request: {})
+    with pytest.raises(ValidationError):
+        RuntimeSettingsPatch(reminder_snooze_minutes=7)
+    asyncio.run(settings_route.patch_runtime_settings(RuntimeSettingsPatch(
+        reminder_voice_enabled=False, reminder_system_notifications_enabled=False, reminder_snooze_minutes=30,
+    ), request))
+    for settings in (runtime, store.load(RuntimeSettings())):
+        assert not settings.reminder_voice_enabled and not settings.reminder_system_notifications_enabled
+        assert settings.reminder_snooze_minutes == 30
 
 
 @pytest.mark.parametrize("category", ["science", "games"])

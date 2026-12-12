@@ -1,18 +1,17 @@
 .settings-search { padding: 8px 12px 14px; min-width: 0; }
 .settings-navigation > .settings-search { padding: 4px 6px 14px; }
 .settings-search .settings-search-field { width: 100%; min-width: 0; font-size: 13px; }
-.settings-search-results { display: grid; gap: 6px; min-width: 0; }
-.settings-search-result { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 5px; white-space: normal; }
-.settings-search-result small, .settings-search-empty { color: var(--color-text-muted); font-size: 12px; }
+.settings-search-result-label { display: grid; gap: 2px; min-width: 0; }
+.settings-search-result-label small, .settings-search-empty { color: var(--color-text-muted); font-size: 12px; }
 .settings-search-empty { padding: 10px; line-height: 1.6; }
 .settings-panel .settings-navigation { flex-direction: column; }
 .settings-panel .settings-nav-group-button > span { flex: 1; min-width: 0; white-space: normal; text-align: left; }
-.settings-panel .settings-nav-button { white-space: normal; text-align: left; line-height: 1.5; }
+.settings-panel .settings-nav-button,
+.settings-picker-dialog .settings-nav-button { white-space: normal; text-align: left; line-height: 1.5; }
 .settings-navigation-compact { display: none; }
 .settings-picker-button { width: 100%; display: flex; justify-content: space-between; gap: 12px; }
 .settings-picker-dialog .settings-search { padding-inline: 0; position: sticky; top: 0; }
 .settings-picker-dialog nav { display: grid; gap: 10px; }
-.settings-picker-dialog .settings-nav-button { width: 100%; text-align: left; }
 .settings-picker-dialog .settings-nav-children { display: grid; gap: 4px; }
 .settings-picker-group-title { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--color-text-soft); margin: 18px 0 8px; }
 .settings-panel .settings-heading { margin-bottom: 20px; }
@@ -48,6 +47,28 @@
 .settings-environment-refresh-row .settings-card-title-group { min-width: 0; }
 .settings-environment-refresh-row > button { flex-shrink: 0; }
 .settings-environment-refresh .settings-saved-note { margin: 0; }
+.settings-panel .game-mode-status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 12px 0; color: var(--color-text-muted); }
+.settings-panel .game-mode-status strong { color: var(--color-text); font-weight: 600; }
+.settings-panel .game-mode-status code,
+.settings-panel .game-mode-app-list code { overflow-wrap: anywhere; font-size: 12px; }
+.settings-panel .game-mode-status small { flex-basis: 100%; color: var(--color-text-muted); }
+.settings-panel .game-mode-manual { margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--color-border-subtle); }
+.settings-panel .game-mode-manual-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.settings-panel .game-mode-manual > .settings-saved-note { margin: 12px 0 0; }
+.settings-panel .game-mode-app-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 16px; }
+.settings-panel .game-mode-app-picker label { flex: 1 1 240px; min-width: 180px; }
+.settings-panel .game-mode-app-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 18px; }
+.settings-panel .game-mode-app-list { min-width: 0; }
+.settings-panel .game-mode-app-list h4 { margin: 0 0 8px; font-size: 13px; }
+.settings-panel .game-mode-app-list ul { display: grid; gap: 4px; max-height: 260px; overflow: auto; margin: 0; padding: 0; list-style: none; }
+.settings-panel .game-mode-app-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; padding: 8px 0; }
+.settings-panel .game-mode-app-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.settings-panel .game-mode-app-actions button { min-width: 0; }
+@media (max-width: 640px) {
+  .settings-panel .game-mode-app-lists { grid-template-columns: 1fr; }
+  .settings-panel .game-mode-app-list li { align-items: flex-start; flex-direction: column; }
+  .settings-panel .game-mode-app-actions { justify-content: flex-start; }
+}
 @media (max-width: 900px) {
   .workspace.workspace-settings .settings-panel > .settings-navigation { display: none !important; }
   .workspace.workspace-settings .settings-panel > .settings-navigation-compact { display: block !important; grid-column: 1; grid-row: 1; padding: 0 12px !important; }
@@ -59,6 +80,9 @@
   .settings-panel .conversation-profiles { grid-template-columns: 1fr; }
   .settings-panel .audio-device-refresh { display: flex !important; flex-direction: column !important; align-items: stretch !important; gap: 12px; }
   .settings-panel .audio-device-refresh > button { max-width: 100%; white-space: normal !important; }
+  .settings-panel .game-mode-app-lists { grid-template-columns: 1fr; }
+  .settings-panel .game-mode-app-list li { align-items: flex-start; flex-direction: column; }
+  .settings-panel .game-mode-app-actions { justify-content: flex-start; }
 }
 .avatar-quality-grid {
   display: grid;

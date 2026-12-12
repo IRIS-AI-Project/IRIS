@@ -28,6 +28,8 @@ export function TextEditorWindow() {
   const [editorId] = useState(() => crypto.randomUUID());
   const session = useRef<{ id: number; revision: number } | null>(null);
   const [revision, setRevision] = useState<number | null>(null);
+  const [connected, setConnected] = useState(true);
+  const retainDraft = useRef(false);
   const closing = useRef(false);
   const operation = useRef<AbortController | null>(null);
   const [working, setWorking] = useState(false);
@@ -69,6 +71,7 @@ export function TextEditorWindow() {
     void editorPresence(editorId, null).catch(() => undefined);
     try {
       await closeEditor(session.current?.id ?? null);
+      setRevision(null);
     } catch {
       closing.current = false;
       setError("Не удалось закрыть окно. Попробуйте ещё раз.");
@@ -136,15 +139,20 @@ export function TextEditorWindow() {
     if (closing.current) return;
     if (session.current?.id !== payload.id) {
       cancel();
-      show(EMPTY);
+      if (retainDraft.current) {
+        retainDraft.current = false;
+        show({ ...current.current, selection: null });
+      } else {
+        show(EMPTY);
+        setChange({ instruction: "", example: "" });
+        setMore(false);
+        setChanged(false);
+      }
       queuedChange.current = null;
-      setChange({ instruction: "", example: "" });
       setRetry(null);
       setNeedSource(false);
       setError("");
       setCloud(false);
-      setMore(false);
-      setChanged(false);
     }
     const maySend = session.current?.id === payload.id && cloud;
     session.current = { id: payload.id, revision: payload.revision };
@@ -173,10 +181,20 @@ export function TextEditorWindow() {
 
   const onNativeClose = useEffectEvent(() => { void close(); });
   const onSetting = useEffectEvent((setting: EditorAvailability) => {
-    if (!setting.enabled || (session.current && setting.revision !== session.current.revision)) void close();
+    setConnected(setting.enabled);
+    if (!setting.enabled || (session.current && setting.revision !== session.current.revision)) {
+      retainDraft.current = Boolean(current.current.draft);
+      void close();
+    }
   });
 
   useEffect(() => {
+    const subscription = listen<EditorAvailability>(EDITOR_SETTING_EVENT, ({ payload }) => onSetting(payload));
+    return () => { void subscription.then(unlisten => unlisten(), () => undefined); };
+  }, []);
+
+  useEffect(() => {
+    if (!connected) return;
     let disposed = false;
     let drain = Promise.resolve();
     function read() {
@@ -192,7 +210,6 @@ export function TextEditorWindow() {
     const subscriptions = [
       listen("text-editor-update", read),
       listen("text-editor-close-requested", onNativeClose),
-      listen<EditorAvailability>(EDITOR_SETTING_EVENT, ({ payload }) => onSetting(payload)),
     ];
     void Promise.all(subscriptions).then(read, () => { if (!disposed) onNativeClose(); });
     return () => {
@@ -200,11 +217,11 @@ export function TextEditorWindow() {
       operation.current?.abort();
       for (const subscription of subscriptions) void subscription.then(unlisten => unlisten(), () => undefined);
     };
-  }, []);
+  }, [connected]);
 
   const hasDraft = Boolean(doc.draft.trim());
   useEffect(() => {
-    if (revision === null) return;
+    if (!connected || revision === null) return;
     const controller = new AbortController();
     function publish() {
       if (closing.current) return;
@@ -216,7 +233,7 @@ export function TextEditorWindow() {
     publish();
     const timer = window.setInterval(publish, 20_000);
     return () => { window.clearInterval(timer); controller.abort(); };
-  }, [editorId, hasDraft, needSource, revision]);
+  }, [connected, editorId, hasDraft, needSource, revision]);
 
   useEffect(() => {
     if (!surface.current || prefersReducedMotion()) return;
@@ -235,6 +252,7 @@ export function TextEditorWindow() {
   }, [status]);
 
   useEffect(() => {
+    if (!connected) return;
     function invalidateReplacement() {
       const source = current.current;
       if (source.selection?.replaceable) show({ ...source, selection: { ...source.selection, replaceable: false } });
@@ -245,7 +263,7 @@ export function TextEditorWindow() {
     }
     window.addEventListener("blur", blur);
     return () => window.removeEventListener("blur", blur);
-  }, []);
+  }, [connected]);
 
   async function capture() {
     const active = session.current;

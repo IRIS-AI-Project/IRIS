@@ -74,6 +74,8 @@ def _resolve_audio_suffix(upload: UploadFile) -> str | None:
 class VoiceService:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self.game_mode_paused = False
+        self.tts_paused = False
         primary_provider = self._build_stt_provider(settings)
         fallback_name = str(getattr(settings, "voice_stt_fallback_provider", "") or "").strip().lower()
         if fallback_name and fallback_name != settings.voice_stt_provider:
@@ -119,6 +121,7 @@ class VoiceService:
         await self._stt_provider.preload()
 
     async def transcribe_path(self, path: Path, language: str):
+        self.require_voice()
         if isinstance(self._stt_provider, MockSTTProvider):
             result = await self._stt_provider.transcribe(path, language)
             return self._correct_transcript(result)
@@ -126,14 +129,18 @@ class VoiceService:
         return await self.transcribe_pcm16(audio, language)
 
     def start_live_stt(self):
+        if self.game_mode_paused:
+            return None
         factory = getattr(self._stt_provider, "start_live", None)
         if self._settings.voice_stt_process_while_speaking and callable(factory):
             return factory()
         return None
 
     async def transcribe_pcm16(self, audio: Pcm16Audio, language: str, *, live_stt=None):
+        self.require_voice()
         if self._settings.voice_input_diagnostic_audio:
             await asyncio.to_thread(self._save_diagnostic_audio, audio, {"language": language})
+            self.require_voice()
         result = (await live_stt.finish(audio, language) if live_stt is not None
                   else await self._stt_provider.transcribe_pcm16(audio, language))
         return self._correct_transcript(result)
@@ -168,6 +175,18 @@ class VoiceService:
 
     async def preload_tts(self) -> None:
         await self._tts_provider.preload()
+
+    def require_voice(self) -> None:
+        if self.game_mode_paused:
+            raise HTTPException(503, "Voice models are unloaded")
+
+    def require_tts(self) -> None:
+        if self.tts_paused:
+            raise HTTPException(503, "Speech synthesis is paused")
+
+    async def unload(self) -> None:
+        await self._stt_provider.unload()
+        await self._tts_provider.unload()
 
     async def close(self) -> None:
         stt_closer = getattr(self._stt_provider, "close", None)
@@ -402,12 +421,13 @@ class VoiceService:
         if provider_name == "mock":
             return MockTTSProvider()
         if provider_name == "teratts":
-            teratts = TeraTTSProvider(
+            return TeraTTSProvider(
                 model_id=settings.voice_teratts_model,
                 revision=settings.voice_teratts_revision,
                 model_path=settings.voice_teratts_model_directory,
                 cache_dir=settings.voice_teratts_cache_path,
                 voice=settings.voice_teratts_voice,
+                fixed_voice=True,
                 device=settings.voice_teratts_device,
                 threads=settings.voice_teratts_threads,
                 diffusion_model=settings.voice_teratts_diffusion_model,
@@ -423,5 +443,4 @@ class VoiceService:
                 highpass_cutoff_hz=settings.voice_tts_highpass_cutoff_hz,
                 pronunciation_dictionary_path=settings.voice_tts_pronunciation_dictionary,
             )
-            return teratts
         raise ValueError(f"Unsupported TTS provider: {provider_name}")

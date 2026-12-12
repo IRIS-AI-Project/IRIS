@@ -1,0 +1,11 @@
+.iris-sprite {
+  display: block;
+  width: 192px;
+  height: auto;
+  image-rendering: pixelated;
+  pointer-events: none;
+  user-select: none;
+}
+
+.iris-sprite[hidden] { display: none; }
+.desktop-avatar-surface > .iris-sprite { position: absolute; }

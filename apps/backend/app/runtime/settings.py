@@ -23,6 +23,45 @@ _STORE_LOCKS: dict[str, RLock] = {}
 QuickTextAction = Literal["fix", "simplify", "translate", "shorten", "format"]
 QUICK_TEXT_ACTIONS = get_args(QuickTextAction)
 DEFAULT_QUICK_TEXT_ACTIONS: tuple[QuickTextAction, ...] = ("fix", "simplify", "translate")
+ReminderSnoozeMinutes = Literal[5, 10, 15, 30, 60]
+ExternalSearchProvider = Literal["off", "free", "tavily"]
+GameModeProfile = Literal["voice", "all"]
+
+
+def normalize_game_mode_settings(value: object, defaults: dict[str, object] | None = None) -> dict[str, object]:
+    fallback = defaults or {"enabled": False, "profile": "voice", "always": [], "exceptions": []}
+    candidate = value if isinstance(value, dict) else {}
+
+    def applications(field_name: str) -> list[str]:
+        raw = candidate.get(field_name, fallback[field_name])
+        if not isinstance(raw, list):
+            return list(fallback[field_name])
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, str):
+                continue
+            basename = item.strip().replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if not basename.lower().endswith(".exe") or len(basename) > 260:
+                continue
+            if any(character in '<>:"|?*' or ord(character) < 32 for character in basename):
+                continue
+            key = basename.lower()
+            if key not in seen:
+                normalized.append(key)
+                seen.add(key)
+        return normalized
+
+    enabled = candidate.get("enabled", fallback["enabled"])
+    profile = candidate.get("profile", fallback["profile"])
+    if type(enabled) is not bool:
+        enabled = fallback["enabled"]
+    if profile not in ("voice", "all"):
+        profile = fallback["profile"]
+    exceptions = applications("exceptions")
+    excluded = set(exceptions)
+    always = [name for name in applications("always") if name not in excluded]
+    return {"enabled": enabled, "profile": profile, "always": always, "exceptions": exceptions}
 
 
 def _shared_store_lock(path: Path) -> RLock:
@@ -55,6 +94,10 @@ class RuntimeSettings:
     # not alter Iris, STT, TTS, or the user's conversation data.
     interface_locale: str = "ru"
     background_conversation_notifications_enabled: bool = True
+    reminders_enabled: bool = True
+    reminder_voice_enabled: bool = True
+    reminder_system_notifications_enabled: bool = True
+    reminder_snooze_minutes: ReminderSnoozeMinutes = 15
     developer_mode_enabled: bool = False
     personality: str = "default"
     speech_discouraged_words: list[str] = field(default_factory=list)
@@ -85,9 +128,9 @@ class RuntimeSettings:
     live_conversation_mood_recovery: str = "natural"
     live_conversation_recent_event_weight: str = "balanced"
     live_conversation_echo_mode: str = "auto"
-    # The desktop shell consumes this preference before it starts the Unity
-    # renderer.  It intentionally lives next to the overlay preferences so a
-    # backup restores the avatar exactly as the person left it.
+    # The desktop shell consumes this preference before it starts the avatar
+    # host. It intentionally lives next to the overlay preferences so a backup
+    # restores the avatar exactly as the person left it.
     avatar_placement: str = "desktop_overlay"
     # This controls the chat-hosted avatar only.  It must not reuse the
     # desktop-overlay flag: a hidden desktop popup must not make the avatar
@@ -97,8 +140,8 @@ class RuntimeSettings:
     avatar_desktop_quality: str = "medium"
     avatar_overlay_visible: bool = True
     avatar_overlay_always_on_top: bool = True
-    avatar_overlay_locked: bool = True
-    avatar_overlay_desktop_mode: str = "waist"
+    avatar_overlay_locked: bool = False
+    avatar_overlay_desktop_mode: str = "full_body"
     avatar_overlay_layouts: dict = field(default_factory=dict)
     avatar_overlay_subtitles_enabled: bool = True
     avatar_overlay_subtitle_position: str = "above"
@@ -127,11 +170,18 @@ class RuntimeSettings:
     web_search_provider: str = "deepseek"
     web_search_deepseek_migrated: bool = True
     web_search_free_only: bool = False
+    external_search_provider: ExternalSearchProvider = "off"
     text_editor_enabled: bool = False
     text_editor_revision: int = 0
     text_editor_quick_actions: list[QuickTextAction] = field(default_factory=lambda: list(DEFAULT_QUICK_TEXT_ACTIONS))
     fast_startup_enabled: bool = True
     voice_preparation_mode: VoicePreparationMode = "background"
+    game_mode: dict[str, object] = field(default_factory=lambda: {
+        "enabled": False,
+        "profile": "voice",
+        "always": [],
+        "exceptions": [],
+    })
 
 
 class RuntimeSettingsStore:
@@ -190,6 +240,8 @@ class RuntimeSettingsStore:
             # confirmation prompt in the conversation.  Treat persisted values as
             # the new guided policy so existing local users receive the intended
             # behaviour after upgrading.
+            persisted_game_mode = payload["settings"].get("game_mode", defaults_dict["game_mode"])
+            values["game_mode"] = normalize_game_mode_settings(persisted_game_mode, defaults_dict["game_mode"])
             if values.get("memory_mode") == "ask":
                 values["memory_mode"] = "balanced"
             # Voice is live-only since protocol v3. Keep the field readable for
@@ -198,6 +250,8 @@ class RuntimeSettingsStore:
             values["web_search_provider"] = "deepseek"
             values["web_search_deepseek_migrated"] = True
             values["web_search_free_only"] = False
+            if values.get("external_search_provider") not in get_args(ExternalSearchProvider):
+                values["external_search_provider"] = defaults.external_search_provider
             from apps.backend.app.voice.style import coerce_voice_style, coerce_voice_expression_level
             values["voice_tts_style"] = coerce_voice_style(values.get("voice_tts_style", defaults.voice_tts_style)).value
             values["voice_tts_expression_level"] = coerce_voice_expression_level(values.get("voice_tts_expression_level", defaults.voice_tts_expression_level)).value
@@ -205,6 +259,8 @@ class RuntimeSettingsStore:
                 values["interface_locale"] = defaults.interface_locale
             if values.get("voice_preparation_mode") not in (None, *get_args(VoicePreparationMode)):
                 values["voice_preparation_mode"] = defaults.voice_preparation_mode
+            if values.get("reminder_snooze_minutes") not in (None, *get_args(ReminderSnoozeMinutes)):
+                values["reminder_snooze_minutes"] = defaults.reminder_snooze_minutes
             if values.get("web_search_provider") not in {None, "deepseek", "free", "brave", "tavily", "serper"}:
                 values["web_search_provider"] = defaults.web_search_provider
             if values.get("avatar_placement") not in {None, "desktop_overlay", "in_app"}:
@@ -242,6 +298,7 @@ class RuntimeSettingsStore:
                     persisted_coding_model is not None
                     and loaded.coding_model != persisted_coding_model
                 )
+                or persisted_game_mode != loaded.game_mode
             ):
                 try:
                     self.save(loaded)

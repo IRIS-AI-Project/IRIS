@@ -150,30 +150,41 @@ export function QuickTextActions({ skill, voiceSession }: {
   }
 
   useEffect(() => {
-    if (!voiceSession) return;
+    if (!skill.enabled || !voiceSession) return;
     let active = true;
     queueMicrotask(() => { if (active) void readVoice(voiceSession.id); });
     return () => { active = false; };
-  }, [voiceSession]);
-
-  useEffect(() => () => {
-    request.current?.abort();
-    const id = session.current;
-    session.current = null;
-    if (id !== null) void closeEditor(id).catch(() => {});
-  }, []);
+  }, [skill.enabled, voiceSession]);
 
   useEffect(() => {
+    if (!skill.enabled) {
+      setView(current => current?.kind === "result"
+        ? { ...current, source: { ...current.source, replaceable: false } }
+        : null);
+      setHovered(null);
+      setFocused(null);
+      return;
+    }
+    return () => {
+      request.current?.abort();
+      const id = session.current;
+      session.current = null;
+      if (id !== null) void closeEditor(id).catch(() => {});
+    };
+  }, [skill.enabled, skill.revision]);
+
+  useEffect(() => {
+    if (!skill.enabled) return;
     const blur = () => setView(current => current?.kind === "result" && current.source.replaceable
       ? { ...current, source: { ...current.source, replaceable: false } } : current);
     window.addEventListener("blur", blur);
     return () => window.removeEventListener("blur", blur);
-  }, []);
+  }, [skill.enabled]);
 
   const hasResult = view?.kind === "result";
   const needsSource = view?.kind === "source";
   useEffect(() => {
-    if (!hasResult && !needsSource) return;
+    if (!skill.enabled || (!hasResult && !needsSource)) return;
     const controller = new AbortController();
     const publish = () => void editorPresence(editorId, { revision: skill.revision,
       has_draft: hasResult, pending_source: needsSource }, controller.signal).catch(() => {});
@@ -184,18 +195,18 @@ export function QuickTextActions({ skill, voiceSession }: {
       controller.abort();
       void editorPresence(editorId, null).catch(() => {});
     };
-  }, [editorId, hasResult, needsSource, skill.revision]);
+  }, [editorId, hasResult, needsSource, skill.enabled, skill.revision]);
 
   const phase = view?.kind;
   useLayoutEffect(() => {
-    if (!feedback.current || prefersReducedMotion()) return;
+    if (!skill.enabled || !feedback.current || prefersReducedMotion()) return;
     const motion = animate(feedback.current, { opacity: [.5, 1], y: [3, 0], duration: 150, ease: "outCubic" });
     return () => { motion.cancel(); };
-  }, [phase]);
+  }, [phase, skill.enabled]);
 
   async function deliver(result: Extract<View, { kind: "result" }>, replace: boolean) {
     const id = session.current;
-    if (id === null) return;
+    if (replace && id === null) return;
     const signal = begin(replace ? "Заменяю…" : "Копирую…", true);
     try {
       if (replace) await invoke("replace_editor_selection", { id, selectionId: result.source.id, text: result.text });
@@ -210,6 +221,7 @@ export function QuickTextActions({ skill, voiceSession }: {
     }
   }
 
+  if (!skill.enabled) return null;
   const working = phase === "working";
   function icon(label: string, child: ReactNode, action: () => void) {
     return <MaterialButton key={label} type="button" materialKey={`desktop.quick.${label}`} appearance="plain"

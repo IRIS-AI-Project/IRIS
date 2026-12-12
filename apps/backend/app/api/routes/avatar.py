@@ -99,6 +99,9 @@ async def avatar_presentation(payload: AvatarPresentationRequest, request: Reque
 async def avatar_test_speak(payload: AvatarTestSpeakRequest, request: Request) -> dict[str, str]:
     settings = request.app.state.settings
     runtime_settings = request.app.state.runtime_settings
+    require_tts = getattr(request.app.state.voice_service, "require_tts", None)
+    if callable(require_tts):
+        require_tts()
     voice = request.app.state.voice_service.resolve_tts_voice(
         runtime_settings.voice_language, runtime_settings.voice_tts_voice
     )

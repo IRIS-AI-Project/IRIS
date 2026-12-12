@@ -1,4 +1,5 @@
 from pydantic import BaseModel, Field
+from apps.backend.app.skills.text_editor import VoiceEditIntent
 
 
 class ChatRequest(BaseModel):
@@ -7,7 +8,12 @@ class ChatRequest(BaseModel):
     client_message_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
-class ChatResponse(BaseModel):
+class EditorHandoff(BaseModel):
+    editor_intent: VoiceEditIntent | None = None
+    editor_revision: int | None = None
+
+
+class ChatResponse(EditorHandoff):
     reply: str
     status: str = "completed"
     emotion: str = "neutral"

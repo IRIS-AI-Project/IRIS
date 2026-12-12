@@ -4,12 +4,12 @@
 
 ## Снимки интерфейса (`screens/`)
 
-Снимки сняты в окне `1135 × 760` логических px (WebView2 100%, тема графитовая) в отдельном профиле с подготовленными примерами разговоров, памяти и состояния:
+Снимки сняты в окне `1135 × 760` логических px (WebView2 100%, тема графитовая) в отдельном профиле с подготовленными примерами разговоров, памяти и состояния. Галерея включает снимки интерфейса из прежних сборок. Публичная сборка Iris 0.9.1 использует 2D-аватар.
 
 | Файл | Раздел |
 | :--- | :--- |
 | [overview.png](screens/overview.png) | Обзор |
-| [dialogue.png](screens/dialogue.png) | Диалог с Unity-аватаром и субтитрами ответа |
+| [dialogue.png](screens/dialogue.png) | Диалог с 3D-аватаром и субтитрами ответа в прежней сборке |
 | [chat-welcome.png](screens/chat-welcome.png) | Экран перед началом разговора |
 | [memory.png](screens/memory.png) | Память на SQLite и ChromaDB |
 | [opinions.png](screens/opinions.png) | Взгляды Iris |
@@ -20,7 +20,7 @@
 | [voice-settings.png](screens/voice-settings.png) | Настройки голоса |
 | [usage.png](screens/usage.png) | Расходы и запросы |
 | [search.png](screens/search.png) | Поиск Ctrl+K |
-| [game-mode.png](screens/game-mode.png) | Игровой режим |
+| [game-mode.png](screens/game-mode.png) | Игровой режим в прежней сборке |
 | [coding.png](screens/coding.png) | Coding Agent |
 
 ## Иллюстрации и анимации

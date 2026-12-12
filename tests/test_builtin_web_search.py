@@ -8,6 +8,7 @@ from openai import OpenAIError
 
 from apps.backend.app.agents.character.agent import CharacterAgent
 from apps.backend.app.context.manager import ContextManager
+from apps.backend.app.environment.search_service import SearchService
 from apps.backend.app.llm.base import ChatMessage, LLMProviderError
 from apps.backend.app.llm.providers import deepseek
 from apps.backend.app.llm.web_search import builtin_web, current_web_call, web_metadata
@@ -78,6 +79,19 @@ async def test_character_search_answers_in_one_request_without_local_pipeline(mo
     assert metadata["provider_payload"]["server_tool_calls"] == STEPS
     assert metadata["provider_payload"]["content"] == ANSWER
     assert metadata["citations"] and metadata["sources"]
+    assert not any(t.get("function", {}).get("name") == "web_search" for t in agent._skills.tools())
+
+
+@pytest.mark.anyio
+async def test_enabled_external_search_does_not_override_native_search_setting(monkeypatch):
+    fake = FakeClient([_completion('{"reply":"Отвечаю без поиска.","emotion":"neutral","intent":"question"}')])
+    monkeypatch.setattr(deepseek, "_shared_client", lambda *_: fake)
+    settings = RuntimeSettings(web_search_enabled=False, external_search_provider="tavily")
+    agent = CharacterAgent(deepseek.DeepSeekProvider(_settings()), History(), 12,
+        situational_coordinator=Environment(SearchService(skill_provider=lambda: settings.external_search_provider)),
+        runtime_settings=settings)
+    await agent.handle_user_message("s", "Поищи новости Nvidia", persist_reply=False)
+    assert not any(t.get("type") == "deepseek_web_search" for t in fake.completions.calls[0].get("tools", []))
     assert not any(t.get("function", {}).get("name") == "web_search" for t in agent._skills.tools())
 
 

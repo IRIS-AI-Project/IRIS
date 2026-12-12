@@ -7,7 +7,7 @@ import { useMaterialFeedback } from "../components/useMaterialFeedback";
 import { CustomSelect } from "../components/CustomSelect";
 
 import { useEffect, useRef, useState } from "react";
-import { isDesktopApp } from "../desktop";
+import { isDesktopApp, isUnityAvatarBuild } from "../desktop";
 import { getDesktopAvatarMonitors, type DesktopMonitor } from "../desktop-avatar";
 import { IconInterfaceSparkles as Sparkles, IconInterfaceRefresh as RefreshCw } from "../CustomIcons";
 
@@ -137,7 +137,9 @@ export function AvatarControls({
     refresh(); window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
-  const enabled = Boolean(avatarStatus?.enabled);
+  const unityAvatarBuild = isUnityAvatarBuild();
+  const showUnityDiagnostics = diagnostics && unityAvatarBuild;
+  const enabled = unityAvatarBuild ? Boolean(avatarStatus?.enabled) : isDesktopApp();
   const client = avatarStatus?.clients[0];
   const engine = avatarStatus?.emotion_engine;
 
@@ -210,9 +212,8 @@ export function AvatarControls({
     try {
       const nextSettings = await updateRuntimeSettings({ avatar_placement: nextPlacement });
       onSettingsChanged(nextSettings);
-      // The app-level effect owns the native transition. Keeping a single
-      // caller avoids two concurrent Unity launches when this state update
-      // re-renders the app.
+      // The app-level effect owns the native transition and avoids duplicate
+      // host starts when this state update re-renders the app.
       notify.success("Настройки", nextPlacement === "in_app"
         ? "Режим сохранён. Аватар появится внутри Iris на экране диалога."
         : "Режим сохранён. Аватар снова будет отдельным оверлеем на рабочем столе.");
@@ -235,13 +236,39 @@ export function AvatarControls({
           </div>
           <div className="settings-card-header-actions">
             <span className={`settings-status-pill${enabled ? " is-active" : ""}`}>
-              {enabled ? `${avatarStatus?.client_count ?? 0} подключено` : "Интеграция отключена"}
+              {unityAvatarBuild
+                ? (enabled ? `${avatarStatus?.client_count ?? 0} подключено` : "Интеграция отключена")
+                : "2D"}
             </span>
             <MaterialButton materialKey={"App.button-41"} className="icon-button" onClick={() => void onRefresh()} disabled={busy} aria-label="Обновить статус аватара" title="Обновить статус аватара">
               <RefreshCw size={15} />
             </MaterialButton>
           </div>
         </div>
+
+        <fieldset className="avatar-placement avatar-render-mode" disabled>
+          <legend>Вид аватара</legend>
+          <div className="avatar-placement-grid">
+            <AvatarOptionCard
+              materialKey="avatar.render_mode.2d"
+              name="avatar-render-mode"
+              label="2D"
+              description="Живой аватар из готовых кадров."
+              checked={!unityAvatarBuild}
+              disabled
+              onChange={() => undefined}
+            />
+            <AvatarOptionCard
+              materialKey="avatar.render_mode.3d"
+              name="avatar-render-mode"
+              label="3D"
+              description={unityAvatarBuild ? "Отдельный профиль 3D-сборки." : "Временно недоступно"}
+              checked={unityAvatarBuild}
+              disabled
+              onChange={() => undefined}
+            />
+          </div>
+        </fieldset>
 
         <fieldset className="avatar-placement" disabled={busy}>
           <legend>Где показывать аватар</legend>
@@ -287,16 +314,18 @@ export function AvatarControls({
                 name="desktop-avatar-mode"
                 label="По пояс"
                 description="Над панелью задач. Перемещение только по горизонтали."
-                checked={(overlay?.desktop_mode ?? "waist") === "waist"}
+                checked={(overlay?.desktop_mode ?? "full_body") === "waist"}
                 disabled={!enabled || busy}
                 onChange={() => void updateOverlay({ desktop_mode: "waist" })}
               />
               <AvatarOptionCard
                 materialKey="avatar.desktop_mode.full_body"
                 name="desktop-avatar-mode"
-                label="В полный рост"
-                description="Свободное перемещение по рабочему столу."
-                checked={overlay?.desktop_mode === "full_body"}
+                label={unityAvatarBuild ? "В полный рост" : "Целиком"}
+                description={unityAvatarBuild
+                  ? "Свободное перемещение по рабочему столу."
+                  : "Показывать Iris целиком."}
+                checked={(overlay?.desktop_mode ?? "full_body") === "full_body"}
                 disabled={!enabled || busy}
                 onChange={() => void updateOverlay({ desktop_mode: "full_body" })}
               />
@@ -306,9 +335,9 @@ export function AvatarControls({
           <div className="settings-card-grid avatar-overlay-selects">
             <label htmlFor="desktop-avatar-monitor">
               Монитор
-              <CustomSelect id="desktop-avatar-monitor" value={overlay?.layouts?.[overlay.desktop_mode ?? "waist"]?.monitor ?? overlay?.monitor ?? "primary"}
+              <CustomSelect id="desktop-avatar-monitor" value={overlay?.layouts?.[overlay.desktop_mode ?? "full_body"]?.monitor ?? overlay?.monitor ?? "primary"}
                 disabled={!enabled || busy || monitors.length === 0} onChange={event => {
-                  const mode = overlay?.desktop_mode ?? "waist";
+                  const mode = overlay?.desktop_mode ?? "full_body";
                   const current = overlay?.layouts?.[mode];
                   const display = monitors.find(m => m.id === event.target.value) ?? monitors.find(m => m.primary);
                   void updateOverlay({ layouts: { [mode]: { monitor: event.target.value, x_ratio: current?.x_ratio ?? 0.8, y_ratio: current?.y_ratio ?? 1,
@@ -335,9 +364,11 @@ export function AvatarControls({
               onChange={(checked) => void updateOverlay({ always_on_top: checked })}
             />
             <SettingsSwitch
-              checked={overlay?.locked ?? true}
-              label="Закрепить положение и размер"
-              description="Наведите на Iris и снимите замок, чтобы переместить её или изменить размер угловым маркером. Положение и размер каждого вида сохраняются отдельно."
+              checked={overlay?.locked ?? false}
+              label={unityAvatarBuild ? "Закрепить положение и размер" : "Закрепить положение"}
+              description={unityAvatarBuild
+                ? "Наведите на Iris и снимите замок, чтобы переместить её или изменить размер угловым маркером. Положение и размер каждого вида сохраняются отдельно."
+                : "Снимите замок, чтобы переместить Iris. Положение сохраняется отдельно для каждого кадрирования."}
               disabled={!enabled || busy}
               onChange={(checked) => void updateOverlay({ locked: checked })}
             />
@@ -352,7 +383,7 @@ export function AvatarControls({
         </div>
       )}
 
-      <div className="settings-card avatar-quality-card" hidden={diagnostics}>
+      <div className="settings-card avatar-quality-card" hidden={diagnostics || !unityAvatarBuild}>
         <div className="settings-card-header">
           <div className="settings-card-title-group">
             <h3 className="settings-card-title">Качество изображения</h3>
@@ -377,7 +408,7 @@ export function AvatarControls({
         </div>
       </div>
 
-      <div hidden={!diagnostics || !developerMode} className="settings-card avatar-qa-studio-callout">
+      <div hidden={!showUnityDiagnostics || !developerMode} className="settings-card avatar-qa-studio-callout">
         <div>
           <strong style={{ display: "flex", alignItems: "center", gap: 6, color: "#fff", fontSize: "13.5px" }}>
             <Sparkles size={15} style={{ color: "#a78bfa" }} />
@@ -398,7 +429,7 @@ export function AvatarControls({
         </MaterialButton>
       </div>
 
-      <Disclosure materialKey="avatar.technical" label="Технические данные" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!diagnostics} className="settings-technical-details">
+      <Disclosure materialKey="avatar.technical" label="Технические данные" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!showUnityDiagnostics} className="settings-technical-details">
         <div className="avatar-summary-grid">
           <InfoRow label="Клиент" value={client?.client_name ?? "не подключён"} />
           <InfoRow label="Состояние" value={client?.state ?? "Отключён"} />
@@ -415,7 +446,7 @@ export function AvatarControls({
         </div>
       </Disclosure>
 
-      <Disclosure materialKey="avatar.test" label="Тест эмоций и жестов" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!diagnostics || !developerMode} className="settings-technical-details">
+      <Disclosure materialKey="avatar.test" label="Тест эмоций и жестов" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!showUnityDiagnostics || !developerMode} className="settings-technical-details">
         <div className={`avatar-test-grid${!developerMode ? " dev-locked-field" : ""}`} style={{ marginTop: 14 }}>
         <label>
           Тестовая фраза

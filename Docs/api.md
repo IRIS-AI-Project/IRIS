@@ -124,9 +124,13 @@ snapshot Hugging Face; отсутствие SPDX-лицензии передаё
 
 | Маршрут | Назначение |
 | :--- | :--- |
+| `GET /skills` | Доступность поиска DeepSeek, параметры `external_web_search`, состояние напоминаний и редактора, ревизия и быстрые действия редактора |
+| `PATCH /skills/external-web-search` | Сохраняет `provider` (`off`, `free`, `tavily`). Возвращает выбранный провайдер и признак `tavily_configured` |
+| `PATCH /skills/reminders` | Сохраняет `enabled` и обновляет жизненный цикл напоминаний |
+| `PATCH /skills/text-editor` | Сохраняет `enabled` и/или `quick_actions`. Переключение меняет ревизию редактора |
 | `GET /reminders?due_only=true` | Ожидающие доставки сроки; без фильтра — список напоминаний |
 | `POST /reminders` | `title`, будущий `due_at` ISO 8601 с поясом, необязательный `timezone_label` |
-| `PATCH /reminders/{id}` | Новый срок и/или `status`: `open`, `completed`, `cancelled` |
+| `PATCH /reminders/{id}` | Обновление `title`, `due_at` или `status` (`open`, `completed`, `cancelled`). Необязательный `delivery_token` защищает от изменений по устаревшей карточке |
 | `POST /reminders/{id}/ack` | Подтверждение показа для точного `delivery_token`; старый токен не подтверждает перенесённый срок |
 | `POST /voice/preview` | Фиксированная локальная TTS-проба; аудио удаляется после передачи |
 | `POST /documents` | Multipart: активный `session_id`, уникальный `upload_id`, один `file` |
@@ -145,6 +149,11 @@ snapshot Hugging Face; отсутствие SPDX-лицензии передаё
 смещением для подтверждения пользователю. Повтор того же исходного запроса
 возвращает прежний срок; отменённый или выполненный запрос не создаёт запись
 заново. Изменение срока или состояния меняет `delivery_token`.
+У выключенного навыка запрос на ожидающие доставки сроки возвращает пустой
+список, обычное чтение сохраняется, а создание, изменение и подтверждение
+доставки возвращают `409`. В настольном приложении `/chat` и `/chat/live`
+могут вернуть `status: "editor"`, `editor_intent` и `editor_revision`
+для передачи запроса в редактор.
 
 Документы ограничены 10 МБ. `POST /documents` загружает файл в DeepSeek `POST /files`:
 PDF, Word, PowerPoint и изображения с `purpose=rich_layout_recognition`,

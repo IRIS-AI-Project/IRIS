@@ -68,6 +68,10 @@ class AudioAnalyzerService {
     }
   }
 
+  get canSample(): boolean {
+    return this.analyser !== null && this.audioContext?.state === "running";
+  }
+
   /**
    * Samples the current frequency spectrum and returns smoothed band values.
    */

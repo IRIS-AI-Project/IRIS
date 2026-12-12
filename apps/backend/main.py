@@ -16,7 +16,7 @@ from typing import Any, Literal
 os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 os.environ.setdefault("KMP_BLOCKTIME", "0")
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -50,6 +50,7 @@ from apps.backend.app.avatar.service import AvatarService
 from apps.backend.app.avatar.emotion_engine import EmotionEngine
 from apps.backend.app.avatar.schemas import OverlayPayload, RenderQualityPayload
 from apps.backend.app.runtime.settings import RuntimeSettings, RuntimeSettingsStore
+from apps.backend.app.runtime.game_mode import GameModeController, GameModeTarget, GameProfile
 from apps.backend.app.model_manager.service import ModelManager
 from apps.backend.app.model_manager.location import model_root
 from apps.backend.app.storage.backups import BackupService
@@ -158,6 +159,12 @@ async def _supervise_worker(
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings)
+    safe_mode = os.getenv("NEUROASIST_SAFE_MODE") == "1"
+    initial_game_profile = None
+    if settings.desktop_auth_token and not safe_mode:
+        desktop_profile = os.getenv("NEUROASIST_INITIAL_GAME_PROFILE")
+        if desktop_profile in ("tts", "voice", "all"):
+            initial_game_profile = desktop_profile
     # Torch and local voice models are intentionally not touched while the
     # ASGI application graph is being built. The startup voice policy starts
     # preparation in the lifespan, alongside storage initialization.
@@ -205,7 +212,6 @@ def create_app() -> FastAPI:
     from apps.backend.app.llm.deepseek_files import DeepSeekFiles
     document_service = DocumentService(DeepSeekFiles(settings))
     from apps.backend.app.reminders import ReminderService, reminder_voice_reply
-    reminder_service = ReminderService(timeline_store, event_bus.publish) if timeline_store is not None else None
     runtime_defaults = RuntimeSettings(
         voice_language=settings.voice_default_language,
         voice_tts_voice=settings.voice_tts_default_voice,
@@ -215,6 +221,13 @@ def create_app() -> FastAPI:
     )
     runtime_settings_store = RuntimeSettingsStore(settings.app_data_path / "settings.json")
     runtime_settings = runtime_settings_store.load(runtime_defaults)
+    initial_game_profile: GameProfile | None = None
+    if settings.desktop_auth_token and os.getenv("NEUROASIST_SAFE_MODE") != "1":
+        desktop_profile = os.getenv("NEUROASIST_INITIAL_GAME_PROFILE")
+        if desktop_profile in ("tts", "voice", "all"):
+            initial_game_profile = desktop_profile
+    reminder_service = (ReminderService(timeline_store, event_bus.publish, enabled=runtime_settings.reminders_enabled)
+                        if timeline_store is not None else None)
     text_editor = TextEditor(runtime_settings, (lambda: DeepSeekProvider(settings)) if settings.llm_api_key else None)
     voice_latency_journal = VoiceLatencyJournal(
         settings.app_data_path / "logs" / "voice-latency.jsonl" if settings.voice_latency_persist else None,
@@ -228,7 +241,7 @@ def create_app() -> FastAPI:
             conversation_usage.record_activity(event_id)
 
     situational_coordinator = SituationalCoordinator(search_service=SearchService(
-        runtime_settings=runtime_settings,
+        skill_provider=lambda: runtime_settings.external_search_provider,
         credentials={"deepseek": settings.llm_api_key, **{p: getattr(settings, f"{p}_api_key", None) for p in ("brave", "tavily", "serper")}},
         deepseek_base_url=settings.deepseek_base_url,
         budget_path=settings.app_data_path / "search-budget.sqlite3",
@@ -245,7 +258,7 @@ def create_app() -> FastAPI:
         runtime_settings_store.path,
         settings.backup_retention_days,
     )
-    semantic_mode_enabled = settings.semantic_retrieval_enabled and settings.semantic_retrieval_eval_passed and os.getenv("NEUROASIST_SAFE_MODE") != "1"
+    semantic_mode_enabled = settings.semantic_retrieval_enabled and settings.semantic_retrieval_eval_passed and not safe_mode
     if settings.semantic_vector_backend == "chroma":
         installed_data_dir = (settings.app_data_path / "data").resolve()
         if settings.database_path.parent.resolve() == installed_data_dir:
@@ -265,13 +278,16 @@ def create_app() -> FastAPI:
     if timeline_store is not None and semantic_mode_enabled and settings.semantic_embedding_provider in {"hash", "e5"}:
         try:
             embedding_provider = (
-                LocalE5EmbeddingProvider(settings.semantic_e5_model_directory, settings.semantic_e5_revision)
+                LocalE5EmbeddingProvider(
+                    settings.semantic_e5_model_directory, settings.semantic_e5_revision, preload=initial_game_profile != "all",
+                )
                 if settings.semantic_embedding_provider == "e5"
                 else HashEmbeddingProvider(settings.semantic_embedding_model_id, settings.semantic_embedding_dimension)
             )
-        except Exception:
-            # Semantic retrieval is an optional cache. FTS remains available
-            # when a local model is absent or cannot be loaded.
+        except Exception as exc:
+            # A missing optional model is a normal keyword-only configuration.
+            if not isinstance(exc, FileNotFoundError):
+                semantic_init_error = f"{type(exc).__name__}: {exc}"[:300]
             semantic_mode_enabled = False
             embedding_provider = None
         try:
@@ -306,6 +322,8 @@ def create_app() -> FastAPI:
         auto_min_confidence=settings.memory_auto_min_confidence,
         auto_min_importance=settings.memory_auto_min_importance,
     ) if timeline_store is not None else None
+    if memory_service is not None and initial_game_profile == "all":
+        memory_service.set_semantic_paused(True)
     context_manager = ContextManager(timeline_store, settings.context_max_tokens, settings.context_recent_turns, memory_service) if timeline_store is not None and settings.context_manager_enabled else None
     summary_worker = SummaryWorker(timeline_store, memory_service.index_episode_summary if memory_service is not None else None) if timeline_store is not None else None
     semantic_sync_worker = SemanticSyncWorker(memory_service) if memory_service is not None else None
@@ -573,6 +591,7 @@ def create_app() -> FastAPI:
                 opinion_store=opinion_store,
                 avatar_service=avatar_service,
                 reminder_service=reminder_service,
+                editor_connection=text_editor.connection if settings.desktop_auth_token else None,
                 document_service=document_service,
             )
             source_message = (
@@ -724,6 +743,7 @@ def create_app() -> FastAPI:
             opinion_store=opinion_store,
             avatar_service=avatar_service,
             reminder_service=reminder_service,
+            editor_connection=text_editor.connection if settings.desktop_auth_token else None,
             document_service=document_service,
         )
         utterance_id = uuid.uuid4().hex
@@ -784,7 +804,7 @@ def create_app() -> FastAPI:
                     connection.latency_trace.finish("superseded")
                 return
             if result.text_edit is not None:
-                if text_editor.enabled and text_editor.revision == editor_revision:
+                if text_editor.connection.matches(editor_revision):
                     await connection.send({
                         "type": "text_editor.intent",
                         "editor_intent": result.text_edit.model_dump(),
@@ -1138,13 +1158,19 @@ def create_app() -> FastAPI:
         index_repair = memory_service.reindex()
         events.append((
             "memory.index_reconciled",
-            "info" if index_repair.get("semantic_enabled") else "warning",
-            "Rebuildable memory index reconciled with SQLite",
+            "info",
+            "Memory search index reconciled with SQLite",
             index_repair,
         ))
+        if index_repair.get("semantic_error"):
+            events.append((
+                "memory.semantic_index_unavailable",
+                "warning",
+                "Semantic memory index unavailable; keyword search remains available",
+                index_repair,
+            ))
         return events
 
-    safe_mode = os.getenv("NEUROASIST_SAFE_MODE") == "1"
     preload_stt_enabled = settings.voice_preload_stt_model and not safe_mode
     preload_tts_enabled = settings.voice_preload_tts_model and settings.voice_tts_enabled and not safe_mode
     readiness: dict[str, Any] = {
@@ -1167,10 +1193,14 @@ def create_app() -> FastAPI:
             errors = readiness["errors"]
             if error not in errors:
                 errors.append(error)
+        refresh_voice_readiness()
+
+    def refresh_voice_readiness() -> None:
         readiness["live_ready"] = (
-            readiness["text_chat"] == "ready"
+            not voice_input_session_manager.game_mode_paused
+            and readiness["text_chat"] == "ready"
             and readiness["stt"] == "ready"
-            and readiness["tts"] == "ready"
+            and (readiness["tts"] == "ready" or voice_service.tts_paused)
             and readiness["vad"] in {"ready", "fallback"}
         )
         if readiness["text_chat"] == "failed":
@@ -1264,7 +1294,7 @@ def create_app() -> FastAPI:
     prepared_tts_voice: str | None = None
 
     def voice_reply_ready(voice: str) -> bool:
-        return readiness["tts"] == "ready" and voice == prepared_tts_voice
+        return tts_models_available() and readiness["tts"] == "ready" and voice == prepared_tts_voice
 
     app.state.voice_reply_ready = voice_reply_ready
 
@@ -1344,6 +1374,7 @@ def create_app() -> FastAPI:
         return False
 
     async def preload_turn_detector() -> bool:
+        nonlocal turn_detector
         clear_readiness_error("smart_turn")
         try:
             from apps.backend.app.model_manager.service import require_managed_model
@@ -1352,6 +1383,7 @@ def create_app() -> FastAPI:
                 SmartTurnDetector,
                 model_manager.path_for("smart-turn-v3.2"),
             )
+            turn_detector = detector
             voice_input_session_manager.set_turn_detector(detector)
             if conversation_service is not None:
                 conversation_service.bind_turn_detector(detector)
@@ -1402,6 +1434,135 @@ def create_app() -> FastAPI:
         on_change=lambda: event_bus.publish("voice.preparation_changed", "info", "Voice preparation updated", {}),
     )
     app.state.voice_preparation = voice_preparation
+    manual_voice_cycle = False
+    manual_voice_hold = False
+    voice_unload_task: asyncio.Task[None] | None = None
+    voice_released = False
+    tts_released = False
+    semantic_released = False
+
+    def manual_voice_ready() -> bool:
+        return not manual_voice_cycle or voice_preparation.phase == "ready"
+
+    def voice_models_available() -> bool:
+        return not voice_input_session_manager.game_mode_paused and manual_voice_ready()
+
+    def tts_models_available() -> bool:
+        return not voice_session_manager.game_mode_paused and manual_voice_ready()
+
+    app.state.voice_models_available = voice_models_available
+    app.state.tts_models_available = tts_models_available
+    voice_input_session_manager.models_available = voice_models_available
+    voice_session_manager.models_available = tts_models_available
+    speech_orchestrator.models_available = tts_models_available
+
+    async def release_stt_and_vad() -> None:
+        nonlocal turn_detector
+        await voice_input_session_manager.drain_vad()
+        voice_input_session_manager.set_vad_provider(vad_provider)
+        detector = turn_detector
+        turn_detector = SmartTurnDetector(None)
+        voice_input_session_manager.set_turn_detector(turn_detector)
+        if conversation_service is not None:
+            conversation_service.bind_turn_detector(turn_detector)
+        await detector.unload()
+        await voice_service.stt_provider.unload()
+
+    async def release_voice_models() -> None:
+        try:
+            await release_stt_and_vad()
+            await voice_service.tts_provider.unload()
+        except Exception as exc:
+            logger.exception("Could not unload voice models")
+            voice_preparation.finish_unload(f"Выгрузка голосовых моделей: {exc}")
+        else:
+            logger.info("Released voice resources: STT, TTS, VAD and Smart Turn")
+            voice_preparation.finish_unload()
+
+    def set_game_voice_gates(*, voice_paused: bool, tts_paused: bool) -> None:
+        voice_service.game_mode_paused = voice_paused
+        voice_service.tts_paused = tts_paused
+        voice_input_session_manager.game_mode_paused = voice_paused
+        voice_session_manager.set_game_mode_paused(tts_paused)
+        avatar_service.game_mode_paused = tts_paused
+        refresh_voice_readiness()
+
+    def mark_game_mode_target(profile: GameProfile | None) -> None:
+        set_game_voice_gates(
+            voice_paused=voice_input_session_manager.game_mode_paused or profile in ("voice", "all"),
+            tts_paused=voice_session_manager.game_mode_paused or profile is not None,
+        )
+        if profile == "all" and memory_service is not None:
+            memory_service.set_semantic_paused(True)
+        event_bus.publish("game_mode.changed", "info", "Game mode target changed", {"profile": profile})
+
+    async def apply_game_mode(profile: GameProfile | None) -> None:
+        nonlocal prepared_tts_voice, voice_released, tts_released, semantic_released
+        if voice_unload_task is not None:
+            await asyncio.shield(voice_unload_task)
+        pause_voice = profile in ("voice", "all")
+        pause_tts = profile is not None
+        # A manual unload is still in effect after an automatic game ends.
+        if not manual_voice_hold:
+            unload_voice = pause_voice and not voice_released
+            unload_tts = pause_tts and not tts_released
+            if unload_voice or unload_tts:
+                unloaded_steps = {"stt", "vad", "smart_turn"} if unload_voice else set()
+                if unload_tts:
+                    unloaded_steps.add("tts")
+                preparation_pause = asyncio.create_task(voice_preparation.suspend(unloaded_steps=unloaded_steps))
+                try:
+                    drains = []
+                    if unload_voice:
+                        drains.append(voice_input_session_manager.close())
+                    if unload_tts:
+                        drains.extend((voice_session_manager.pause_audio(), speech_orchestrator.close()))
+                    await asyncio.gather(*drains)
+                    if unload_tts:
+                        await avatar_service.stop(session_id="default")
+                        preview_lock = getattr(app.state, "voice_preview_lock", None)
+                        if preview_lock is not None:
+                            async with preview_lock:
+                                pass
+                finally:
+                    await preparation_pause
+            if unload_tts:
+                prepared_tts_voice = None
+                clear_readiness_error("tts")
+                update_readiness("tts", "deferred" if "tts" in voice_steps else "disabled")
+                await voice_service.tts_provider.unload()
+                tts_released = True
+            if unload_voice:
+                for component in ("stt", "vad", "smart_turn"):
+                    clear_readiness_error(component)
+                update_readiness("stt", "deferred" if "stt" in voice_steps else "disabled")
+                update_readiness("vad", "deferred")
+                await release_stt_and_vad()
+                voice_released = True
+        if profile == "all" and memory_service is not None and not semantic_released:
+            await asyncio.to_thread(memory_service.release_semantic_model)
+            semantic_released = True
+        if game_mode.target != profile:
+            return
+        if profile != "all" and memory_service is not None:
+            memory_service.set_semantic_paused(False)
+            semantic_released = False
+        set_game_voice_gates(voice_paused=pause_voice, tts_paused=pause_tts)
+        if not pause_voice and not manual_voice_hold:
+            if voice_released and settings.voice_vad_provider != "silero":
+                update_readiness("vad", "ready")
+            voice_released = False
+            await voice_preparation.resume(skipped_steps={"tts"} if pause_tts else ())
+        if not pause_tts:
+            tts_released = False
+        event_bus.publish("game_mode.changed", "info", "Game mode resources updated", {"profile": profile})
+
+    game_mode = GameModeController(apply_game_mode, mark_game_mode_target)
+    app.state.game_mode = game_mode
+
+    def game_mode_owns_voice() -> bool:
+        return game_mode.transitioning or game_mode.target is not None or game_mode.applied is not None
+
     previous_voice = selected_voice()
 
     def sync_voice_preparation() -> None:
@@ -1409,7 +1570,7 @@ def create_app() -> FastAPI:
         voice = selected_voice()
         voice_changed = voice != previous_voice
         previous_voice = voice
-        if voice_changed and preload_tts_enabled:
+        if voice_changed and "tts" in voice_steps:
             clear_readiness_error("tts")
             update_readiness("tts", "deferred")
         voice_preparation.preferences_changed(voice_changed=voice_changed)
@@ -1421,6 +1582,9 @@ def create_app() -> FastAPI:
         nonlocal summary_worker_task, semantic_sync_worker_task, memory_extraction_worker_task, reflection_worker_task
         nonlocal conversation_usage_task
 
+        if initial_game_profile is not None:
+            game_mode.request(initial_game_profile)
+            await game_mode.wait()
         voice_preparation.preferences_changed()
         try:
             if timeline_store is not None and settings.database_path.exists():
@@ -1567,6 +1731,9 @@ def create_app() -> FastAPI:
                     )
         # Input sessions may still own endpoint/STT callbacks that call into
         # conversation and voice services. Drain them before those dependencies.
+        await game_mode.wait()
+        if voice_unload_task is not None:
+            await asyncio.shield(voice_unload_task)
         await voice_input_session_manager.close()
         if conversation_service is not None:
             await conversation_service.close()
@@ -1607,16 +1774,15 @@ def create_app() -> FastAPI:
                 voice_task.cancel()
                 await asyncio.gather(voice_task, return_exceptions=True)
             raise
-        reminder_task = asyncio.create_task(reminder_service.run()) if reminder_service is not None else None
+        text_editor.connection.start()
+        if reminder_service is not None:
+            reminder_service.connection.start()
         try:
             yield
         finally:
-            if reminder_task is not None:
-                reminder_task.cancel()
-                try:
-                    await reminder_task
-                except asyncio.CancelledError:
-                    pass
+            await text_editor.connection.close()
+            if reminder_service is not None:
+                await reminder_service.connection.close()
             await shutdown()
 
     app.router.lifespan_context = lifespan
@@ -1633,26 +1799,97 @@ def create_app() -> FastAPI:
             "stt": readiness["stt"],
             "tts": readiness["tts"],
             "vad": readiness["vad"],
-            "live_ready": readiness["live_ready"],
+            "live_ready": readiness["live_ready"] and voice_models_available(),
+            "game_mode_voice_paused": voice_input_session_manager.game_mode_paused,
+            "tts_paused": voice_session_manager.game_mode_paused,
+            "game_mode_profile": game_mode.target or game_mode.applied,
+            "game_mode_transitioning": game_mode.transitioning,
             "errors": list(readiness["errors"]),
             "api_key_configured": bool(settings.llm_api_key),
             "fast_startup_enabled": voice_preparation.fast_startup,
-            "voice_preparation": voice_preparation.snapshot(),
+            "voice_preparation": voice_preparation_snapshot(),
         }
         if include_models:
             snapshot["models"] = await asyncio.to_thread(model_manager.states)
         return snapshot
 
+    @app.put("/internal/game-mode")
+    async def set_game_mode(payload: GameModeTarget) -> dict[str, bool | str | None]:
+        if not settings.desktop_auth_token:
+            raise HTTPException(403, "Game mode is managed by the desktop shell")
+        return game_mode.request(None if safe_mode else payload.profile)
+
     @app.post("/voice/preparation/{action}")
     async def control_voice_preparation(action: VoicePreparationAction) -> dict[str, object]:
+        nonlocal manual_voice_hold
+        if action == "start" and manual_voice_hold and voice_preparation.phase in {"unloaded", "failed"}:
+            if game_mode_owns_voice():
+                raise HTTPException(409, "Дождитесь выхода из игрового режима")
+            manual_voice_hold = False
         voice_preparation.command(action)
-        return voice_preparation.snapshot()
+        return voice_preparation_snapshot()
+
+    def voice_preparation_snapshot() -> dict[str, object]:
+        snapshot = voice_preparation.snapshot()
+        if snapshot["phase"] == "failed" and readiness["errors"]:
+            details = [error for error in readiness["errors"]
+                       if error.startswith(("torch:", "stt:", "tts:", "vad:", "smart_turn:"))]
+            if details:
+                snapshot["error"] = "\n".join(details)
+        return snapshot
+
+    @app.post("/voice/unload")
+    async def unload_voice_models() -> dict[str, object]:
+        nonlocal manual_voice_cycle, manual_voice_hold, voice_unload_task, prepared_tts_voice
+        if game_mode_owns_voice():
+            raise HTTPException(409, "Голосовыми моделями управляет игровой режим")
+        phase = voice_preparation.phase
+        if phase == "unloaded":
+            return voice_preparation_snapshot()
+        preview_lock = getattr(app.state, "voice_preview_lock", None)
+        if (phase in {"disabled", "loading", "stopping", "unloading"}
+                or voice_input_session_manager.busy or voice_session_manager.busy
+                or speech_orchestrator.busy or (preview_lock is not None and preview_lock.locked())):
+            raise HTTPException(409, "Остановите голос и дождитесь завершения текущей операции")
+
+        # Close all model entry points before the first await. The HTTP client
+        # can disconnect without interrupting an in-progress native release.
+        manual_voice_cycle = True
+        manual_voice_hold = True
+        prepared_tts_voice = None
+        restore_steps = {"stt": preload_stt}
+        if settings.voice_tts_enabled:
+            restore_steps["tts"] = preload_tts
+        for component in ("stt", "tts", "vad", "smart_turn"):
+            clear_readiness_error(component)
+        update_readiness("stt", "deferred")
+        if settings.voice_tts_enabled:
+            update_readiness("tts", "deferred")
+        if settings.voice_vad_provider == "silero":
+            update_readiness("vad", "deferred")
+        voice_preparation.begin_unload(restore_steps=restore_steps)
+        voice_unload_task = asyncio.create_task(release_voice_models(), name="voice:unload")
+        await asyncio.shield(voice_unload_task)
+        snapshot = voice_preparation_snapshot()
+        if snapshot["phase"] == "failed":
+            raise HTTPException(503, str(snapshot["error"]))
+        return snapshot
 
     app.state.settings = settings
     app.state.history = history
     app.state.timeline_store = timeline_store
+    reminder_audio: tuple[str, str] | None = None
+
+    async def stop_reminder_voice() -> None:
+        nonlocal reminder_audio
+        if reminder_audio is not None:
+            session_id, utterance_id = reminder_audio
+            reminder_audio = None
+            await voice_session_manager.cancel(session_id, utterance_id)
+
     async def speak_due_reminder(identifier: str, token: str) -> None:
-        if reminder_service is None or not settings.voice_tts_enabled:
+        nonlocal reminder_audio
+        if reminder_service is None or not settings.voice_tts_enabled or not runtime_settings.reminder_voice_enabled:
             return
         session_id = await asyncio.to_thread(reminder_service.store.active_session_id)
         if not session_id or not voice_session_manager.connected(session_id):
@@ -1672,28 +1909,39 @@ def create_app() -> FastAPI:
         if item is None:
             return
         language = runtime_settings.voice_language
-        reply = await reminder_voice_reply(DeepSeekProvider(settings), item["title"], language)
         voice = voice_service.resolve_tts_voice(language, runtime_settings.voice_tts_voice)
+        if not voice_reply_ready(voice):
+            return
+        reply = await reminder_voice_reply(DeepSeekProvider(settings) if settings.llm_api_key else None, item["title"], language)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            if voice_input_session_manager.current_connection(session_id) is not connection:
+            if (not runtime_settings.reminder_voice_enabled or not voice_reply_ready(voice)
+                    or voice_input_session_manager.current_connection(session_id) is not connection):
                 return
             if (voice_input_session_manager.ready_for_reminder(session_id)
                     and not voice_session_manager.active_utterance_id(session_id)):
-                if await current_reminder() is None:
+                latest = await current_reminder()
+                if latest is None:
                     return
+                if latest["title"] != item["title"]:
+                    reply = await reminder_voice_reply(None, latest["title"], language)
                 if (voice_input_session_manager.current_connection(session_id) is connection
-                        and voice_input_session_manager.ready_for_reminder(session_id)
-                        and voice_session_manager.enqueue_reply(
-                            session_id=session_id, reply=reply, language=language, voice=voice,
-                            style_override=app.state.voice_tts_style, playback_rate=runtime_settings.voice_playback_rate,
-                            only_if_idle=True,
-                        )):
-                    return
+                        and runtime_settings.reminder_voice_enabled and voice_reply_ready(voice)
+                        and voice_input_session_manager.ready_for_reminder(session_id)):
+                    utterance_id = voice_session_manager.enqueue_reply(
+                        session_id=session_id, reply=reply, language=language, voice=voice,
+                        style_override=app.state.voice_tts_style, playback_rate=runtime_settings.voice_playback_rate,
+                        only_if_idle=True,
+                    )
+                    if utterance_id is not None:
+                        reminder_audio = (session_id, utterance_id)
+                        return
             await asyncio.sleep(0.25)
 
     app.state.reminder_service = reminder_service
     app.state.speak_due_reminder = speak_due_reminder
+    app.state.stop_reminder_voice = stop_reminder_voice
+    app.state.reminders_settings_lock = asyncio.Lock()
     app.state.document_service = document_service
     app.state.turn_coordinator = turn_coordinator
     app.state.context_manager = context_manager

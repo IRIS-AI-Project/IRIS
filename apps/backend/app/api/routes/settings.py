@@ -3,6 +3,7 @@ from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException, Request, status
 
+from apps.backend.app.runtime.settings import normalize_game_mode_settings
 from apps.backend.app.schemas.settings import (
     PublicSettingsResponse,
     PronunciationsPatch,
@@ -78,8 +79,13 @@ def get_public_settings(request: Request) -> PublicSettingsResponse:
         personality=runtime_settings.personality,
         fast_startup_enabled=runtime_settings.fast_startup_enabled,
         voice_preparation_mode=runtime_settings.voice_preparation_mode,
+        game_mode=runtime_settings.game_mode,
         interface_locale=runtime_settings.interface_locale,
         background_conversation_notifications_enabled=runtime_settings.background_conversation_notifications_enabled,
+        reminders_enabled=runtime_settings.reminders_enabled,
+        reminder_voice_enabled=runtime_settings.reminder_voice_enabled,
+        reminder_system_notifications_enabled=runtime_settings.reminder_system_notifications_enabled,
+        reminder_snooze_minutes=runtime_settings.reminder_snooze_minutes,
         developer_mode_enabled=runtime_settings.developer_mode_enabled,
         voice_language=runtime_settings.voice_language,
         voice_microphone_profile=runtime_settings.voice_microphone_profile,
@@ -182,6 +188,17 @@ async def patch_runtime_settings(
 
     if payload.background_conversation_notifications_enabled is not None:
         runtime_settings.background_conversation_notifications_enabled = payload.background_conversation_notifications_enabled
+    if payload.reminder_voice_enabled is not None:
+        runtime_settings.reminder_voice_enabled = payload.reminder_voice_enabled
+    if payload.reminder_system_notifications_enabled is not None:
+        runtime_settings.reminder_system_notifications_enabled = payload.reminder_system_notifications_enabled
+    if payload.reminder_snooze_minutes is not None:
+        runtime_settings.reminder_snooze_minutes = payload.reminder_snooze_minutes
+    if payload.game_mode is not None:
+        runtime_settings.game_mode = normalize_game_mode_settings(
+            payload.game_mode.model_dump(mode="python"),
+            runtime_settings.game_mode,
+        )
 
     if payload.developer_mode_enabled is not None:
         runtime_settings.developer_mode_enabled = bool(payload.developer_mode_enabled)

@@ -751,7 +751,7 @@ export function JournalPage({
             )}
           </span>
           <span className="history-item-minimal-meta">
-            {item.message_count} {item.message_count === 1 ? "сообщение" : "сообщений"}
+            <span data-i18n-skip>{formatMessageCount(item.message_count)}</span>
             {item.last_activity_at && !isCurrent ? ` · ${formatTime(item.last_activity_at)}` : ""}
             {isCurrent ? " · сейчас" : ""}
             {Boolean(item.token_estimate && item.token_estimate > 0) && (

@@ -26,6 +26,19 @@ from tests.test_conversation_skills import answer, command, response
 from tests.test_search_recovery import History, ReplayLLM
 
 
+class FakeDocumentFiles:
+    def __init__(self):
+        self.uploads = []
+        self.deleted = []
+
+    async def upload(self, name, data, purpose):
+        self.uploads.append((name, data, purpose))
+        return f"file-product-test-{len(self.uploads)}"
+
+    async def delete(self, identifier):
+        self.deleted.append(identifier)
+
+
 @pytest.fixture
 def product_app(tmp_path):
     store = TimelineStore(tmp_path / "test.sqlite3"); store.init_db()
@@ -33,7 +46,10 @@ def product_app(tmp_path):
     app.state.timeline_store = store
     app.state.settings = SimpleNamespace(episodes_enabled=True)
     app.state.runtime_settings = SimpleNamespace(developer_mode_enabled=False, voice_language="ru", voice_tts_voice="ru_f1")
-    app.state.document_service = DocumentService()
+    document_files = FakeDocumentFiles()
+    app.state.document_service = DocumentService(document_files)
+    app.state.document_test_files = document_files
+    app.state.event_bus = SimpleNamespace(publish=lambda *args: None)
     app.state.context_manager = ContextManager(store)
     app.state.reminder_service = ReminderService(store)
     app.state.voice_service = SimpleNamespace(tts_provider=MockTTSProvider(), resolve_tts_voice=lambda *args: "ru_f1", next_tts_path=lambda _: tmp_path / "preview.wav")
@@ -42,18 +58,27 @@ def product_app(tmp_path):
     return app, store
 
 
-def test_upload_cancel_sources_and_other_session_isolation(product_app):
+def test_document_upload_cancel_delete_and_remote_source_contract(product_app):
     app, _ = product_app
+    remote_files = app.state.document_test_files
     with TestClient(app) as client:
         identifier = "11111111-1111-1111-1111-111111111111"
-        result = client.post("/documents", data={"session_id": "s", "upload_id": identifier}, files={"file": ("notes.md", "Цена: 350 рублей".encode())})
+        content = "Цена: 350 рублей".encode()
+        result = client.post("/documents", data={"session_id": "s", "upload_id": identifier}, files={"file": ("notes.md", content)})
         assert result.status_code == 200, result.text
-        assert client.get(f"/documents/{identifier}/sources/D1?session_id=s").json()["text"] == "Цена: 350 рублей"
+        assert result.json()["provider"] == "deepseek" and result.json()["whole_file"] is True
+        assert result.json()["fragment_count"] == 0
+        assert "file-product-test-1" not in result.text
+        assert remote_files.uploads == [("notes.md", content, "user_data")]
+        assert client.get("/documents/current?session_id=other").json()["document"] is None
+        assert client.get(f"/documents/{identifier}/sources/D1?session_id=s").status_code == 404
         assert client.get(f"/documents/{identifier}/sources/D1?session_id=other").status_code == 404
         assert client.delete(f"/documents/{identifier}?session_id=s").status_code == 200
+        assert remote_files.deleted == ["file-product-test-1"]
         assert client.get("/documents/current?session_id=s").json()["document"] is None
         retry = client.post("/documents", data={"session_id": "s", "upload_id": identifier}, files={"file": ("notes.md", b"A cancelled operation")})
         assert retry.status_code == 422
+        assert len(remote_files.uploads) == 1
 
 
 def test_reminders_api_validates_timezone_and_ignores_stale_delivery_ack(product_app):
@@ -64,8 +89,12 @@ def test_reminders_api_validates_timezone_and_ignores_stale_delivery_ack(product
         result = client.post("/reminders", json={"title": "Тест", "due_at": future})
         assert result.status_code == 200, result.text
         item = result.json()
+        renamed = client.patch(f"/reminders/{item['id']}", json={"title": "Проверить сборку", "delivery_token": item["delivery_token"]}).json()
+        assert renamed["title"] == "Проверить сборку" and renamed["due_at"] == item["due_at"]
+        assert renamed["delivery_token"] != item["delivery_token"]
+        assert client.patch(f"/reminders/{item['id']}", json={"title": "  "}).status_code == 422
         updated = client.patch(f"/reminders/{item['id']}", json={"due_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat()}).json()
-        assert updated["delivery_token"] != item["delivery_token"]
+        assert updated["delivery_token"] != renamed["delivery_token"]
         assert not client.post(f"/reminders/{item['id']}/ack", json={"delivery_token": item["delivery_token"]}).json()["acknowledged"]
         assert client.patch(f"/reminders/{item['id']}", json={"status": "cancelled"}).status_code == 200
         assert client.get("/reminders?due_only=true").json()["items"] == []
@@ -148,12 +177,64 @@ def test_reminder_is_created_through_the_conversation_skill(product_app, live):
         if live:
             return "".join([part async for part in agent.stream_user_message("s", text, source_message=source, persist_reply=False)])
         return (await agent.handle_user_message("s", text, source_message=source, persist_reply=False))["reply"]
-    assert "сохранено" in asyncio.run(execute())
+    assert "Напомню завтра в 19:00: Проверить сборку." == asyncio.run(execute())
+    assert len(llm.calls) == 1
     assert len(app.state.reminder_service.list()) == 1
     tomorrow = (datetime.now(UTC).astimezone() + timedelta(days=1)).replace(hour=19, minute=0, second=0, microsecond=0)
     assert datetime.fromisoformat(app.state.reminder_service.list()[0]["due_at"]) == tomorrow
     assert agent.last_skill_metadata["name"] == "create_reminder"
     assert all("[[skill" not in row["title"] for row in app.state.reminder_service.list())
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["text", "voice-stream"])
+def test_colloquial_correction_survives_a_time_question(product_app, live):
+    app, store = product_app
+    service = app.state.reminder_service
+    service.now = lambda: datetime(2026, 12, 2, 8, tzinfo=UTC)
+    llm = ReplayLLM([command({"name": "create_reminder", "arguments": {"title": "Выпить магний"}}, live)])
+    agent = CharacterAgent(llm, TimelineHistoryAdapter(store), 12, reminder_service=service)
+
+    async def turn(text):
+        source, _ = store.append_message(role="user", content=text, input_mode="voice", session_id="s")
+        if live:
+            return "".join([part async for part in agent.stream_user_message("s", text, source_message=source, persist_reply=True)])
+        return (await agent.handle_user_message("s", text, source_message=source, persist_reply=True))["reply"]
+
+    async def exercise():
+        original = "А, ну там типа, можешь пожалуйста поставить, не знаю, напоминание мне выпить магний? Ой, нет, не магний, Мизил, блять, я не знаю."
+        assert "Когда тебе напомнить?" in await turn(original)
+        assert service.list() == []
+        assert "Выпить Мизил" in await turn("Давай завтра в 19:00 мск")
+        saved, = service.list()
+        assert saved["title"] == "Выпить Мизил"
+        assert saved["due_at"] == "2026-12-03T16:00:00+00:00"
+        assert len(llm.calls) == 1
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["text", "voice-stream"])
+def test_clear_reminder_after_addressing_iris_is_saved_before_confirmation(product_app, live):
+    app, store = product_app
+    service = app.state.reminder_service
+    now = datetime(2026, 12, 2, 12, 51, tzinfo=UTC)
+    service.now = lambda: now
+    llm = ReplayLLM([])
+    agent = CharacterAgent(llm, TimelineHistoryAdapter(store), 12, reminder_service=service)
+    text = "это не тебе ирис можешь пожалуйста поставить напоминание ирис получается ну наверное через час сходить в магазин"
+    source, _ = store.append_message(role="user", content=text, input_mode="voice" if live else "text", session_id="s")
+
+    async def turn():
+        if live:
+            return "".join([part async for part in agent.stream_user_message("s", text, source_message=source, persist_reply=True)])
+        return (await agent.handle_user_message("s", text, source_message=source, persist_reply=True))["reply"]
+
+    assert asyncio.run(turn()) == "Напомню через час: Сходить в магазин."
+    saved, = service.list()
+    assert saved["title"] == "Сходить в магазин"
+    assert datetime.fromisoformat(saved["due_at"]) == now + timedelta(hours=1)
+    assert service.for_request("turn:" + source.id)["id"] == saved["id"]
+    assert not llm.calls
 
 
 def test_reminder_needs_time_and_clarification_retains_user_intent(product_app):
@@ -194,7 +275,7 @@ def test_missing_time_cannot_be_followed_by_a_false_saved_confirmation(product_a
             return "".join([part async for part in agent.stream_user_message("s", text, source_message=source, persist_reply=False)])
         return (await agent.handle_user_message("s", text, source_message=source, persist_reply=False))["reply"]
     result = asyncio.run(execute())
-    assert "Во сколько" in result and "не создано" in result
+    assert "Во сколько" in result
     assert "19:00" not in result
     assert not app.state.reminder_service.list()
 
@@ -295,20 +376,20 @@ def test_followup_reminders_and_alarm_use_the_saved_deadline(product_app, live):
         return (await agent.handle_user_message("s", text, source_message=source, persist_reply=False))["reply"]
 
     async def exercise():
-        assert "сохранено" in await turn(original)
+        assert "Напомню через 15 минут" in await turn(original)
         first, = service.list()
         assert datetime.fromisoformat(first["due_at"]) == now + timedelta(minutes=15)
         change = "не лучше можешь пожалуйста изменить это напоминание чтобы оно было в тридцать минут"
         source, _ = store.append_message(role="user", content=change, input_mode="voice", session_id="s")
-        assert "перенесено" in await turn(change, source)
+        assert "Перенесла" in await turn(change, source)
         updated, = service.list()
         assert updated["id"] == first["id"]
         assert updated["delivery_token"] != first["delivery_token"]
         assert datetime.fromisoformat(updated["due_at"]) == now + timedelta(minutes=30)
-        assert "перенесено" in await turn(change, source)
+        assert "Перенесла" in await turn(change, source)
         assert service.get(first["id"])["delivery_token"] == updated["delivery_token"]
-        assert "сохранено" in await turn("а можешь еще поставить будильник через две минуты")
-        assert "сохранено" in await turn("слушай можешь поставить еще раз напоминание через две минуты")
+        assert "Будильник сработает через 2 минуты" in await turn("а можешь еще поставить будильник через две минуты")
+        assert "напомню через 2 минуты" in await turn("слушай можешь поставить еще раз напоминание через две минуты")
         items = service.list()
         assert len(items) == 3
         assert {item["title"] for item in items[:2]} == {"Будильник", "Напоминание"}

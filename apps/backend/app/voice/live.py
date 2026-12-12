@@ -79,12 +79,17 @@ class UtteranceContext:
     voice: str = ""
     started_at: float = field(default_factory=time.perf_counter)
     tracks_end_of_speech: bool = False
+    uses_voice_models: bool = True
     avatar_segment_texts: dict[int, str] = field(default_factory=dict)
     owner_is_current: Callable[[], bool] | None = None
     latency_trace: VoiceLatencyTrace | None = None
     playback_owner: str | None = None
     playback_recorded: bool = False
     playback_muted: bool | None = None
+    audio_paused: bool = False
+    audio_task: asyncio.Task | None = None
+    avatar_start_task: asyncio.Task | None = None
+    notification: bool = False
 
 
 @dataclass
@@ -122,6 +127,7 @@ class VoiceSessionManager:
         character_state_service=None,
     ) -> None:
         self._tts_provider = tts_provider
+        self.game_mode_paused = False
         self._queue_size = queue_size
         self._tts_timeout = tts_timeout
         self._retry_count = retry_count
@@ -148,6 +154,8 @@ class VoiceSessionManager:
         self._connection_events: dict[str, asyncio.Event] = {}
         self._active: dict[str, UtteranceContext] = {}
         self._playback_pending: dict[str, UtteranceContext] = {}
+        self.models_available = lambda: True
+        self._known_reply_tasks: set[asyncio.Task] = set()
         self._avatar_playback: dict[str, UtteranceContext] = {}
         self._latency_contexts: dict[str, UtteranceContext] = {}
         self._avatar_service = avatar_service
@@ -313,6 +321,34 @@ class VoiceSessionManager:
             context.latency_trace.finish("disconnected")
         self._latency_contexts.clear()
 
+    def set_game_mode_paused(self, paused: bool) -> None:
+        self.game_mode_paused = paused
+        if paused:
+            for context in (*self._active.values(), *self._playback_pending.values()):
+                context.audio_paused = True
+
+    async def pause_audio(self) -> None:
+        # The same socket carries typed replies. Keep text generation and its
+        # ownership intact while discarding speech for already accepted turns.
+        contexts = {context.utterance_id: context for context in (*self._active.values(), *self._playback_pending.values())}
+        tasks = set()
+        for context in contexts.values():
+            context.audio_paused = True
+            for task in (context.audio_task, context.avatar_start_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    tasks.add(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for context in contexts.values():
+            if context.notification:
+                await self.cancel(context.session_id, context.utterance_id)
+            if context.latency_trace is not None:
+                context.latency_trace.finish("game_mode")
+                self._latency_contexts.pop(context.utterance_id, None)
+        self._playback_pending.clear()
+        self._avatar_playback.clear()
+
     async def avatar_playback_segment_started(self, utterance_id: str, sequence: int) -> None:
         """Forward the renderer's real audio boundary to the browser subtitles."""
         context = self._avatar_playback.get(utterance_id)
@@ -420,6 +456,9 @@ class VoiceSessionManager:
             if context.latency_trace is not None:
                 context.latency_trace.finish("completed")
             self._latency_contexts.pop(context.utterance_id, None)
+            self._avatar_playback.pop(context.utterance_id, None)
+            if self._playback_pending.get(session_id) is context:
+                self._playback_pending.pop(session_id, None)
 
     def _record_playback_started(self, context: UtteranceContext, owner: str) -> None:
         if (
@@ -442,6 +481,13 @@ class VoiceSessionManager:
             origin="server_vad_estimate",
             muted=context.playback_muted,
         )
+
+    @property
+    def busy(self) -> bool:
+        return (any(ctx.uses_voice_models and ctx.task is not None and not ctx.task.done()
+                    for ctx in self._active.values())
+                or any(not task.done() for task in self._known_reply_tasks)
+                or bool(self._playback_pending or self._avatar_playback))
 
     def active_utterance_id(self, session_id: str) -> str | None:
         context = self._active.get(session_id) or self._playback_pending.get(session_id)
@@ -481,6 +527,7 @@ class VoiceSessionManager:
         await self.cancel(session_id)
         if owner_is_current is not None and not owner_is_current():
             raise asyncio.CancelledError
+        speak = speak and self.models_available()
         self._playback_pending.pop(session_id, None)
         self._avatar_playback = {
             active_utterance_id: active_context
@@ -497,8 +544,10 @@ class VoiceSessionManager:
             voice=voice,
             started_at=pipeline_started_at or time.perf_counter(),
             tracks_end_of_speech=pipeline_started_at is not None,
+            uses_voice_models=speak,
             owner_is_current=owner_is_current,
             latency_trace=current_voice_trace(),
+            audio_paused=self.game_mode_paused,
         )
         if context.latency_trace is not None:
             context.latency_trace.bind(utterance_id)
@@ -539,7 +588,8 @@ class VoiceSessionManager:
         exactly the events used for an ordinary streamed DeepSeek reply.
         """
         text = reply.strip()
-        if not text or not self.connected(session_id) or (only_if_idle and self.active_utterance_id(session_id)):
+        if (self.game_mode_paused or not self.models_available() or not text or not self.connected(session_id)
+                or (only_if_idle and self.active_utterance_id(session_id))):
             return None
         self._avatar_playback = {
             active_utterance_id: active_context
@@ -563,6 +613,7 @@ class VoiceSessionManager:
             base_pace=self._pace_for_style(style_override),
             playback_rate=max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, float(playback_rate))),
             voice=voice,
+            notification=True,
         )
         if only_if_idle:
             self._active[session_id] = context
@@ -580,6 +631,8 @@ class VoiceSessionManager:
             ),
             name=f"voice-{utterance_id}",
         )
+        self._known_reply_tasks.add(context.task)
+        context.task.add_done_callback(self._known_reply_tasks.discard)
         return utterance_id
 
     async def cancel(self, session_id: str, utterance_id: str | None = None, notify: bool = True) -> None:
@@ -635,10 +688,11 @@ class VoiceSessionManager:
                     return
             else:
                 await self.cancel(context.session_id)
-            if not self.connected(context.session_id):
+            if self.game_mode_paused or context.audio_paused or not self.connected(context.session_id):
                 return
             self._active[context.session_id] = context
             worker = asyncio.create_task(self._tts_worker(context, queue, language, voice))
+            context.audio_task = worker
 
             await self._send(context, "voice.utterance.started")
             normalized_intent = Intent(intent).value
@@ -799,8 +853,10 @@ class VoiceSessionManager:
         speak: bool = True,
     ) -> None:
         started = time.perf_counter()
+        speak = speak and not context.audio_paused and not self.game_mode_paused
         queue: asyncio.Queue[SpeechSegment | None] = asyncio.Queue(self._queue_size)
         worker = asyncio.create_task(self._tts_worker(context, queue, language, voice)) if speak else None
+        context.audio_task = worker
         reply_parts: list[str] = []
         streaming_profile = self._live_streaming_profile_for_voice(voice) if speak else None
         chunker = self._make_live_chunker(streaming_profile)
@@ -826,7 +882,11 @@ class VoiceSessionManager:
                 return
             task = avatar_start_task
             avatar_start_task = None
-            await task
+            try:
+                await task
+            except asyncio.CancelledError:
+                if not context.audio_paused or asyncio.current_task().cancelling():
+                    raise
 
         async def apply_directive(directive: AvatarDirective) -> None:
             nonlocal directive_sent, latest_applied_directive, active_emotion, active_emotion_intensity, pending_voice_directive
@@ -869,7 +929,7 @@ class VoiceSessionManager:
             if self._avatar_service is not None:
                 if not self._is_active(context):
                     raise asyncio.CancelledError
-                if speak:
+                if speak and not context.audio_paused:
                     await self._avatar_service.stream_metadata(
                         session_id=context.session_id,
                         utterance_id=context.utterance_id,
@@ -904,7 +964,7 @@ class VoiceSessionManager:
 
         async def enqueue_spoken_segment(raw_segment: str) -> None:
             nonlocal pending_voice_directive, speech_sequence
-            if worker is None:
+            if worker is None or context.audio_paused:
                 return
             segment_text = normalizer.normalize(raw_segment)
             if not segment_text:
@@ -944,12 +1004,11 @@ class VoiceSessionManager:
                 )
             pending_voice_directive = None
             speech_sequence += 1
-            await self._enqueue_tts_segment(
-                queue,
-                worker,
-                segment,
-                streaming_profile=streaming_profile,
-            )
+            try:
+                await self._enqueue_tts_segment(queue, worker, segment, streaming_profile=streaming_profile)
+            except asyncio.CancelledError:
+                if not context.audio_paused or asyncio.current_task().cancelling():
+                    raise
 
         async def consume_spoken(parts: list[str]) -> None:
             nonlocal pending_voice_directive
@@ -980,9 +1039,9 @@ class VoiceSessionManager:
                         await enqueue_spoken_segment(raw_segment)
 
         try:
-            await self._send(context, "voice.utterance.started", audio_enabled=speak)
+            await self._send(context, "voice.utterance.started", audio_enabled=speak and not context.audio_paused)
             intent = agent.classify_intent(transcript)
-            if self._avatar_service is not None and speak:
+            if self._avatar_service is not None and speak and not context.audio_paused:
                 if not self._is_active(context):
                     raise asyncio.CancelledError
                 # Avatar startup is independent of LLM preparation. Keep the
@@ -997,6 +1056,7 @@ class VoiceSessionManager:
                     ),
                     name=f"avatar-stream-start-{context.utterance_id}",
                 )
+                context.avatar_start_task = avatar_start_task
             async def clarification():
                 yield "Это мне?" if language.startswith("ru") else "Was that for me?"
 
@@ -1033,7 +1093,7 @@ class VoiceSessionManager:
                         if chunker.emitted
                         else self._first_idle_flush_seconds
                     )
-                done, _ = await asyncio.wait({pending}, timeout=idle_timeout if speak else None)
+                done, _ = await asyncio.wait({pending}, timeout=idle_timeout if speak and not context.audio_paused else None)
                 if not done:
                     for raw_segment in chunker.flush_idle(allow_unpunctuated=streaming_profile is None):
                         await enqueue_spoken_segment(raw_segment)
@@ -1121,11 +1181,15 @@ class VoiceSessionManager:
                 usage=tokens_usage,
             )
             context.text_completed = True
-            if worker is not None:
-                await self._enqueue(queue, worker, None)
-                await worker
+            if worker is not None and not context.audio_paused:
+                try:
+                    await self._enqueue(queue, worker, None)
+                    await worker
+                except asyncio.CancelledError:
+                    if not context.audio_paused or asyncio.current_task().cancelling():
+                        raise
             await self._send(context, "voice.utterance.finished")
-            if speak and self._avatar_service is not None and self._is_active(context):
+            if speak and not context.audio_paused and self._avatar_service is not None and self._is_active(context):
                 await self._avatar_service.stream_end(
                     session_id=context.session_id, utterance_id=context.utterance_id
                 )
@@ -1292,6 +1356,8 @@ class VoiceSessionManager:
         if (
             connection is None
             or context.cancelled
+            or context.audio_paused
+            or self.game_mode_paused
             or active_context is not context
         ):
             raise asyncio.CancelledError

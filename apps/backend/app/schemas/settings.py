@@ -1,16 +1,59 @@
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from apps.backend.app.avatar.schemas import AvatarQuality
+from apps.backend.app.runtime.settings import ReminderSnoozeMinutes
 from apps.backend.app.voice.preparation import VoicePreparationMode
+
+
+class GameModeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    profile: Literal["voice", "all"] = "voice"
+    always: list[str] = Field(default_factory=list, max_length=128)
+    exceptions: list[str] = Field(default_factory=list, max_length=128)
+
+    @field_validator("always", "exceptions")
+    @classmethod
+    def normalize_executable_names(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            name = value.strip()
+            if (
+                not name.lower().endswith(".exe")
+                or len(name) > 260
+                or "/" in name
+                or "\\" in name
+                or any(character in '<>:"|?*' or ord(character) < 32 for character in name)
+            ):
+                raise ValueError("Application entries must be executable basenames")
+            key = name.lower()
+            if key not in seen:
+                normalized.append(key)
+                seen.add(key)
+        return normalized
+
+    @model_validator(mode="after")
+    def exceptions_take_precedence(self) -> "GameModeSettings":
+        excluded = set(self.exceptions)
+        self.always = [name for name in self.always if name not in excluded]
+        return self
 
 
 class PublicSettingsResponse(BaseModel):
     fast_startup_enabled: bool = True
     voice_preparation_mode: VoicePreparationMode = "background"
+    game_mode: GameModeSettings = Field(default_factory=GameModeSettings)
     provider: str
     model: str
     personality: str
     interface_locale: str
     background_conversation_notifications_enabled: bool = True
+    reminders_enabled: bool = True
+    reminder_voice_enabled: bool = True
+    reminder_system_notifications_enabled: bool = True
+    reminder_snooze_minutes: ReminderSnoozeMinutes = 15
     developer_mode_enabled: bool = False
     voice_language: str
     voice_microphone_profile: str
@@ -85,11 +128,15 @@ class PublicSettingsResponse(BaseModel):
 class RuntimeSettingsPatch(BaseModel):
     fast_startup_enabled: bool | None = None
     voice_preparation_mode: VoicePreparationMode | None = None
+    game_mode: GameModeSettings | None = None
     model_config = ConfigDict(extra="forbid")
 
     personality: str | None = None
     interface_locale: str | None = None
     background_conversation_notifications_enabled: bool | None = None
+    reminder_voice_enabled: bool | None = None
+    reminder_system_notifications_enabled: bool | None = None
+    reminder_snooze_minutes: ReminderSnoozeMinutes | None = None
     developer_mode_enabled: bool | None = None
     voice_language: str | None = None
     voice_microphone_profile: str | None = None

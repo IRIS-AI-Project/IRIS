@@ -36,6 +36,7 @@ it("resumes the saved device step without asking for microphone access", async (
   render(<FirstConversationSetup open settings={settings} onSettingsChanged={vi.fn()} onClose={vi.fn()} onStart={vi.fn()} />);
   await act(async () => {});
   expect(screen.getByRole("button", { name: "3. Микрофон и звук" })).toHaveAttribute("aria-current", "step");
+  fireEvent.click(screen.getByRole("button", { name: /^Микрофон/ }));
   expect(screen.getByRole("option", { name: "Выбранный микрофон недоступен" })).toBeInTheDocument();
   expect(devices.getAudioDeviceCatalog).toHaveBeenCalledWith(false);
   expect(api.updateRuntimeSettings).not.toHaveBeenCalled();

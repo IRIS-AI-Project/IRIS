@@ -51,11 +51,11 @@ async def test_text_editor_voice_intent_skips_casual_utterances_and_keeps_edit_c
     settings = RuntimeSettings(text_editor_enabled=True)
     editor = TextEditor(settings, lambda: _Provider())
 
-    casual = await editor.voice_intent("Слушай, а какая завтра погода в Москве?", followup_only=False)
+    casual = await editor.classify_intent("Слушай, а какая завтра погода в Москве?", followup_only=False)
     assert casual is None
     assert calls == []
 
-    edit = await editor.voice_intent("Ирис, перепиши этот текст короче", followup_only=False)
+    edit = await editor.classify_intent("Ирис, перепиши этот текст короче", followup_only=False)
     assert edit is not None
     assert edit.instruction == "Перепиши короче."
     assert len(calls) == 1

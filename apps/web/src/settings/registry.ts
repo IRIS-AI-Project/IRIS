@@ -10,6 +10,7 @@ export const SETTINGS_SECTIONS = {
   backups: { title: "Резервные копии", description: "Создание, экспорт и восстановление копий данных Iris.", words: "копия архив zip импорт экспорт backup restore" },
   maintenance: { title: "Управление данными", description: "Удаление истории и управление сохранённой памятью.", words: "очистить удалить архив история память сброс данные" },
   "system-interface": { title: "Интерфейс и окно", description: "Язык приложения, запуск и размер окна.", words: "язык анимация запуск фиксация восстановить размер окно window resize interface" },
+  "game-mode": { title: "Игровой режим", description: "Автоматическая и ручная выгрузка локальных моделей.", words: "игра геймер игровой режим выгрузить модели оперативная память процесс приложение ручная tts синтез речи память game mode gaming unload" },
   notifications: { title: "Уведомления", description: "Панель фонового разговора и сообщения о поиске.", words: "уведомление субтитры фон разговор поиск notifications" },
   shortcuts: { title: "Сочетания клавиш", description: "Клавиши для частых действий в Iris.", words: "горячие клавиши бинды привязка раскладка клавиатура shortcuts hotkeys keyboard" },
   "api-keys": { title: "API-ключи", description: "Подключение модели для общения и дополнительных сервисов.", words: "ключ api deepseek coding tavily brave serper подключение" },
@@ -31,7 +32,7 @@ export const SETTINGS_GROUPS: { id: string; label: string; icon: string; section
   { id: "conversation", label: "Общение", icon: "conversation", sections: ["conversation", "voice", "voice-devices", "voice-recognition", "avatar"] },
   { id: "internet", label: "Интернет и окружение", icon: "internet", sections: ["internet", "environment"] },
   { id: "data", label: "Память и данные", icon: "data", sections: ["memory", "backups", "maintenance"] },
-  { id: "application", label: "Приложение", icon: "application", sections: ["system-interface", "notifications", "shortcuts"] },
+  { id: "application", label: "Приложение", icon: "application", sections: ["system-interface", "game-mode", "notifications", "shortcuts"] },
   { id: "connections", label: "Подключения", icon: "connections", sections: ["api-keys", "models", "token-usage"] },
   { id: "diagnostics", label: "Диагностика", icon: "diagnostics", sections: ["system-overview", "developer", "events"] },
 ];
@@ -46,6 +47,7 @@ export const SETTINGS_SEARCH: SettingsSearchEntry[] = [
   { section: "api-keys", title: "Ключ Coding Agent", words: "api ключ coding код агент разработка", dev: false, focusId: "credential-coding" },
   { section: "system-interface", title: "Размер окна", words: "окно размер фиксация window resize", dev: false, focusId: "settings-system-window" },
   { section: "system-interface", title: "Быстрый запуск", words: "загрузка голосовые модели фон запуск fast startup voice", dev: false, focusId: "settings-fast-startup" },
+  { section: "notifications", title: "Напоминания", words: "озвучка будильник таймер отложить уведомление reminder alarm snooze", dev: false, focusId: "settings-reminders" },
   { section: "changelog", title: "Что нового", words: "история обновлений changelog release notes", dev: false },
 ];
 

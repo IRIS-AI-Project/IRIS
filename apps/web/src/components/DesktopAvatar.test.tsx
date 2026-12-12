@@ -96,11 +96,28 @@ it("shows subtitles without hover and reveals the toolbar only over the avatar",
   await waitFor(()=>expect(mock.invoke).toHaveBeenCalledWith("set_desktop_avatar_regions",expect.anything()));
   expect(mock.update).not.toHaveBeenCalled();
 });
-it("keeps resize available when placement is unlocked in settings",async()=>{
+it("keeps the existing resize control in the Unity profile",async()=>{
+  vi.stubGlobal("__NEUROASIST_DESKTOP_CONFIG__", {unityAvatar:true});
   mock.overlay.mockResolvedValue({...overlay,locked:false});
   render(<DesktopAvatar/>); await screen.findByLabelText("Переместить Iris");
   act(()=>emit("desktop-avatar-hover",true));
   expect(await screen.findByRole("button",{name:"Изменить размер Iris"})).toBeVisible();
+});
+it("keeps the 2D avatar at 2x when positioning is unlocked",async()=>{
+  mock.overlay.mockResolvedValue({...overlay,locked:false});
+  render(<DesktopAvatar/>);
+  const position = await screen.findByLabelText("Переместить Iris");
+  act(()=>emit("desktop-avatar-hover",true));
+  expect(screen.queryByRole("button",{name:"Изменить размер Iris"})).not.toBeInTheDocument();
+  fireEvent(position, new MouseEvent("pointerdown", {bubbles:true, button:0}));
+  expect(mock.invoke).toHaveBeenCalledWith("begin_desktop_avatar_transform", expect.objectContaining({kind:"move"}));
+});
+it("keeps an explicitly locked avatar from starting a drag",async()=>{
+  mock.overlay.mockResolvedValue({...overlay,locked:true});
+  render(<DesktopAvatar/>);
+  const position = await screen.findByLabelText("Переместить Iris");
+  fireEvent(position, new MouseEvent("pointerdown", {bubbles:true, button:0}));
+  expect(mock.invoke).not.toHaveBeenCalledWith("begin_desktop_avatar_transform", expect.anything());
 });
 it.each([true,false])("keeps controls usable across native avatar gaps and buttons (locked=%s)",async locked=>{
   mock.overlay.mockResolvedValue({...overlay,locked});

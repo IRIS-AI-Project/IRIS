@@ -1,12 +1,14 @@
 """Model-selected capabilities, including the prerelease Yandex conversation."""
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import BaseModel
 
 from apps.backend.app.agents.character.agent import CharacterAgent
 from apps.backend.app.agents.character.search_intent import plan_search
+from apps.backend.app.environment.search_service import SearchResult, SearchService
 from apps.backend.app.llm.base import ChatMessage
 from apps.backend.app.runtime.settings import RuntimeSettings
 from apps.backend.app.skills.runtime import Skill, SkillCall, SkillRegistry, parse_skill
@@ -64,6 +66,38 @@ async def test_model_calls_search_without_keyword_gate_and_finishes_same_turn(li
     assert len(llm.calls) == 2 and agent.token_metadata()["total_tokens"] == 24
     assert any("слова 'поищи' не обязательны" in m.content for m in llm.calls[0])
     assert any("новый герой" in m.content for m in llm.calls[1])  # The real handler result reaches the answer.
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("live", [False, True])
+async def test_external_search_is_routed_by_skill_preference(live):
+    settings = RuntimeSettings(web_search_enabled=False)
+    service = SearchService(skill_provider=lambda: settings.external_search_provider)
+    service._api_provider = AsyncMock(return_value=([SearchResult(
+        "Яндекс дата-центр", "Яндекс сообщил о расширении дата-центра.",
+        "https://example.com/yandex", provider="tavily", page_status="read",
+        page_text="Яндекс сообщил о расширении дата-центра.",
+    )], "ok"))
+    service._provider = AsyncMock(return_value=([], "empty"))
+    llm = ReplayLLM([command(CALL, live), '{"enough":true,"source_ids":["S1"]}',
+                     response("Нашла информацию о дата-центре.", live)])
+    agent = CharacterAgent(llm, History(CONTEXT), 12,
+                           situational_coordinator=Environment(service), runtime_settings=settings)
+    try:
+        assert not any(tool["function"]["name"] == "web_search" for tool in agent._skills.tools())
+        assert (await service.search(CALL["arguments"]["query"])).status == "unavailable"
+        service._api_provider.assert_not_awaited()
+
+        settings.external_search_provider = "tavily"
+        assert any(tool["function"]["name"] == "web_search" for tool in agent._skills.tools())
+        assert "Нашла информацию" in await answer(agent, QUESTION, live)
+        assert service._api_provider.await_args.args[0] == "tavily"
+        assert agent.last_web_search_metadata["sources"][0]["url"] == "https://example.com/yandex"
+
+        settings.external_search_provider = "off"
+        assert (await service.search(CALL["arguments"]["query"])).status == "unavailable"
+    finally:
+        await service.close()
 
 
 @pytest.mark.anyio

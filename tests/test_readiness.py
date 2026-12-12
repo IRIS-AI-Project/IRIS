@@ -79,13 +79,24 @@ def test_readiness_keeps_text_available_when_voice_is_disabled(monkeypatch, tmp_
     assert readiness["live_ready"] is False
 
 
-def test_successful_storage_maintenance_does_not_report_failure(monkeypatch, tmp_path):
+@pytest.mark.parametrize("semantic_state", ["disabled", "missing_model", "ready", "failed"])
+def test_storage_maintenance_reports_only_actual_index_failures(monkeypatch, tmp_path, semantic_state):
+    monkeypatch.delenv("NEUROASIST_SAFE_MODE", raising=False)
     settings = Settings(_env_file=None, app_data_dir=str(tmp_path),
                         sqlite_path=str(tmp_path / "data/neuroasist.sqlite3"),
                         log_to_file=False, avatar_enabled=False, voice_stt_provider="mock",
                         voice_tts_provider="mock", voice_preload_stt_model=False,
-                        voice_preload_tts_model=False, voice_vad_provider="energy")
+                        voice_preload_tts_model=False, voice_vad_provider="energy",
+                        semantic_retrieval_enabled=semantic_state != "disabled",
+                        semantic_retrieval_eval_passed=True,
+                        semantic_embedding_provider="e5" if semantic_state == "missing_model" else "hash",
+                        semantic_e5_model_path=str(tmp_path / "missing-e5"),
+                        semantic_vector_backend="chroma")
     monkeypatch.setattr(backend_main, "get_settings", lambda: settings)
+    if semantic_state == "failed":
+        def fail_rebuild(self, namespace):
+            raise RuntimeError("test semantic rebuild failure")
+        monkeypatch.setattr(backend_main.ChromaVectorIndex, "rebuild_sync", fail_rebuild)
     events = []
     original = backend_main.EventBus.publish
     def capture(bus, event_type, level, message, metadata):
@@ -98,6 +109,9 @@ def test_successful_storage_maintenance_does_not_report_failure(monkeypatch, tmp
         client.portal.call(wait_for_storage)
         assert client.get("/health").json() == {"status": "ok"}
     assert not any("Deferred storage maintenance failed" in message for _, _, message in events)
+    assert [level for kind, level, _ in events if kind == "memory.index_reconciled"] == ["info"]
+    semantic_warnings = [level for kind, level, _ in events if kind == "memory.semantic_index_unavailable"]
+    assert semantic_warnings == (["warning"] if semantic_state == "failed" else [])
 
 
 def test_readiness_degrades_voice_without_blocking_text(monkeypatch, tmp_path) -> None:

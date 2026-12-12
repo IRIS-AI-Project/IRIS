@@ -301,6 +301,11 @@ export function notifyBackendEvent(event: BackendEvent, openModels?: () => void)
     else notify.error("Не удалось загрузить модель", String(event.metadata.error ?? event.message), options);
     return;
   }
+  if (event.type === "memory.index_reconciled") return;
+  if (event.type === "memory.semantic_index_unavailable") {
+    notify.warning("Поиск по смыслу недоступен", "Поиск по словам продолжает работать.", { id: event.type });
+    return;
+  }
   // Transport diagnostics remain in Events. Playback failures have their own
   // events and UI, so a low-level dispatch message should never become a toast.
   if (event.type === "avatar.command_failed" || event.type === "avatar.command_sent") return;

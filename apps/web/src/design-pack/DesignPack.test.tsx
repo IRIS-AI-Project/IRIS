@@ -104,8 +104,10 @@ describe("design pack interaction contract", () => {
     const toggle = screen.getAllByRole("switch")[0];
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-checked", "false");
-    fireEvent.click(screen.getByRole("button", { name: "Iris · основной голос" }));
-    fireEvent.click(within(screen.getByRole("listbox")).getByText("Iris · спокойный голос"));
-    expect(screen.getByRole("button", { name: "Iris · спокойный голос" })).toHaveAttribute("aria-expanded", "false");
+    const voice = screen.getByRole("button", { name: "Голос" });
+    fireEvent.click(voice);
+    fireEvent.click(within(screen.getByRole("listbox")).getByRole("option", { name: "Iris · спокойный голос" }));
+    expect(voice).toHaveTextContent("Iris · спокойный голос");
+    expect(voice).toHaveAttribute("aria-expanded", "false");
   });
 });

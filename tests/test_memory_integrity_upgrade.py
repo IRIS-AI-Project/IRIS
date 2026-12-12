@@ -53,6 +53,45 @@ def test_old_evidence_cannot_recreate_deleted_fact_with_paraphrase(memory, actio
     assert len(store.list_memories(status="active")) == 2
 
 
+@pytest.mark.parametrize("semantic_paused", [False, True])
+def test_clear_survives_restart_and_removes_old_vectors(tmp_path, semantic_paused):
+    database = tmp_path / "clear-restart.sqlite3"
+    settings = RuntimeSettings(memory_mode="balanced")
+    store = TimelineStore(database)
+    store.init_db()
+    index = SqliteVecIndex(database, HashEmbeddingProvider(), store.semantic_index_items)
+    service = MemoryService(store, settings, vector_index=index, semantic_enabled=True)
+    source = user(store, "Я люблю кофе без сахара")
+    old_extraction = propose(service, source, "кофе без сахара")
+    memory_id = store.list_memories(status="active")[0]["id"]
+    while service.sync_next_index_job():
+        pass
+    assert index.snapshot_sync("memory")["ids"] == [memory_id]
+
+    service.set_semantic_paused(semantic_paused)
+    assert service.clear(status="active") == 1
+    assert service.clear(status="active") == 0
+    assert store.list_memories(status="active") == []
+    assert store.semantic_index_items("memory") == []
+    if semantic_paused:
+        assert not service.sync_next_index_job()
+        assert index.snapshot_sync("memory")["ids"] == [memory_id]
+    else:
+        assert index.snapshot_sync("memory")["ids"] == []
+
+    restarted_store = TimelineStore(database)
+    restarted_store.init_db()
+    restarted_index = SqliteVecIndex(database, HashEmbeddingProvider(), restarted_store.semantic_index_items)
+    restarted = MemoryService(restarted_store, settings, vector_index=restarted_index, semantic_enabled=True)
+    restarted.apply_consolidation(old_extraction, [source])
+    assert restarted.sync_next_index_job() is semantic_paused
+    assert not restarted.sync_next_index_job()
+    assert restarted_index.snapshot_sync("memory")["ids"] == []
+    assert restarted_store.list_memories(status="active") == []
+    assert restarted.reindex()["indexed"] == 0
+    assert restarted.retrieve("кофе без сахара") == []
+
+
 def test_purge_suppression_survives_restart_without_retaining_value(memory):
     store, service = memory
     source = user(store, "Я люблю кофе без сахара")

@@ -3,6 +3,7 @@ import { createTimer } from "animejs";
 import { MaterialButton } from "./MaterialButton";
 import { getVoicePreview } from "../api";
 import { setAudioElementOutput } from "../audio-devices";
+import { useGameModeStatus } from "../game-mode";
 
 export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRate = 1, checks = ["microphone", "voice"] }: {
   inputDeviceId?: string; outputDeviceId?: string; playbackRate?: number; checks?: ("microphone" | "voice")[];
@@ -11,6 +12,13 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
   const [previewing, setPreviewing] = useState(false);
   const [level, setLevel] = useState(0);
   const [error, setError] = useState("");
+  const gameModeStatus = useGameModeStatus();
+  const voiceUnavailable = gameModeStatus.profile === "voice" || gameModeStatus.profile === "all";
+  const ttsUnavailable = gameModeStatus.profile !== null || gameModeStatus.phase === "restoring";
+  const voiceUnavailableRef = useRef(voiceUnavailable);
+  voiceUnavailableRef.current = voiceUnavailable;
+  const ttsUnavailableRef = useRef(ttsUnavailable);
+  ttsUnavailableRef.current = ttsUnavailable;
   const resources = useRef<{ stream?: MediaStream; context?: AudioContext; timer?: ReturnType<typeof createTimer>; audio?: HTMLAudioElement; url?: string; abort?: AbortController }>({});
   const generation = useRef(0);
   const stop = (updateState = true) => {
@@ -27,13 +35,16 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
     if (updateState) { setRecording(false); setPreviewing(false); setLevel(0); }
   };
   useEffect(() => { stop(); return () => stop(false); }, [inputDeviceId, outputDeviceId]);
+  useEffect(() => { if (voiceUnavailable) stop(); }, [voiceUnavailable]);
+  useEffect(() => { if (ttsUnavailable && resources.current.abort) stop(); }, [ttsUnavailable]);
   const microphone = async () => {
+    if (voiceUnavailableRef.current) return;
     stop(); setError(""); setRecording(true);
     const token = generation.current;
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("Проверка микрофона недоступна в этом окне");
       const stream = await navigator.mediaDevices.getUserMedia({ audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true, video: false });
-      if (token !== generation.current) { stream.getTracks().forEach(track => track.stop()); return; }
+      if (token !== generation.current || voiceUnavailableRef.current) { stream.getTracks().forEach(track => track.stop()); return; }
       resources.current.stream = stream;
       const context = new AudioContext();
       resources.current.context = context;
@@ -52,26 +63,28 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
     } catch (cause) { if (token === generation.current) { stop(); setError(cause instanceof Error ? cause.message : "Не удалось включить микрофон"); } }
   };
   const preview = async () => {
+    if (ttsUnavailableRef.current) return;
     stop(); setError(""); setPreviewing(true);
     const token = generation.current;
     const abort = new AbortController(); resources.current.abort = abort;
     try {
       const blob = await getVoicePreview(abort.signal);
-      if (token !== generation.current) return;
+      if (token !== generation.current || ttsUnavailableRef.current) return;
       const url = URL.createObjectURL(blob); resources.current.url = url;
       const audio = new Audio(url); resources.current.audio = audio;
       audio.playbackRate = playbackRate;
       await setAudioElementOutput(audio, outputDeviceId);
-      if (token !== generation.current) return;
+      if (token !== generation.current || ttsUnavailableRef.current) return;
       audio.onended = () => stop();
       audio.onerror = () => { stop(); setError("Не удалось воспроизвести пробную фразу"); };
       await audio.play();
+      if (token !== generation.current || voiceUnavailableRef.current) audio.pause();
     } catch (cause) { if (token === generation.current) { stop(); setError(cause instanceof Error ? cause.message : "Не удалось проверить голос"); } }
   };
   return <section className="audio-check" aria-label="Проверка микрофона и звука">
     <div className="audio-check-actions">
-      {checks.includes("microphone") && <MaterialButton materialKey="audio.check-input" className="secondary" type="button" disabled={recording || previewing} onClick={() => void microphone()}>Проверить микрофон</MaterialButton>}
-      {checks.includes("voice") && <MaterialButton materialKey="audio.preview" className="secondary" type="button" disabled={recording || previewing} onClick={() => void preview()}>Послушать Iris</MaterialButton>}
+      {checks.includes("microphone") && <MaterialButton materialKey="audio.check-input" className="secondary" type="button" disabled={recording || previewing || voiceUnavailable} onClick={() => void microphone()}>Проверить микрофон</MaterialButton>}
+    {checks.includes("voice") && <MaterialButton materialKey="audio.preview" className="secondary" type="button" disabled={recording || previewing || ttsUnavailable} onClick={() => void preview()}>Послушать Iris</MaterialButton>}
       {(recording || previewing) && <MaterialButton materialKey="audio.stop-check" className="text-button" type="button" onClick={() => stop()}>Остановить проверку</MaterialButton>}
     </div>
     {recording && <><meter min={0} max={1} value={level} aria-label="Уровень микрофона" /><p role="status">Скажите несколько слов. Проверка длится до 15 секунд; запись не сохраняется.</p></>}

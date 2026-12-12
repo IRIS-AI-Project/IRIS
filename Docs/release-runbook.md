@@ -12,10 +12,13 @@
 из очищенной истории. Старые рабочие копии `v0.9`, содержащие частные ресурсы
 в истории, нельзя публиковать или сливать обратно.
 
-Unity собирается в закрытом репозитории; публичная сборка получает готовый
-Player. Остаточный доступ через старые служебные PR refs принят владельцем
+Публичный выпуск Iris 0.9.1 использует профиль `2D` на 123 PNG-кадрах и
+собирается без Unity Player. Профиль `3D` сохранён для закрытых сборок. Его
+артефакты пишутся в подкаталог `private-3d`, а имя установщика начинается с
+`PRIVATE-3D-`.
+Архив Player и его контрольную сумму храните отдельно от публичных артефактов. Остаточный доступ через старые служебные PR refs принят владельцем
 и не блокирует подготовку установщика. Исходные модели и частные анимации
-по-прежнему исключаются из новых публичных файлов и поставки. Подробности —
+исключаются из публичных файлов и поставки. Подробности —
 в [схеме разделения исходников](avatar-distribution.md).
 
 Подготовка до установщика объединена в [три крупных этапа](release-stage-2-plan.md).
@@ -36,24 +39,23 @@ AppOnly и NSIS проверяют SHA-256 локального wheel PyAV по
 
 ```powershell
 .\scripts\build-preinstaller-app.ps1 -RequireCleanWorktree `
-  -AvatarPackage D:\delivery\iris-avatar-windows.zip `
-  -AvatarPackageSha256 '<SHA-256 из доверенной закрытой сборки>' `
   -ArtifactDirectory artifacts\preinstaller
 ```
 
-Unity собирается отдельно в закрытом репозитории по
-[схеме поставки аватара](avatar-distribution.md). Команда проверяет готовый Player
-и готовит CPU Python onedir и Tauri `--no-bundle`. Дополнительные
+Команда готовит CPU Python onedir и Tauri `--no-bundle`. Публичный профиль 2D
+не принимает и не добавляет Unity-компонент. Для отдельной 3D-сборки задайте
+`-AvatarProfile 3D` и передайте проверенный Player по
+[схеме поставки аватара](avatar-distribution.md). Дополнительные
 ресурсы передаются отдельным override; исходный Tauri-конфиг не переписывается.
-Каталог `iris-0.9.1-app` содержит приложение, ядро, аватар, notices и SHA-256.
+Каталог `iris-0.9.1-app` содержит приложение, ядро, notices и SHA-256.
 Снимок исходников до и после сборки должен совпадать. Незакоммиченные изменения
 отражаются в манифесте; финальный кандидат следует собирать с `-RequireCleanWorktree`.
-`-SkipAvatarBuild` использует ранее проверенный Unity player.
 `-SkipDependencyInstall` допустим только для уже проверенного release-окружения.
 
 При смене pins нельзя переносить результаты со старого ядра через `-ReuseCore`.
-Для финального кандидата собрать свежее ядро и Unity; при обоснованном повторном
-использовании отдельно подтвердить соответствие хешей текущим исходникам.
+Для финального кандидата собрать свежее ядро. Unity собирайте только для
+профиля `3D`; при обоснованном повторном использовании отдельно подтвердить
+соответствие хешей текущим исходникам.
 
 Пройдите [приёмку приложения](preinstaller-readiness.md) на этом каталоге.
 Установка, подпись, обновление и удаление ниже остаются следующим этапом.
@@ -74,18 +76,23 @@ Unity собирается отдельно в закрытом репозито
 | `CI` | PR и `main` | Backend pytest, Vitest/build и Windows Rust check |
 | `Synthetic lifecycle soak` | Еженедельно и вручную | Одночасовой отчёт состояний, отмены и роста памяти |
 | `Public avatar source boundary` | PR, `main`, `v0.9.1` | Запрет исходных моделей и частных анимаций в публичном дереве |
-| `Build Windows application candidate` | Вручную с private run ID, SHA-256 Player и HTTPS-ссылкой на закреплённый wheel PyAV | Каталог приложения AppOnly с проверенным Unity Player; без NSIS и публикации |
+| `Build Windows application candidate` | Вручную с проверенным commit и HTTPS-ссылкой на закреплённый wheel PyAV | Каталог приложения AppOnly в профиле 2D; без Unity Player, NSIS и публикации |
+
+Перед проверкой исходников workflow сверяет `git rev-parse HEAD` после checkout
+с переданным SHA коммита. Wheel скачивается под именем из lock-файла и
+принимается только при совпадении SHA-256; итоговый манифест фиксирует commit и
+профиль `2D`.
 
 Конфигурации находятся в [`.github/workflows`](../.github/workflows/).
 Синтетический прогон не использует микрофон, загрузку моделей или Unity.
 
 ## Подготовить Windows-runner
 
-Публичный workflow приложения работает на `windows-latest`. Только закрытая
-Unity-сборка использует self-hosted runner `Windows`, `iris-avatar-private`
-с лицензированным Unity Editor. `NEUROASIST_UNITY_EDITOR` указывает на его EXE.
-Публичной сборке нужен `IRIS_AVATAR_ARTIFACT_READ_TOKEN` с разрешением
-Actions read только для `Gogowski/NeuroAsist-avatar-private`.
+Публичный workflow приложения работает на `windows-latest`. Для отдельной
+закрытой Unity-сборки используется self-hosted runner `Windows`,
+`iris-avatar-private` с лицензированным Unity Editor. `NEUROASIST_UNITY_EDITOR`
+указывает на его EXE. Публичный профиль 2D не скачивает Player и не требует
+доступа к закрытому репозиторию.
 
 В GitHub используется environment `release-candidate` с принятой в проекте
 политикой проверки. Для подписи сертификат устанавливается в хранилище Windows
@@ -98,10 +105,17 @@ Workflow не создаёт установщик или GitHub Release и не 
 
 ## Собрать кандидата
 
-После получения проверенного пакета из закрытой Unity-сборки, из корня репозитория:
+Обычная сборка NSIS использует публичный профиль 2D, из корня репозитория:
 
 ```powershell
-.\scripts\build-desktop-release.ps1 -RequireCleanWorktree `
+.\scripts\build-desktop-release.ps1 -AvatarProfile 2D -RequireCleanWorktree `
+  -ArtifactDirectory artifacts
+```
+
+Для внутренней сборки с закрытым Unity Player используйте профиль 3D:
+
+```powershell
+.\scripts\build-desktop-release.ps1 -AvatarProfile 3D -RequireCleanWorktree `
   -AvatarPackage D:\delivery\iris-avatar-windows.zip `
   -AvatarPackageSha256 '<проверенный SHA-256 компонента>' `
   -ArtifactDirectory artifacts
@@ -110,7 +124,7 @@ Workflow не создаёт установщик или GitHub Release и не 
 С подписью:
 
 ```powershell
-.\scripts\build-desktop-release.ps1 -RequireCleanWorktree `
+.\scripts\build-desktop-release.ps1 -AvatarProfile 3D -RequireCleanWorktree `
   -AvatarPackage D:\delivery\iris-avatar-windows.zip `
   -AvatarPackageSha256 '<проверенный SHA-256 компонента>' `
   -SigningCertificateThumbprint 'ОТПЕЧАТОК_СЕРТИФИКАТА' -ArtifactDirectory artifacts

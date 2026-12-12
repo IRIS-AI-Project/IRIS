@@ -354,7 +354,7 @@ describe("TTSStreamPlayer", () => {
     expect(decoded).not.toHaveBeenCalled();
   });
 
-  it("gives native ZONOS3 streams a small buffer with a capped wait", async () => {
+  it("gives native streams a small buffer with a capped wait", async () => {
     vi.useFakeTimers();
     const player = new TTSStreamPlayer(vi.fn(), vi.fn(), vi.fn(), {
       prebufferSegments: 3,
@@ -362,7 +362,7 @@ describe("TTSStreamPlayer", () => {
     });
     player.begin("utterance-native");
     const first = player.enqueue("utterance-native", 0, audio(), {
-      provider: "zonos3",
+      provider: "teratts",
       stream_mode: "native",
     });
     await vi.advanceTimersByTimeAsync(0);
@@ -411,7 +411,7 @@ describe("TTSStreamPlayer", () => {
     });
     player.begin("utterance-gapless");
     const first = player.enqueue("utterance-gapless", 0, audio(), {
-      provider: "zonos3",
+      provider: "teratts",
       stream_mode: "native",
     });
     await vi.advanceTimersByTimeAsync(0);
@@ -425,7 +425,7 @@ describe("TTSStreamPlayer", () => {
     // Next chunk decodes just 15ms before previous finishes: 1.53 - 1.515 = 15ms < startLeadMs(30ms)
     context.currentTime = 1.515;
     const second = player.enqueue("utterance-gapless", 1, audio(), {
-      provider: "zonos3",
+      provider: "teratts",
       stream_mode: "native",
     });
     await vi.advanceTimersByTimeAsync(0);

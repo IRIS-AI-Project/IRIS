@@ -2,7 +2,7 @@ use super::{Selection, CHANGED};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
-    sync::Mutex,
+    sync::{atomic::{AtomicBool, Ordering}, Mutex},
 };
 use tauri::WebviewWindow;
 use windows::Win32::{
@@ -27,7 +27,7 @@ use windows::Win32::{
         },
         Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         Input::KeyboardAndMouse::IsWindowEnabled,
-        Shell::{DefSubclassProc, SetWindowSubclass},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -37,6 +37,23 @@ const MAX_FIELD: usize = 1_000_000;
 const AVATAR_SUBCLASS: usize = 0x49524953;
 static BOOKMARK: Mutex<Option<(usize, Focus)>> = Mutex::new(None);
 static LAST_SOURCE_POLL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn set_active(active: bool) {
+    ACTIVE.store(active, Ordering::SeqCst);
+    if !active {
+        if let Ok(mut bookmark) = BOOKMARK.lock() {
+            *bookmark = None;
+        }
+        if let Ok(mut last) = LAST_SOURCE_POLL.lock() {
+            *last = None;
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Focus {
@@ -301,14 +318,22 @@ pub fn poll_source(host: &WebviewWindow) {
             return;
         }
         if let Ok(mut bookmark) = BOOKMARK.lock() {
-            *bookmark = Some((hwnd.0 as usize, focus));
+            if is_active() {
+                *bookmark = Some((hwnd.0 as usize, focus));
+            }
         }
     }
 }
 
-pub fn watch_avatar(host: &WebviewWindow) -> Result<(), String> {
+pub fn watch_window(host: &WebviewWindow) -> Result<(), String> {
     let hwnd = host.hwnd().map_err(|error| error.to_string())?;
     install_watcher(handle(hwnd.0 as usize))
+}
+
+pub fn unwatch_window(host: &WebviewWindow) {
+    if let Ok(hwnd) = host.hwnd() {
+        unsafe { let _ = RemoveWindowSubclass(handle(hwnd.0 as usize), Some(avatar_proc), AVATAR_SUBCLASS); }
+    }
 }
 
 fn install_watcher(hwnd: HWND) -> Result<(), String> {
@@ -327,6 +352,9 @@ unsafe extern "system" fn avatar_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if !is_active() {
+        return unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+    }
     match msg {
         WM_MOUSEACTIVATE => {
             let previous = unsafe { GetForegroundWindow() };

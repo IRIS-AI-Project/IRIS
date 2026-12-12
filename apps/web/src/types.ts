@@ -1,5 +1,6 @@
 import type { CharacterMetadataFrame, Emotion } from "./generated/character-protocol";
 import type { DeepSeekModel } from "./deepseek";
+import type { VoiceEditIntent } from "./skills/api";
 
 export type EventLevel = "debug" | "info" | "warning" | "error" | "critical";
 export type {
@@ -25,7 +26,9 @@ export type BackendEvent = {
 
 export type ChatResponse = {
   reply: string;
-  status?: "streaming" | "completed" | "interrupted" | "failed";
+  status?: "streaming" | "completed" | "interrupted" | "failed" | "editor";
+  editor_intent?: VoiceEditIntent | null;
+  editor_revision?: number | null;
   emotion: string;
   intent: string;
   voice_request_id?: string | null;
@@ -63,7 +66,9 @@ export type VoiceLiveResponse = {
   corrections?: Array<{ source: string; target: string; start: number; end: number }>;
   message_id?: string | null;
   turn_id?: string | null;
-  status: "streaming" | "completed" | "interrupted" | "failed";
+  status: "streaming" | "completed" | "interrupted" | "failed" | "editor";
+  editor_intent?: VoiceEditIntent | null;
+  editor_revision?: number | null;
   assistant_message_id?: string | null;
   reply?: string | null;
   replayed?: boolean;
@@ -141,11 +146,29 @@ export type StatusResponse = {
 export type VoicePreparationMode = "background" | "startup" | "ask" | "dialog";
 
 export type VoicePreparation = {
-  phase: "waiting" | "loading" | "stopping" | "paused" | "ready" | "failed" | "disabled";
+  phase: "waiting" | "loading" | "stopping" | "unloading" | "unloaded" | "paused" | "suspending" | "suspended" | "ready" | "failed" | "disabled";
   mode: VoicePreparationMode;
   current: "runtime" | "vad" | "smart_turn" | "stt" | "tts" | null;
   completed: number;
   total: number;
+  suspended?: boolean;
+  error?: string | null;
+};
+
+export type GameModeProfile = "voice" | "all";
+export type ModelUnloadProfile = "tts" | GameModeProfile;
+export type GameModePreferences = {
+  enabled: boolean;
+  profile: GameModeProfile;
+  always: string[];
+  exceptions: string[];
+};
+export type GameModeStatus = {
+  phase: "disabled" | "waiting" | "unloading" | "active" | "restoring" | "error";
+  profile: ModelUnloadProfile | null;
+  manual_profile: ModelUnloadProfile | null;
+  application: string | null;
+  error: string | null;
 };
 
 export type ReadinessResponse = {
@@ -153,11 +176,15 @@ export type ReadinessResponse = {
   api_key_configured?: boolean;
   fast_startup_enabled?: boolean;
   voice_preparation?: VoicePreparation;
+  game_mode_voice_paused?: boolean;
+  tts_paused?: boolean;
+  game_mode_transitioning?: boolean;
+  game_mode_profile?: ModelUnloadProfile | null;
   phase: "starting" | "text_ready" | "ready" | "degraded";
   text_chat: "loading" | "ready" | "failed";
   stt: "loading" | "ready" | "failed" | "disabled" | "deferred";
   tts: "loading" | "ready" | "failed" | "disabled" | "deferred";
-  vad: "loading" | "ready" | "fallback" | "failed";
+  vad: "deferred" | "loading" | "ready" | "fallback" | "failed";
   live_ready: boolean;
   errors: string[];
 };
@@ -223,6 +250,8 @@ export type AvatarPlacement = "desktop_overlay" | "in_app";
 export type AvatarQuality = "low" | "medium" | "high";
 export type InterfaceLocale = "ru" | "en";
 
+export type ReminderSnoozeMinutes = 5 | 10 | 15 | 30 | 60;
+
 export type PublicSettings = {
   fast_startup_enabled?: boolean;
   voice_preparation_mode?: VoicePreparationMode;
@@ -231,6 +260,11 @@ export type PublicSettings = {
   personality: string;
   interface_locale: InterfaceLocale;
   background_conversation_notifications_enabled?: boolean;
+  reminders_enabled?: boolean;
+  reminder_voice_enabled?: boolean;
+  reminder_system_notifications_enabled?: boolean;
+  reminder_snooze_minutes?: ReminderSnoozeMinutes;
+  game_mode?: GameModePreferences;
   developer_mode_enabled: boolean;
   voice_language: string;
   voice_microphone_profile: "headset" | "balanced" | "speakers";

@@ -475,13 +475,13 @@ class LiveConversationService:
         )
         editor_addressed = explicitly_addressed_to_iris or implicit_address
         if (
-            text_editor is not None and not echo and not stt_uncertain
+            text_editor is not None and text_editor.enabled and not echo and not stt_uncertain
             and end_of_turn_confidence >= .5 and speaker_role is not SpeakerRole.OTHER
             and not addressed_to_other and not addressing.other_person
             and not self._decision.is_self_talk(addressing_text)
             and (editor_addressed or editor_continuation)
         ):
-            intent = await text_editor.voice_intent(addressing_text, followup_only=not editor_addressed)
+            intent = await text_editor.classify_intent(addressing_text, followup_only=not editor_addressed)
             if intent is not None:
                 async with session.lock:
                     if generation == session.generation:

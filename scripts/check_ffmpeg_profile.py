@@ -36,6 +36,17 @@ def profile_issues(version: str, libraries: dict, profile: dict) -> list[str]:
     return issues
 
 
+def report_libraries(libraries: dict) -> dict:
+    report = {}
+    for name, library in libraries.items():
+        flags = shlex.split(library.get("configuration", ""))
+        # Configure embeds the build machine's install prefix in every DLL.
+        # Preserve its role and all other settings in packaged metadata.
+        flags = ["--prefix=<build-prefix>" if flag.startswith("--prefix=") else flag for flag in flags]
+        report[name] = {**library, "configuration": shlex.join(flags)}
+    return report
+
+
 def collect() -> dict:
     import av
     import av._core
@@ -48,12 +59,13 @@ def collect() -> dict:
             path = Path(distribution.locate_file(file))
             if path.is_file():
                 dlls.append({"path": str(file).replace("\\", "/"), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-    issues = profile_issues(av._core.ffmpeg_version_info, av._core.library_meta, profile)
+    raw_libraries = av._core.library_meta
+    issues = profile_issues(av._core.ffmpeg_version_info, raw_libraries, profile)
     if not dlls:
         issues.append("No bundled Windows FFmpeg DLLs found in the PyAV distribution")
     return {
         "created_at": datetime.now(timezone.utc).isoformat(), "pyav_version": av.__version__,
-        "ffmpeg_version": av._core.ffmpeg_version_info, "libraries": av._core.library_meta, "dlls": dlls,
+        "ffmpeg_version": av._core.ffmpeg_version_info, "libraries": report_libraries(raw_libraries), "dlls": dlls,
         "selected_profile": profile, "profile_matches": not issues, "issues": issues,
         "distribution_approved": False,
         "remaining": "Exact corresponding source/build materials, notices and final artifact verification are separate release conditions.",

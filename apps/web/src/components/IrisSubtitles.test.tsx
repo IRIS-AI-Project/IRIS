@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { describe, expect, it, vi } from "vitest";
-import { act, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import React from "react";
 import { IrisSubtitles, splitIntoSubtitleCues } from "./IrisSubtitles";
 import type { ChatMessage } from "../types";
+
+afterEach(cleanup);
 
 describe("splitIntoSubtitleCues", () => {
   it("возвращает пустой массив для пустых строк", () => {
@@ -61,17 +63,86 @@ describe("splitIntoSubtitleCues", () => {
 });
 
 describe("IrisSubtitles Component", () => {
-  it("advances short desktop cues without audio and publishes every fragment", () => {
+  it("advances short desktop cues without audio and publishes each readable fragment", () => {
     vi.useFakeTimers();
-    const onCueChange=vi.fn();
-    render(<IrisSubtitles messages={[{id:"silent",role:"assistant",content:"Первый фрагмент. Второй фрагмент. Третий фрагмент."}]}
-      loading={false} voiceState="idle" cueMaxChars={20} silentPlayback onCueChange={onCueChange}/>);
-    act(()=>vi.advanceTimersByTime(10_000));
-    const calls=onCueChange.mock.calls.map(([text])=>text);
-    expect(calls[0]).toContain("Первый");expect(calls[calls.length-1]).toContain("Третий");
-    expect(calls.every(text=>text.length<=20)).toBe(true);
-    vi.useRealTimers();
+    try {
+      const onCueChange = vi.fn();
+      render(<IrisSubtitles messages={[{id:"silent",role:"assistant",content:"Первый фрагмент. Второй фрагмент. Третий фрагмент."}]}
+        loading={false} voiceState="idle" cueMaxChars={20} silentPlayback onCueChange={onCueChange} />);
+      expect(onCueChange).toHaveBeenLastCalledWith("Первый фрагмент.");
+      act(() => vi.advanceTimersByTime(1400));
+      expect(onCueChange).toHaveBeenLastCalledWith("Первый фрагмент.");
+      act(() => vi.advanceTimersByTime(250));
+      expect(onCueChange).toHaveBeenLastCalledWith("Второй фрагмент.");
+      act(() => vi.advanceTimersByTime(1650));
+      expect(onCueChange).toHaveBeenLastCalledWith("Третий фрагмент.");
+    } finally {
+      vi.useRealTimers();
+    }
   });
+
+  it("reads completed live text while audio is unavailable, even if the voice request is still pending", () => {
+    vi.useFakeTimers();
+    try {
+      const messages: ChatMessage[] = [{
+        id: "local-message", utteranceId: "turn", role: "assistant",
+        content: "Первая фраза.\nСледующая фраза.",
+      }];
+      const props = { messages, loading: true, voiceState: "thinking" as const, silentPlayback: true };
+      const { rerender } = render(<IrisSubtitles {...props} />);
+      act(() => vi.advanceTimersByTime(5000));
+      expect(screen.queryByText("Следующая фраза.")).not.toBeInTheDocument();
+
+      rerender(<IrisSubtitles {...props} completedUtteranceId="turn" />);
+      act(() => vi.advanceTimersByTime(1650));
+      expect(screen.getByText("Следующая фраза.").closest("article")).toHaveClass("is-active-cue");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("continues from the current cue when timed audio fails mid-reply", () => {
+    vi.useFakeTimers();
+    try {
+      const messages: ChatMessage[] = [{
+        id: "reply", role: "assistant", content: "Первая фраза.\nВторая фраза.\nПоследняя фраза.",
+      }];
+      const onCueChange = vi.fn();
+      const { rerender } = render(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+        livePlaybackSegment="Вторая фраза." onCueChange={onCueChange} />);
+      expect(onCueChange).toHaveBeenLastCalledWith("Вторая фраза.");
+
+      rerender(<IrisSubtitles messages={messages} loading={false} voiceState="error" onCueChange={onCueChange} />);
+      expect(onCueChange).toHaveBeenLastCalledWith("Вторая фраза.");
+      act(() => vi.advanceTimersByTime(1650));
+      expect(onCueChange).toHaveBeenLastCalledWith("Последняя фраза.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("switches from the estimated reading pace back to real audio when playback starts", () => {
+    vi.useFakeTimers();
+    try {
+      const messages: ChatMessage[] = [{
+        id: "reply", role: "assistant", content: "Первая фраза.\nВторая фраза.\nПоследняя фраза.",
+      }];
+      const onCueChange = vi.fn();
+      const { rerender } = render(<IrisSubtitles messages={messages} loading={false} voiceState="idle"
+        silentPlayback onCueChange={onCueChange} />);
+      act(() => vi.advanceTimersByTime(1650));
+      expect(onCueChange).toHaveBeenLastCalledWith("Вторая фраза.");
+
+      rerender(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+        livePlaybackSegment="Первая фраза." onCueChange={onCueChange} />);
+      expect(onCueChange).toHaveBeenLastCalledWith("Первая фраза.");
+      act(() => vi.advanceTimersByTime(3000));
+      expect(onCueChange).toHaveBeenLastCalledWith("Первая фраза.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("отображает статус размышления, когда loading=true", () => {
     render(
       <IrisSubtitles
@@ -197,12 +268,12 @@ describe("IrisSubtitles Component", () => {
     expect(completedCue).toHaveAttribute("data-completed-cue", "true");
   });
 
-  it("keeps progressive Zonos3 native chunks synchronized across chunk updates instead of racing through cues in Chunk 0", () => {
+  it("keeps progressive native chunks synchronized across chunk updates instead of racing through cues in Chunk 0", () => {
     vi.useFakeTimers();
     const content = "Первая фраза для синхронизации. Вторая фраза идёт следом. Третья фраза завершает блок.";
     const cues = splitIntoSubtitleCues(content);
     expect(cues.length).toBeGreaterThanOrEqual(3);
-    const messages: ChatMessage[] = [{ id: "zonos-1", role: "assistant", content }];
+    const messages: ChatMessage[] = [{ id: "native-1", role: "assistant", content }];
 
     const { rerender } = render(
       <IrisSubtitles

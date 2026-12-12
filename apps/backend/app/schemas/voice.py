@@ -1,4 +1,5 @@
 from pydantic import BaseModel, Field
+from apps.backend.app.schemas.chat import EditorHandoff
 
 
 class VoiceTTSStatusResponse(BaseModel):
@@ -15,7 +16,7 @@ class VoiceTTSStatusResponse(BaseModel):
     fallback: str | None = None
 
 
-class VoiceLiveResponse(BaseModel):
+class VoiceLiveResponse(EditorHandoff):
     session_id: str
     utterance_id: str
     voice_request_id: str

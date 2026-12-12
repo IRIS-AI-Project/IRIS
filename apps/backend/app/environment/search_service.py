@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import html
@@ -502,7 +503,9 @@ def _conflicting_date_claims(results):
 
 class SearchService:
     """Search results and page evidence under a shared conversation deadline."""
-    def __init__(self, http_client: httpx.AsyncClient | None = None, *, runtime_settings=None, credentials=None, budget_path: Path | None = None, deepseek_base_url: str = "https://api.deepseek.com") -> None:
+    def __init__(self, http_client: httpx.AsyncClient | None = None, *, runtime_settings=None, credentials=None,
+                 budget_path: Path | None = None, deepseek_base_url: str = "https://api.deepseek.com",
+                 skill_provider: Callable[[], str] | None = None) -> None:
         self._client = http_client
         self._page_client = http_client
         self._cache_lock = asyncio.Lock()
@@ -512,6 +515,8 @@ class SearchService:
         self._cache_max_entries, self._deadline_seconds = 256, 15.0
         self._hedge_delay_seconds = .35
         self._runtime_settings = runtime_settings
+        self._skill_provider = skill_provider
+        self._request_provider: ContextVar[str | None] = ContextVar("search_request_provider", default=None)
         self._credentials = dict(credentials or {})
         self._deepseek_base_url = deepseek_base_url.rstrip('/').removesuffix('/v1')
         self._budget = SearchBudget(budget_path)
@@ -519,7 +524,16 @@ class SearchService:
         self._admission_lock = asyncio.Lock()
         self._eligibility_denials = {}
 
+    @property
+    def skill_enabled(self) -> bool | None:
+        """None means the service is running without a skill preference."""
+        return self._skill_provider() != "off" if self._skill_provider is not None else None
+
     def selected_provider(self) -> str:
+        if provider := self._request_provider.get():
+            return provider
+        if self._skill_provider is not None:
+            return self._skill_provider()
         provider = getattr(self._runtime_settings, "web_search_provider", "deepseek" if self._credentials.get("deepseek") else "free")
         return provider if provider in {"deepseek", "tavily"} else "free"
 
@@ -562,7 +576,10 @@ class SearchService:
             return self._snapshot("", status="empty")
         if sensitive_query(clean_q) or sensitive_query(fallback):
             return self._snapshot(clean_q, status="invalid")
-        key = (clean_q.casefold(), fallback.casefold(), domains, self.selected_provider(), mode, since, until)
+        provider = self.selected_provider()
+        if provider == "off":
+            return self._snapshot(clean_q, status="unavailable", provider=provider, mode=mode)
+        key = (clean_q.casefold(), fallback.casefold(), domains, provider, mode, since, until)
         # The cached evidence is reusable; callbacks and turn budgets belong to
         # their caller and must never be captured by another conversation.
         flight_key = (key, id(budget), id(progress), deadline) if budget is not None or progress is not None or deadline is not None else key
@@ -585,8 +602,12 @@ class SearchService:
                         options["budget"] = budget
                     if progress is not None:
                         options["progress"] = progress
-                    snap = await (self._perform_search(clean_q, fallback, domains, **options)
-                                  if fallback or domains or options else self._perform_search(clean_q))
+                    token = self._request_provider.set(provider)
+                    try:
+                        snap = await (self._perform_search(clean_q, fallback, domains, **options)
+                                      if fallback or domains or options else self._perform_search(clean_q))
+                    finally:
+                        self._request_provider.reset(token)
                     async with self._cache_lock:
                         self._cache[key] = (snap, time.monotonic())
                         self._cache.move_to_end(key)
@@ -788,8 +809,11 @@ class SearchService:
         return [r for _, r in scored[:max_items]]
 
     async def _page(self, result, query):
+        provider = self.selected_provider()
+        if provider == "off":
+            return replace(result, page_status="unavailable")
         try:
-            if self.selected_provider() == "deepseek":
+            if provider == "deepseek":
                 key = self._credentials.get("deepseek")
                 if not key:
                     return replace(result, page_status="unavailable")
@@ -868,6 +892,8 @@ class SearchService:
 
     async def read_sources(self, query, sources, *, budget, progress=None):
         """Read an already selected article with the same page/network bounds."""
+        if self.selected_provider() == "off":
+            return self._snapshot(query, status="unavailable", provider="off", mode="news")
         started = time.monotonic()
         selected = [r for r in sources if canonical_url(r.url) and not sensitive_query(r.url)][:2]
         results, attempts = [], []

@@ -706,6 +706,16 @@ def test_memory_routes_keep_creation_autonomous_but_allow_user_correction(monkey
         assert purged.status_code == 200
         assert purged.json()["memory"] == {"id": memory["id"], "purged": True}
         assert client.get(f"/memory/{memory['id']}/audit").status_code == 404
+        new_source = client.post("/timeline/messages", json={
+            "role": "user", "content": "Меня зовут Илья", "input_mode": "text",
+        }).json()["message"]
+        client.app.state.memory_service.extract_from_message(
+            client.app.state.timeline_store.get_message(new_source["id"]),
+        )
+        cleared = client.post("/memory/clear", json={"status": "active"})
+        assert cleared.status_code == 200
+        assert cleared.json() == {"deleted": 1}
+        assert client.get("/memory", params={"status": "active"}).json()["items"] == []
         assert client.post("/memory/clear", json={}).json()["deleted"] == 0
         assert client.get("/timeline/messages?limit=10").json()["items"]
 

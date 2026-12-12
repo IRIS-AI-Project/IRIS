@@ -52,7 +52,7 @@ def test_live_retry_returns_the_original_reply_without_starting_generation(tmp_p
             store.finish_assistant_turn(session_key="chat", assistant_message_id=lease.assistant_message_id, generation=lease.generation, content="saved answer", status=terminal)
         manager = SimpleNamespace(connected=lambda _: True, start=AsyncMock())
         state = SimpleNamespace(
-            settings=SimpleNamespace(voice_tts_enabled=True, chat_history_limit=20),
+            settings=SimpleNamespace(voice_tts_enabled=True, voice_tts_default_voice="ru_f1", chat_history_limit=20),
             voice_session_manager=manager, timeline_store=store, turn_coordinator=coordinator,
             history=None, context_manager=None, memory_service=None,
             event_bus=SimpleNamespace(publish=Mock()),

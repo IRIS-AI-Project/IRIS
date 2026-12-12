@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import gc
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +28,7 @@ class SmartTurnDetector:
         self._timeout = timeout_seconds
         self._session = None
         self._feature_extractor = None
+        self._inference_lock = threading.Lock()
         self.error: str | None = None
         if model_path is None or not model_path.is_file():
             self.error = "Smart Turn model is not installed"
@@ -64,6 +67,7 @@ class SmartTurnDetector:
                 fallback=True,
                 error=self.error if not self.ready else "Smart Turn requires 16 kHz PCM",
             )
+
         try:
             probability = await asyncio.wait_for(
                 asyncio.to_thread(self._predict, pcm16),
@@ -94,18 +98,34 @@ class SmartTurnDetector:
                 error=str(exc),
             )
 
-    def _predict(self, pcm16: bytes) -> float:
-        import numpy as np
+    async def unload(self) -> None:
+        """Release the ONNX session after any native inference has finished."""
+        await asyncio.to_thread(self._unload_sync)
 
-        audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        maximum = 8 * 16000
-        if audio.size > maximum:
-            audio = audio[-maximum:]
-        elif audio.size < maximum:
-            audio = np.pad(audio, (maximum - audio.size, 0))
-        features = np.expand_dims(self._feature_extractor(audio), axis=0)
-        outputs = self._session.run(None, {"input_features": features})
-        return max(0.0, min(1.0, float(outputs[0][0].item())))
+    def _unload_sync(self) -> None:
+        with self._inference_lock:
+            session = self._session
+            self._session = None
+            self._feature_extractor = None
+            self.error = "Smart Turn model is unloaded"
+        del session
+        gc.collect()
+
+    def _predict(self, pcm16: bytes) -> float:
+        with self._inference_lock:
+            import numpy as np
+
+            if self._session is None or self._feature_extractor is None:
+                raise RuntimeError("Smart Turn model is unloaded")
+            audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+            maximum = 8 * 16000
+            if audio.size > maximum:
+                audio = audio[-maximum:]
+            elif audio.size < maximum:
+                audio = np.pad(audio, (maximum - audio.size, 0))
+            features = np.expand_dims(self._feature_extractor(audio), axis=0)
+            outputs = self._session.run(None, {"input_features": features})
+            return max(0.0, min(1.0, float(outputs[0][0].item())))
 
 
 class _WhisperLogMelExtractor:

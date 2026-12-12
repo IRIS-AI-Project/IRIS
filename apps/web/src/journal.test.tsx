@@ -221,7 +221,7 @@ describe("JournalPage token dialog interaction", () => {
 
     // Click on the header token button
     const headerTokenBtn = await screen.findByTitle("Нажмите для просмотра статистики токенов диалога");
-    expect(screen.getByText("2 сообщения")).toBeInTheDocument();
+    expect(screen.getByText("2 сообщения", { selector: ".journal-header-count-label" })).toBeInTheDocument();
     expect(headerTokenBtn).toHaveTextContent("408 ток.");
     fireEvent.click(headerTokenBtn);
 

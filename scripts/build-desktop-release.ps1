@@ -3,6 +3,8 @@ param(
     [switch]$SkipDependencyInstall,
     [switch]$ReuseCore,
     [switch]$AppOnly,
+    [ValidateSet("2D", "3D")]
+    [string]$AvatarProfile = "2D",
     [string]$AvatarPackage,
     [string]$AvatarPackageSha256,
     [string]$ArtifactDirectory = "artifacts",
@@ -19,15 +21,32 @@ $releaseEnvironment = Join-Path $root "build\release-venv"
 $python = Join-Path $releaseEnvironment "Scripts\python.exe"
 $desktop = Join-Path $root "apps\desktop"
 $tauri = Join-Path $desktop "src-tauri"
-$output = Join-Path $root "build\core"
-$avatarResource = Join-Path $root "apps\avatar-unity\Builds\NeuroAsistAvatar"
-$avatarExecutable = Join-Path $avatarResource "NeuroAsistAvatar.exe"
+$cargoTargetRoot = if ($env:CARGO_TARGET_DIR) {
+    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+} else {
+    Join-Path $tauri "target"
+}
+$tauriReleaseOutput = Join-Path $cargoTargetRoot "release"
+$releaseBuildRoot = if ($env:NEUROASIST_RELEASE_BUILD_DIR) {
+    [IO.Path]::GetFullPath($env:NEUROASIST_RELEASE_BUILD_DIR)
+} else {
+    Join-Path $root "build"
+}
+$output = Join-Path $releaseBuildRoot "core"
+$avatarResource = $null
 $avatarReceipt = $null
+$includeUnityAvatar = $AvatarProfile -eq "3D"
 $version = (Get-Content -Raw -LiteralPath (Join-Path $root "VERSION")).Trim()
 $artifactRoot = if ([IO.Path]::IsPathFullyQualified($ArtifactDirectory)) {
     $ArtifactDirectory
 } else {
     Join-Path $root $ArtifactDirectory
+}
+
+$artifactStem = "iris-$version"
+if ($includeUnityAvatar) {
+    $artifactRoot = Join-Path $artifactRoot "private-3d"
+    $artifactStem = "iris-$version-private-3d"
 }
 
 function Assert-LastExitCode([string]$Step) {
@@ -84,29 +103,27 @@ if ($RequireCleanWorktree) {
 if (-not (Test-Path -LiteralPath $bootstrapPython)) {
     throw "Bootstrap Python virtual environment not found at $bootstrapPython"
 }
-if ($AvatarPackage) {
-    if (-not $AvatarPackageSha256) { throw "-AvatarPackage requires the independently pinned -AvatarPackageSha256." }
+if (-not $includeUnityAvatar -and ($AvatarPackage -or $AvatarPackageSha256)) {
+    throw "-AvatarPackage and -AvatarPackageSha256 require -AvatarProfile 3D."
+}
+if ($includeUnityAvatar) {
+    if (-not $AvatarPackage -or -not $AvatarPackageSha256) {
+        throw "The private 3D profile requires -AvatarPackage and its independently pinned -AvatarPackageSha256."
+    }
     $avatarResource = Join-Path $root ("build\avatar-input\" + [guid]::NewGuid().ToString("N"))
     $avatarReceipt = "$avatarResource.json"
     & $bootstrapPython (Join-Path $root "scripts\avatar_assets.py") install-player `
         --archive $AvatarPackage --sha256 $AvatarPackageSha256 --output $avatarResource --receipt $avatarReceipt
     Assert-LastExitCode "Verifying the private Unity Player package"
-    $avatarExecutable = Join-Path $avatarResource "NeuroAsistAvatar.exe"
+    & $bootstrapPython (Join-Path $root "scripts\avatar_assets.py") check-player --player $avatarResource
+    Assert-LastExitCode "Checking the Unity Player for source assets"
 }
-elseif ($AvatarPackageSha256) { throw "-AvatarPackageSha256 requires -AvatarPackage." }
-if (-not (Test-Path -LiteralPath $avatarExecutable)) {
-    throw "Release build requires a verified Unity Player package (-AvatarPackage/-AvatarPackageSha256), or an existing local Player at $avatarExecutable. See Docs/avatar-distribution.md."
-}
-& $bootstrapPython (Join-Path $root "scripts\avatar_assets.py") check-player --player $avatarResource
-Assert-LastExitCode "Checking the Unity Player for source assets"
 
 & $bootstrapPython (Join-Path $root "scripts\check_docs.py")
 Assert-LastExitCode "Validating release metadata and documentation"
-$sourceRecord = Join-Path $root "build\preinstaller-source.json"
-if ($AppOnly) {
-    & $bootstrapPython (Join-Path $root "scripts\check_preinstaller_app.py") --record-source --output $sourceRecord
-    Assert-LastExitCode "Recording build sources"
-}
+$sourceRecord = Join-Path $root "build\release-source-$([guid]::NewGuid().ToString('N')).json"
+& $bootstrapPython (Join-Path $root "scripts\check_preinstaller_app.py") --record-source --output $sourceRecord
+Assert-LastExitCode "Recording build sources"
 
 & (Join-Path $PSScriptRoot "prepare-release-python.ps1") `
     -PyAVWheelPath $PyAVWheelPath -SkipDependencyInstall:$SkipDependencyInstall
@@ -167,8 +184,8 @@ if ($ReuseCore) {
         --collect-all av `
         --exclude-module matplotlib `
         --distpath $output `
-        --workpath (Join-Path $root "build\pyinstaller-work") `
-        --specpath (Join-Path $root "build\pyinstaller-spec") `
+        --workpath (Join-Path $releaseBuildRoot "pyinstaller-work") `
+        --specpath (Join-Path $releaseBuildRoot "pyinstaller-spec") `
         (Join-Path $root "apps\backend\desktop_entry.py")
     Assert-LastExitCode "Building the Neuro Core sidecar"
     if (-not (Test-Path -LiteralPath $coreExecutable)) {
@@ -180,19 +197,34 @@ Remove-CudaLibraries $coreResource
 
 # User-downloaded voice assets must never become installer resources, even
 # when reusing an existing core tree. Check before Tauri invokes NSIS.
-& $python (Join-Path $root "scripts\check_release_artifact.py") --models-only `
-    --staging $coreResource --staging $avatarResource --staging $legalResource
+$modelScanArguments = @("--models-only", "--staging", $coreResource, "--staging", $legalResource)
+if ($includeUnityAvatar) { $modelScanArguments += @("--staging", $avatarResource) }
+& $python (Join-Path $root "scripts\check_release_artifact.py") @modelScanArguments
 Assert-LastExitCode "Checking download-only model delivery"
 
 # Add the complete onedir tree as a Tauri resource only for the release build.
 # The Rust shell launches core/neuroasist-core.exe directly, so Windows does
 # not unpack a 442 MB onefile executable on every cold start.
 $overridePath = Join-Path $root "build\tauri-release.config.json"
-$override = @{ bundle = @{ resources = @{ "../../../build/core/neuroasist-core" = "core" } } }
-$avatarConfigPath = [IO.Path]::GetFullPath($avatarResource).Replace('\', '/')
-$override.bundle.resources[$avatarConfigPath] = "avatar"
+$coreConfigPath = [IO.Path]::GetRelativePath($tauri, $coreResource)
+if ([IO.Path]::IsPathFullyQualified($coreConfigPath)) {
+    # Tauri normalizes resource paths relative to its project and drops the
+    # drive prefix. Stage a copy on the project drive for cross-drive builds.
+    $bundleStage = Join-Path $root "build\release-bundle-$legalBuildId"
+    New-Item -ItemType Directory -Path $bundleStage | Out-Null
+    $bundledCore = Join-Path $bundleStage "neuroasist-core"
+    Copy-Item -LiteralPath $coreResource -Destination $bundledCore -Recurse
+    $coreConfigPath = [IO.Path]::GetRelativePath($tauri, $bundledCore)
+}
+$override = @{ bundle = @{ resources = @{} } }
+$override.bundle.resources[$coreConfigPath.Replace('\', '/')] = "core"
+if ($includeUnityAvatar) {
+    $avatarConfigPath = [IO.Path]::GetRelativePath($tauri, $avatarResource).Replace('\', '/')
+    $override.bundle.resources[$avatarConfigPath] = "avatar"
+}
 $override.bundle.resources["../../../build/legal-resources/$legalBuildId"] = "legal"
 $buildArguments = @("--config", $overridePath)
+if ($includeUnityAvatar) { $buildArguments += @("--features", "unity-avatar") }
 if ($AppOnly) {
     $buildArguments += "--no-bundle"
 } else {
@@ -210,6 +242,7 @@ if ($AppOnly) {
     }
 }
 $override | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath $overridePath
+$desktopBuildStarted = [DateTime]::UtcNow
 npm --prefix $desktop run build -- @buildArguments
 Assert-LastExitCode "Building the desktop application"
 
@@ -218,28 +251,31 @@ $smokeScript = Join-Path $root "scripts\smoke_packaged_runtime.ps1"
 Assert-LastExitCode "Smoking the packaged core"
 
 if ($AppOnly) {
-    $applicationDirectory = Join-Path $artifactRoot "iris-$version-app"
+    $applicationDirectory = Join-Path $artifactRoot "$artifactStem-app"
     New-Item -ItemType Directory -Force -Path $applicationDirectory | Out-Null
     if (@(Get-ChildItem -LiteralPath $applicationDirectory -Force).Count -ne 0) {
         throw "Application staging directory must be empty: $applicationDirectory. Choose a new -ArtifactDirectory."
     }
-    Copy-Item -LiteralPath (Join-Path $tauri "target\release\neuroasist-desktop.exe") -Destination (Join-Path $applicationDirectory "Iris.exe")
+    Copy-Item -LiteralPath (Join-Path $tauriReleaseOutput "neuroasist-desktop.exe") -Destination (Join-Path $applicationDirectory "Iris.exe")
     Copy-Item -LiteralPath $coreResource -Destination (Join-Path $applicationDirectory "core") -Recurse
-    New-Item -ItemType Directory -Path (Join-Path $applicationDirectory "avatar") | Out-Null
-    Get-ChildItem -LiteralPath $avatarResource -Force | Where-Object { $_.Name -ne ".gitkeep" -and $_.Name -notlike "*DoNotShip*" } | Copy-Item -Destination (Join-Path $applicationDirectory "avatar") -Recurse
+    if ($includeUnityAvatar) {
+        New-Item -ItemType Directory -Path (Join-Path $applicationDirectory "avatar") | Out-Null
+        Get-ChildItem -LiteralPath $avatarResource -Force | Where-Object { $_.Name -ne ".gitkeep" -and $_.Name -notlike "*DoNotShip*" } | Copy-Item -Destination (Join-Path $applicationDirectory "avatar") -Recurse
+    }
     Get-ChildItem -LiteralPath $legalResource -Force | Copy-Item -Destination $applicationDirectory -Recurse
-    & $python (Join-Path $root "scripts\check_preinstaller_app.py") --app $applicationDirectory --source-record $sourceRecord --output (Join-Path $artifactRoot "iris-$version-app-manifest.json")
+    & $python (Join-Path $root "scripts\check_preinstaller_app.py") --app $applicationDirectory --source-record $sourceRecord --avatar-profile $AvatarProfile --output (Join-Path $artifactRoot "$artifactStem-app-manifest.json")
     Assert-LastExitCode "Validating the staged application"
     Write-Host "Application candidate without installer: $applicationDirectory"
     return
 }
 
-$installerDirectory = Join-Path $tauri "target\release\bundle\nsis"
+$installerDirectory = Join-Path $tauriReleaseOutput "bundle\nsis"
 $installer = Get-ChildItem -LiteralPath $installerDirectory -Filter "*.exe" -File |
-    Sort-Object LastWriteTime -Descending |
+    Where-Object { $_.LastWriteTimeUtc -ge $desktopBuildStarted } |
+    Sort-Object LastWriteTimeUtc -Descending |
     Select-Object -First 1
 if ($null -eq $installer) {
-    throw "NSIS build did not produce an installer in $installerDirectory"
+    throw "NSIS build did not produce a new installer in $installerDirectory"
 }
 
 $signingStatus = "unsigned"
@@ -255,18 +291,27 @@ if ($SigningCertificateThumbprint) {
 }
 
 New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
-$publishedInstaller = Join-Path $artifactRoot $installer.Name
-Copy-Item -LiteralPath $installer.FullName -Destination $publishedInstaller -Force
-$manifest = Join-Path $artifactRoot "iris-$version-release-manifest.json"
-& $python (Join-Path $root "scripts\check_release_artifact.py") `
-    --artifact $publishedInstaller `
-    --staging $coreResource `
-    --staging $avatarResource `
-    --staging $legalResource `
-    --version $version `
-    --signing-status $signingStatus `
-    --output $manifest
+$installerName = if ($includeUnityAvatar) { "PRIVATE-3D-$($installer.Name)" } else { $installer.Name }
+$publishedInstaller = Join-Path $artifactRoot $installerName
+$manifest = Join-Path $artifactRoot "$artifactStem-release-manifest.json"
+if ((Test-Path -LiteralPath $publishedInstaller) -or (Test-Path -LiteralPath $manifest)) {
+    throw "Installer output already exists. Choose a new -ArtifactDirectory: $artifactRoot"
+}
+$releaseValidationArguments = @(
+    "--artifact", $installer.FullName,
+    "--installer-name", $installerName,
+    "--source-record", $sourceRecord,
+    "--staging", $coreResource,
+    "--staging", $legalResource,
+    "--version", $version,
+    "--signing-status", $signingStatus,
+    "--avatar-profile", $AvatarProfile,
+    "--output", $manifest
+)
+if ($includeUnityAvatar) { $releaseValidationArguments += @("--staging", $avatarResource) }
+& $python (Join-Path $root "scripts\check_release_artifact.py") @releaseValidationArguments
 Assert-LastExitCode "Validating release artifact contents and manifest"
+Copy-Item -LiteralPath $installer.FullName -Destination $publishedInstaller
 
 Write-Host "Release candidate installer: $publishedInstaller"
 Write-Host "Release candidate manifest: $manifest"

@@ -4,6 +4,7 @@ interface Window {
     apiToken: string;
     wsEventsUrl: string;
     safeMode: boolean;
+    unityAvatar?: boolean;
     coreStatus: "starting" | "ready" | "failed" | "crashed";
     coreError?: string | null;
   };

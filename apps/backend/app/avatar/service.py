@@ -60,6 +60,7 @@ class AvatarService:
         self.emotion_engine = emotion_engine or EmotionEngine()
         self.overlay = overlay or OverlayPayload()
         self.audio_muted = audio_muted
+        self.game_mode_paused = False
         self.render_quality = render_quality or RenderQualityPayload()
         self.on_overlay_bounds_changed = on_overlay_bounds_changed
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -477,7 +478,10 @@ class AvatarService:
         protocol_version: int = 1,
         min_protocol_version: int = 1,
     ) -> BroadcastResult:
-        if not self.enabled:
+        if not self.enabled or (
+            self.game_mode_paused
+            and (message_type == "avatar.speak" or message_type.startswith("avatar.stream."))
+        ):
             return BroadcastResult(attempted=0, sent=0, failed=0, skipped=True)
         frame = OutgoingMessage(
             protocol_version=protocol_version,

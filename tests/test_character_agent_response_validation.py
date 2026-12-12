@@ -301,8 +301,9 @@ def test_handle_user_message_keeps_dynamic_state_out_of_static_cache_prefix() ->
 
     assert provider.messages[0] == ChatMessage(role="system", content=character_json_prompt())
     assert marker not in provider.messages[0].content
-    assert provider.messages[1].role == "system"
-    assert marker in provider.messages[1].content
+    dynamic_messages = [message for message in provider.messages[1:-1] if marker in message.content]
+    assert len(dynamic_messages) == 1
+    assert dynamic_messages[0].role == "system"
     assert "Режим street" in provider.messages[-2].content
     assert provider.messages[-1] == ChatMessage(role="user", content="Привет")
 

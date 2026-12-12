@@ -21,7 +21,7 @@ import { ApiKeysSettings } from "../components/ApiKeysSettings";
 import { useRuntimeSettingsAutosave, type RuntimeSettingsPatch, type AutoSaveStatus } from "../settingsAutosave";
 
 import { getSettings, getPronunciations, getSttTerms, updatePronunciations, updateSttTerms } from "../api";
-import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, EventLevel, PublicSettings, InterfaceLocale, VoicePreparationMode } from "../types";
+import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, EventLevel, PublicSettings, InterfaceLocale, ReminderSnoozeMinutes, GameModePreferences, VoicePreparationMode, ReadinessResponse } from "../types";
 
 import { getAudioDeviceCatalog, type AudioDeviceCatalog, type AudioDeviceOption } from "../audio-devices";
 import { type MicrophoneProfile } from "../vad";
@@ -36,6 +36,8 @@ import { StartupSpeedSetting } from "../components/StartupSpeedSetting";
 import { isDesktopApp } from "../desktop";
 
 import { WindowSettings } from "../components/WindowSettings";
+import { DEFAULT_GAME_MODE_PREFERENCES } from "../game-mode";
+import { GameModeSettings } from "./GameModeSettings";
 import { AppDialog } from "../components/AppDialog";
 import { AppSwitch } from "../components/AppSwitch";
 import { InfoRow } from "../components/InfoRow";
@@ -267,6 +269,9 @@ export function SettingsPage({
   onInterfaceLocaleChange,
   onSettingsChanged,
   onShowVoicePreparation,
+  readiness,
+  onVoicePreparationAction,
+  onRefreshReadiness,
   qaStudioEnabled,
   onToggleQaStudioEnabled,
   onOpenQaStudio,
@@ -285,6 +290,9 @@ export function SettingsPage({
   onInterfaceLocaleChange: (locale: InterfaceLocale) => void;
   onSettingsChanged: (settings: PublicSettings) => void;
   onShowVoicePreparation?: () => void;
+  readiness?: ReadinessResponse | null;
+  onVoicePreparationAction?: (action: "unload" | "restore") => Promise<void>;
+  onRefreshReadiness?: () => Promise<ReadinessResponse | null>;
   qaStudioEnabled?: boolean;
   onToggleQaStudioEnabled?: (enabled: boolean) => void;
   onOpenQaStudio?: () => void;
@@ -303,6 +311,10 @@ export function SettingsPage({
   const [voicePreparationMode, setVoicePreparationMode] = useState<VoicePreparationMode>(settings?.voice_preparation_mode ?? "background");
   const [developerModeEnabled, setDeveloperModeEnabled] = useState(Boolean(settings?.developer_mode_enabled));
   const [backgroundConversationNotificationsEnabled, setBackgroundConversationNotificationsEnabled] = useState(true);
+  const [reminderVoiceEnabled, setReminderVoiceEnabled] = useState(settings?.reminder_voice_enabled ?? true);
+  const [reminderSystemEnabled, setReminderSystemEnabled] = useState(settings?.reminder_system_notifications_enabled ?? true);
+  const [reminderSnoozeMinutes, setReminderSnoozeMinutes] = useState<ReminderSnoozeMinutes>(settings?.reminder_snooze_minutes ?? 15);
+  const [gameModeSettings, setGameModeSettings] = useState<GameModePreferences>(settings?.game_mode ?? DEFAULT_GAME_MODE_PREFERENCES);
   const [voiceLanguage, setVoiceLanguage] = useState("ru");
   const [voiceMicrophoneProfile, setVoiceMicrophoneProfile] = useState<MicrophoneProfile>("balanced");
   const [voiceInputDeviceId, setVoiceInputDeviceId] = useState("");
@@ -315,7 +327,6 @@ export function SettingsPage({
   });
   const [audioDevicesLoading, setAudioDevicesLoading] = useState(false);
   const [audioDevicesMessage, setAudioDevicesMessage] = useState<string | null>(null);
-  const [voiceTtsVoice, setVoiceTtsVoice] = useState("");
   const [voiceTtsStyle, setVoiceTtsStyle] = useState("auto");
   const [voiceExpressionLevel, setVoiceExpressionLevel] = useState("natural");
   const [pronunciationsText, setPronunciationsText] = useState("");
@@ -356,9 +367,13 @@ export function SettingsPage({
       voice_preparation_mode: setVoicePreparationMode,
       developer_mode_enabled: setDeveloperModeEnabled,
       background_conversation_notifications_enabled: setBackgroundConversationNotificationsEnabled,
+      reminder_voice_enabled: value => setReminderVoiceEnabled(value ?? true),
+      reminder_system_notifications_enabled: value => setReminderSystemEnabled(value ?? true),
+      reminder_snooze_minutes: value => setReminderSnoozeMinutes(value ?? 15),
+      game_mode: value => setGameModeSettings(value ?? DEFAULT_GAME_MODE_PREFERENCES),
       voice_language: setVoiceLanguage, voice_microphone_profile: setVoiceMicrophoneProfile,
       voice_input_device_id: setVoiceInputDeviceId, voice_output_device_id: setVoiceOutputDeviceId,
-      voice_tts_voice: setVoiceTtsVoice, voice_tts_style: setVoiceTtsStyle, voice_tts_expression_level: setVoiceExpressionLevel, voice_playback_rate: setVoicePlaybackRate,
+      voice_tts_style: setVoiceTtsStyle, voice_tts_expression_level: setVoiceExpressionLevel, voice_playback_rate: setVoicePlaybackRate,
       voice_live_playback_prebuffer_segments: setPrebufferSegments,
       voice_live_playback_prebuffer_ms: setPrebufferMs,
       memory_mode: setMemoryMode, memory_incognito: setMemoryIncognito,
@@ -409,11 +424,14 @@ export function SettingsPage({
     setVoicePreparationMode(nextSettings.voice_preparation_mode ?? "background");
     setDeveloperModeEnabled(Boolean(nextSettings.developer_mode_enabled));
     setBackgroundConversationNotificationsEnabled(nextSettings.background_conversation_notifications_enabled ?? true);
+    setReminderVoiceEnabled(nextSettings.reminder_voice_enabled ?? true);
+    setReminderSystemEnabled(nextSettings.reminder_system_notifications_enabled ?? true);
+    setReminderSnoozeMinutes(nextSettings.reminder_snooze_minutes ?? 15);
+    setGameModeSettings(nextSettings.game_mode ?? DEFAULT_GAME_MODE_PREFERENCES);
     setVoiceLanguage(nextSettings.voice_language);
     setVoiceMicrophoneProfile(nextSettings.voice_microphone_profile ?? "balanced");
     setVoiceInputDeviceId(nextSettings.voice_input_device_id ?? "");
     setVoiceOutputDeviceId(nextSettings.voice_output_device_id ?? "");
-    setVoiceTtsVoice(nextSettings.voice_tts_voice);
     setVoiceTtsStyle(nextSettings.voice_tts_style);
     setVoiceExpressionLevel(nextSettings.voice_tts_expression_level);
     setVoicePlaybackRate(nextSettings.voice_playback_rate);
@@ -470,6 +488,12 @@ export function SettingsPage({
     setSaveStatusSection(activeSection);
     return autosave.save(patch, rollback);
   }, [autosave.save, activeSection]);
+
+  const updateGameModeSettings = useCallback((next: GameModePreferences) => {
+    const previous = gameModeSettings;
+    setGameModeSettings(next);
+    void saveRuntimeSetting({ game_mode: next }, () => setGameModeSettings(previous));
+  }, [gameModeSettings, saveRuntimeSetting]);
 
   const saveEnvironmentSetting = useCallback((patch: RuntimeSettingsPatch, rollback?: () => void,
     committed?: (next: PublicSettings) => void) => {
@@ -613,11 +637,8 @@ export function SettingsPage({
     );
   }
 
-  const ttsProviderLabel =
-    settings.voice_tts_provider === "teratts"
-      ? "TeraTTSv2"
-      : settings.voice_tts_provider;
-  const ttsRuntimeLabel = [ttsProviderLabel, settings.voice_tts_device?.toUpperCase()]
+  const ttsModelName = "TeraTTSv2 f1";
+  const ttsRuntimeLabel = [ttsModelName, settings.voice_tts_device?.toUpperCase()]
     .filter(Boolean)
     .join(" · ");
   const settingsSectionMeta = SETTINGS_SECTIONS;
@@ -737,7 +758,7 @@ export function SettingsPage({
           <InfoRow label="Уровень журнала" value={settings.log_level} />
           <InfoRow
             label="Голос"
-            value={`${settings.voice_language} / ${settings.voice_tts_voice} / ${settings.voice_playback_rate.toFixed(2)}x`}
+            value={`${settings.voice_language} / ${ttsModelName} / ${settings.voice_playback_rate.toFixed(2)}x`}
           />
         </div></Disclosure>
 
@@ -809,6 +830,17 @@ export function SettingsPage({
           {activeSection === "system-interface" && <section id="settings-system-window" tabIndex={-1} className="settings-section-anchor"><WindowSettings /></section>}
         </div>
 
+        <div className="form-grid settings-form" hidden={activeSection !== "game-mode"}>
+          <GameModeSettings
+            settings={gameModeSettings}
+            locale={interfaceLocale}
+            readiness={readiness ?? null}
+            onChange={updateGameModeSettings}
+            onVoicePreparationAction={onVoicePreparationAction ?? (async () => undefined)}
+            onRefreshReadiness={onRefreshReadiness ?? (async () => null)}
+          />
+        </div>
+
         <div className="form-grid settings-form" hidden={activeSection !== "notifications"}>
           <div className="settings-card">
             <SettingsSwitch
@@ -830,6 +862,32 @@ export function SettingsPage({
             <SettingsSwitch checked={environmentValues.web_search_notifications_enabled ?? settings.web_search_notifications_enabled ?? false}
               label="Показывать поиск в уведомлениях" description="Этапы поиска и источники. История сохраняется и без уведомлений."
               onChange={checked => void saveEnvironmentSetting({ web_search_notifications_enabled: checked })} />
+          </section>
+          <section id="settings-reminders" tabIndex={-1} className="settings-card settings-section-anchor">
+            <h3 className="settings-card-title">Напоминания</h3>
+            <SettingsSwitch checked={reminderVoiceEnabled} label="Озвучивать напоминания"
+              description="В голосовом диалоге Iris дождётся паузы и прочитает напоминание."
+              onChange={checked => {
+                setReminderVoiceEnabled(checked);
+                saveRuntimeSetting({ reminder_voice_enabled: checked }, () => setReminderVoiceEnabled(reminderVoiceEnabled));
+              }} />
+            <SettingsSwitch checked={reminderSystemEnabled} label="Показывать вне Iris"
+              description="Показывать отдельное уведомление поверх других окон, если это разрешено."
+              onChange={checked => {
+                setReminderSystemEnabled(checked);
+                saveRuntimeSetting({ reminder_system_notifications_enabled: checked }, () => setReminderSystemEnabled(reminderSystemEnabled));
+              }} />
+            <label>
+              На сколько откладывать
+              <CustomSelect aria-label="На сколько откладывать" value={String(reminderSnoozeMinutes)} onChange={event => {
+                const minutes = Number(event.target.value) as ReminderSnoozeMinutes;
+                setReminderSnoozeMinutes(minutes);
+                saveRuntimeSetting({ reminder_snooze_minutes: minutes }, () => setReminderSnoozeMinutes(reminderSnoozeMinutes));
+              }}>
+                {([5, 10, 15, 30, 60] as const).map(minutes =>
+                  <option key={minutes} value={minutes}>{minutes} {interfaceLocale === "en" ? "min" : "мин"}</option>)}
+              </CustomSelect>
+            </label>
           </section>
         </div>
         <div className="form-grid settings-form" hidden={activeSection !== "developer"}>
@@ -929,34 +987,14 @@ export function SettingsPage({
             <div className="settings-card-header">
               <div className="settings-card-header-main">
                 <div className="settings-card-title-group">
-                  <h3 className="settings-card-title">Как звучит Iris</h3>
-                  <p className="settings-card-subtitle">Выберите голос и настройте скорость речи.</p>
+                  <h3 className="settings-card-title">{ttsModelName}</h3>
+                  <p className="settings-card-subtitle">Настройте скорость и подачу речи.</p>
                 </div>
               </div>
 
             </div>
 
             <div className="settings-card-grid">
-              <label>
-                Голос {ttsProviderLabel}{settings.available_tts_voices.length === 1 && <small>Установлен один голос</small>}
-                <CustomSelect
-                  value={voiceTtsVoice}
-                  disabled={saving || settings.available_tts_voices.length < 2}
-                  onChange={(event) => {
-                    const nextValue = event.target.value;
-                    const previousValue = voiceTtsVoice;
-                    setVoiceTtsVoice(nextValue);
-                    saveRuntimeSetting({ voice_tts_voice: nextValue }, () => setVoiceTtsVoice(previousValue));
-                  }}
-                >
-                  {settings.available_tts_voices.map((availableVoice) => (
-                    <option key={availableVoice} value={availableVoice}>
-                      {availableVoice}
-                    </option>
-                  ))}
-                </CustomSelect>
-              </label>
-
               <label>
                 Скорость воспроизведения <strong>{voicePlaybackRate.toFixed(2)}×</strong>
                 <input

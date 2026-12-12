@@ -1,0 +1,470 @@
+{
+  "version": 1,
+  "canvas": {
+    "width": 96,
+    "height": 144,
+    "chestHeight": 74
+  },
+  "resampling": "nearest_alpha128_source_contour_repair",
+  "reference": {
+    "source": "frame_13.png_c45becea.png",
+    "size": [
+      96,
+      144
+    ],
+    "bbox": {
+      "x0": 10,
+      "y0": 8,
+      "x1": 84,
+      "y1": 137,
+      "width": 75,
+      "height": 130
+    },
+    "usedAsIdleReplacement": false
+  },
+  "frames": {
+    "hold_d0": {
+      "file": "hold_d0.png",
+      "source": "D0_7e266fe6.png",
+      "sourceSize": [
+        960,
+        1440
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 62,
+        "kind": "torso"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": true,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 40,
+        "outlineOuter": 58,
+        "outlineInner": 14
+      },
+      "bbox": {
+        "x0": 10,
+        "y0": 8,
+        "x1": 84,
+        "y1": 137,
+        "width": 75,
+        "height": 130
+      },
+      "note": "Held drag pose 0; torso/face align with standing idle."
+    },
+    "hold_d1": {
+      "file": "hold_d1.png",
+      "source": "D1_2ab2bb29.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 62,
+        "kind": "torso"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": true,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 54,
+        "outlineOuter": 83,
+        "outlineInner": 44
+      },
+      "bbox": {
+        "x0": 6,
+        "y0": 8,
+        "x1": 83,
+        "y1": 136,
+        "width": 78,
+        "height": 129
+      },
+      "note": "Held drag pose 1; swaying legs while torso/face align with idle."
+    },
+    "flight_f1": {
+      "file": "flight_f1.png",
+      "source": "F1_3c6f035e.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        -5,
+        0
+      ],
+      "anchor": {
+        "x": 52,
+        "y": 61,
+        "kind": "torso"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 46,
+        "outlineOuter": 84,
+        "outlineInner": 48
+      },
+      "bbox": {
+        "x0": 0,
+        "y0": 8,
+        "x1": 70,
+        "y1": 136,
+        "width": 71,
+        "height": 129
+      },
+      "note": "Flight pose 1; shifted -5px X to keep torso centered relative to flight_f2 without clipping hair."
+    },
+    "flight_f2": {
+      "file": "flight_f2.png",
+      "source": "F2_499299f6.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        -5,
+        0
+      ],
+      "anchor": {
+        "x": 52,
+        "y": 61,
+        "kind": "torso"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 52,
+        "outlineOuter": 115,
+        "outlineInner": 37
+      },
+      "bbox": {
+        "x0": 1,
+        "y0": 8,
+        "x1": 79,
+        "y1": 130,
+        "width": 79,
+        "height": 123
+      },
+      "note": "Flight pose 2; shifted -5px X matching flight_f1 torso/face alignment."
+    },
+    "flight_f3": {
+      "file": "flight_f3.png",
+      "source": "F3_158e455f.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 61,
+        "kind": "torso"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 30,
+        "outlineOuter": 31,
+        "outlineInner": 24
+      },
+      "bbox": {
+        "x0": 10,
+        "y0": 8,
+        "x1": 84,
+        "y1": 130,
+        "width": 75,
+        "height": 123
+      },
+      "note": "Flight pre-landing pose 3; upright torso approaching seat."
+    },
+    "landing_a1_touchdown": {
+      "file": "landing_a1_touchdown.png",
+      "source": "A1_8574da71.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 85,
+        "kind": "seat"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 0,
+        "outlineOuter": 0,
+        "outlineInner": 0
+      },
+      "bbox": {
+        "x0": 10,
+        "y0": 8,
+        "x1": 84,
+        "y1": 135,
+        "width": 75,
+        "height": 128
+      },
+      "note": "Landing frame 1 (A1_8574da71): right arm hovering above lap before settle; seat at y=85."
+    },
+    "landing_a2_settle": {
+      "file": "landing_a2_settle.png",
+      "source": "A2_57b5a02d.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 85,
+        "kind": "seat"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 0,
+        "outlineOuter": 0,
+        "outlineInner": 0
+      },
+      "bbox": {
+        "x0": 8,
+        "y0": 10,
+        "x1": 85,
+        "y1": 135,
+        "width": 78,
+        "height": 126
+      },
+      "note": "Landing frame 2 (A2_57b5a02d): head cushion dip (+2..3px Y) while seat contact stays at y=85."
+    },
+    "sit_s0": {
+      "file": "sit_s0.png",
+      "source": "S0_733fa611.png",
+      "sourceSize": [
+        960,
+        1440
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 85,
+        "kind": "seat"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": true,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 0,
+        "outlineOuter": 0,
+        "outlineInner": 0
+      },
+      "bbox": {
+        "x0": 10,
+        "y0": 8,
+        "x1": 84,
+        "y1": 135,
+        "width": 75,
+        "height": 128
+      },
+      "note": "Seated pose 0; seat contact at y=85, face aligns with idle."
+    },
+    "sit_s1": {
+      "file": "sit_s1.png",
+      "source": "S1_b7563e9b.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 85,
+        "kind": "seat"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": true,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 0,
+        "outlineOuter": 0,
+        "outlineInner": 0
+      },
+      "bbox": {
+        "x0": 10,
+        "y0": 8,
+        "x1": 84,
+        "y1": 135,
+        "width": 75,
+        "height": 128
+      },
+      "note": "Seated pose 1 (subtle leg/hand shift); seat contact at y=85, face aligns with idle."
+    },
+    "lie_l0": {
+      "file": "lie_l0.png",
+      "source": "L0_fc8ac3b6.png",
+      "sourceSize": [
+        960,
+        1440
+      ],
+      "shift": [
+        1,
+        34
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 137,
+        "kind": "surface"
+      },
+      "defaultFacing": "left",
+      "faceOverlay": false,
+      "chestCropY": 74,
+      "repairedPixels": {
+        "strand": 36,
+        "outlineOuter": 11,
+        "outlineInner": 2
+      },
+      "bbox": {
+        "x0": 3,
+        "y0": 76,
+        "x1": 93,
+        "y1": 137,
+        "width": 91,
+        "height": 62
+      },
+      "note": "Lying pose L0; shifted (+1, +34) to center horizontally around x=48 and align floor contact to y=137."
+    }
+  },
+  "sequences": {
+    "hold": {
+      "loop": true,
+      "frames": [
+        {
+          "id": "hold_d0",
+          "ms": 260
+        },
+        {
+          "id": "hold_d1",
+          "ms": 260
+        }
+      ]
+    },
+    "flight": {
+      "loop": false,
+      "frames": [
+        {
+          "id": "flight_f1",
+          "ms": 130
+        },
+        {
+          "id": "flight_f2",
+          "ms": 130
+        },
+        {
+          "id": "flight_f3",
+          "ms": 140
+        }
+      ]
+    },
+    "landing": {
+      "loop": false,
+      "frames": [
+        {
+          "id": "landing_a1_touchdown",
+          "ms": 120
+        },
+        {
+          "id": "landing_a2_settle",
+          "ms": 140
+        }
+      ]
+    },
+    "sit": {
+      "loop": true,
+      "frames": [
+        {
+          "id": "sit_s0",
+          "ms": 5600
+        },
+        {
+          "id": "sit_s1",
+          "ms": 800
+        }
+      ]
+    },
+    "lie": {
+      "loop": true,
+      "frames": [
+        {
+          "id": "lie_l0",
+          "ms": 1000
+        }
+      ]
+    }
+  },
+  "alternates": {
+    "landing_a1_alt": {
+      "file": "landing_a1_alt.png",
+      "source": "A1_e0e8242c.png",
+      "sourceSize": [
+        832,
+        1248
+      ],
+      "shift": [
+        0,
+        0
+      ],
+      "anchor": {
+        "x": 48,
+        "y": 85,
+        "kind": "seat"
+      },
+      "defaultFacing": "right",
+      "faceOverlay": false,
+      "chestCropY": 0,
+      "repairedPixels": {
+        "strand": 0,
+        "outlineOuter": 0,
+        "outlineInner": 1
+      },
+      "bbox": {
+        "x0": 11,
+        "y0": 8,
+        "x1": 85,
+        "y1": 135,
+        "width": 75,
+        "height": 128
+      },
+      "note": "Alternate A1_e0e8242c preserved separately; excluded from active landing sequence because body duplicates S0 while face diverges."
+    }
+  }
+}

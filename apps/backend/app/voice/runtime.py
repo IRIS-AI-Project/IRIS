@@ -2,9 +2,40 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
+from typing import ParamSpec, TypeVar
 
 logger = logging.getLogger(__name__)
+
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+class NativeVoiceWork:
+    """Keep track of native calls after the coroutine waiting on them is cancelled."""
+
+    def __init__(self) -> None:
+        self._pending: set[asyncio.Task] = set()
+
+    def submit(self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> asyncio.Task[T]:
+        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        self._pending.add(task)
+        task.add_done_callback(self._forget)
+        return task
+
+    async def run(self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+        return await asyncio.shield(self.submit(fn, *args, **kwargs))
+
+    async def drain(self) -> None:
+        if self._pending:
+            await asyncio.shield(asyncio.gather(*self._pending, return_exceptions=True))
+
+    def _forget(self, task: asyncio.Task) -> None:
+        self._pending.discard(task)
+        if not task.cancelled():
+            task.exception()
 
 
 def configure_torch_threads(cpu_threads: int, interop_threads: int) -> dict[str, int]:

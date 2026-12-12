@@ -16,6 +16,7 @@ from typing import Awaitable, Callable
 from fastapi import WebSocket
 
 from apps.backend.app.voice.latency import VoiceLatencyTrace, latency_mark, latency_span, voice_trace_scope
+from apps.backend.app.voice.runtime import NativeVoiceWork
 
 from apps.backend.app.voice.audio import (
     CANONICAL_FORMAT,
@@ -458,6 +459,17 @@ class VoiceInputSessionManager:
         self._event_publisher = event_publisher or (lambda *_: None)
         self._latency_journal = latency_journal
         self._sessions: dict[str, InputSession] = {}
+        self.models_available = lambda: True
+        self.game_mode_paused = False
+        self._vad_work = NativeVoiceWork()
+        self._closing_sessions = 0
+
+    @property
+    def busy(self) -> bool:
+        return bool(self._sessions or self._closing_sessions)
+
+    async def drain_vad(self) -> None:
+        await self._vad_work.drain()
 
     @property
     def vad_status(self) -> dict[str, object]:
@@ -523,17 +535,21 @@ class VoiceInputSessionManager:
         session.closed = True
         session.connection.invalidate()
         self._sessions.pop(session_id, None)
-        await self._settle_session_tasks(session, cancel=True)
-        if session.live_stt is not None:
-            await session.live_stt.close()
-            session.live_stt = None
-        session.utterance = None
-        session.pending_turn.clear()
-        session.pending_candidate_id = None
-        if session.vad_stream is not None:
-            session.vad_stream.reset()
-        session.vad_stream = None
-        session.normalizer = None
+        self._closing_sessions += 1
+        try:
+            await self._settle_session_tasks(session, cancel=True)
+            if session.live_stt is not None:
+                await session.live_stt.close()
+                session.live_stt = None
+            session.utterance = None
+            session.pending_turn.clear()
+            session.pending_candidate_id = None
+            if session.vad_stream is not None:
+                session.vad_stream.reset()
+            session.vad_stream = None
+            session.normalizer = None
+        finally:
+            self._closing_sessions -= 1
         return True
 
     def current_connection(self, session_id: str) -> InputConnection | None:
@@ -552,6 +568,7 @@ class VoiceInputSessionManager:
 
     async def close(self) -> None:
         """Cancel and await all per-session work during application shutdown."""
+        await self.drain_vad()
         sessions = tuple(self._sessions.values())
         for session in sessions:
             removed = await self.unregister(
@@ -570,6 +587,9 @@ class VoiceInputSessionManager:
         connection: InputConnection | None = None,
         finalize_active: bool = True,
     ) -> None:
+        if self.game_mode_paused:
+            await self.close_session(session_id, connection)
+            return
         session = self._sessions.get(session_id)
         if session is None or (connection is not None and session.connection is not connection):
             return
@@ -620,11 +640,13 @@ class VoiceInputSessionManager:
         capture_supported_constraints: dict | None = None,
     ) -> None:
         session = self._sessions[session_id]
-        if session.closed or not session.connection.lease.active:
+        if self.game_mode_paused or not self.models_available() or session.closed or not session.connection.lease.active:
             return
         # Reconfiguring capture is a new lifecycle within the same socket.
         # Drain old asynchronous endpoint/STT work before resetting its state.
         await self._settle_session_tasks(session, cancel=True)
+        if self.game_mode_paused or not self.models_available() or session.closed:
+            return
         if not 8_000 <= sample_rate <= 96_000 or channels != 1:
             raise ValueError("PCM input requires mono audio between 8 and 96 kHz")
         if audio_format != CANONICAL_FORMAT:
@@ -718,7 +740,7 @@ class VoiceInputSessionManager:
     ) -> None:
         session = self._sessions.get(session_id)
         if (
-            session is None
+            self.game_mode_paused or session is None
             or (connection is not None and session.connection is not connection)
             or not pcm16
         ):
@@ -758,12 +780,16 @@ class VoiceInputSessionManager:
                 # Torch inference is synchronous. Running it in the asyncio
                 # loop stalls PCM ingestion, event delivery, and TTS playback
                 # on every ~20 ms browser frame.
-                observations = await asyncio.to_thread(vad_stream.feed, pcm16)
+                observations = await self._vad_work.run(vad_stream.feed, pcm16)
             else:
                 observations = vad_stream.feed(pcm16)
         except VadRuntimeError as exc:
+            if self.game_mode_paused or session.closed:
+                return
             await self._switch_to_energy(session, str(exc))
             observations = session.vad_stream.feed(pcm16)
+        if self.game_mode_paused or session.closed:
+            return
         event = None
         for observation in observations:
             event = session.gate.feed(observation.value, observation.samples)

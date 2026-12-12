@@ -141,8 +141,8 @@ class DesktopAvatarLayout(ProtocolModel):
 class OverlayPayload(ProtocolModel):
     visible: bool = True
     always_on_top: bool = True
-    locked: bool = True
-    desktop_mode: Literal["waist", "full_body"] = "waist"
+    locked: bool = False
+    desktop_mode: Literal["waist", "full_body"] = "full_body"
     layouts: dict[Literal["waist", "full_body"], DesktopAvatarLayout] = Field(default_factory=dict)
     subtitles_enabled: bool = True
     subtitle_position: Literal["above", "below", "left", "right"] = "above"

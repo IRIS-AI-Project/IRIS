@@ -1,110 +1,130 @@
-import { emit } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { KeyRound, Plug, Settings2 } from "lucide-react";
-import { AppCheckbox } from "../components/AppCheckbox";
-import { AppDialog } from "../components/AppDialog";
-import { Disclosure } from "../components/Disclosure";
-import { MaterialButton } from "../components/MaterialButton";
 import { ApiError } from "../api";
-import { isDesktopApp } from "../desktop";
-import { closeEditor, EDITOR_SETTING_EVENT, getSkills, patchEditor, setPluginEnabled, toggleEditor, type BuiltinPluginStatus, type EditorAvailability, type SkillsCatalog } from "./api";
+import { AppDialog } from "../components/AppDialog";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { animate, animateStaggerCards, isTestEnvironment, prefersReducedMotion, stagger } from "../animations";
+import { AppCheckbox } from "../components/AppCheckbox";
+import { CustomSelect } from "../components/CustomSelect";
+import { LoadingRing } from "../components/LoadingRing";
+import { MaterialButton } from "../components/MaterialButton";
+import { SlidingSegments } from "../components/SlidingSegments";
+import {
+  IconInterfaceAlertAlarmBell2,
+  IconInterfaceAlertTriangle,
+  IconInterfaceArrowUpRight,
+  IconInterfaceEditQuill,
+  IconInterfaceKey,
+  IconInterfaceRefresh,
+  IconInterfaceSearch,
+  IconProgrammingModulePuzzle2,
+  IconProgrammingScript2,
+  IconTravelMapEarth1,
+} from "../CustomIcons";
+import { getSkills, setPluginEnabled, toggleEditor, type BuiltinPluginStatus, type ExternalSearchProvider } from "./api";
 import { DEFAULT_QUICK_ACTIONS, QUICK_ACTION_ORDER, QUICK_ACTIONS } from "./quickActions";
-import { SkillArtwork } from "./SkillArtwork";
+import { SkillCard, type SkillCardProps } from "./SkillCard";
+import { useSkillsCatalog, type SkillCategory, type SkillsFilter } from "./useSkillsCatalog";
 import "./skills.css";
 
-type SkillId = "web_search" | "reminders" | "text_editor" | "coding_agent";
+type SkillEntry = SkillCardProps & { kind: SkillCategory; isActive: boolean };
 
-const SKILLS: Record<SkillId, { title: string; description: string; art?: string }> = {
-  web_search: { title: "Поиск в интернете", description: "Ирис находит свежие сведения и проверяет факты по источникам." },
-  reminders: { title: "Напоминания", description: "Скажите Ирис, о чём и когда напомнить." },
-  text_editor: { title: "Редактор текста", description: "Исправляет, сокращает и переводит выделенный или вставленный текст." },
-  coding_agent: { title: "Coding Agent", description: "Выполняет задачи разработки в изолированной среде проекта." },
-};
+const FILTER_OPTIONS: ReadonlyArray<{ id: SkillsFilter; label: string }> = [
+  { id: "all", label: "Все" },
+  { id: "active", label: "Активные" },
+  { id: "builtin", label: "Встроенные" },
+  { id: "connectable", label: "Подключаемые" },
+];
 
-function SkillCard({ id, status, statusTone, children, note, error, settings }: {
-  id: SkillId;
-  status?: string;
-  statusTone?: "active" | "warning";
-  children?: ReactNode;
-  note?: string;
-  error?: ReactNode;
-  settings?: ReactNode;
-}) {
-  const { title, description, art } = SKILLS[id];
-  return (
-    <article className="skills-card" aria-labelledby={`skill-${id}`}>
-      <div className="skills-card-main">
-        <div className="skills-card-copy">
-          <h3 id={`skill-${id}`}>{title}</h3>
-          <p>{description}</p>
-          {note && <p className="skills-card-note">{note}</p>}
-        </div>
-        <div className="skills-card-art" aria-hidden="true">
-          {art ? <img src={art} alt="" loading="lazy" /> : <SkillArtwork id={id} />}
-        </div>
-      </div>
-      {(status || children || error) && <div className="skills-card-bottom">
-        <div className="skills-card-footer">
-          {status && <span className={statusTone ? `settings-status-pill is-${statusTone}` : "settings-status-pill"} role="status">{status}</span>}
-          {children && <div className="skills-card-actions">{children}</div>}
-        </div>
-        {error}
-        {settings}
-      </div>}
-    </article>
-  );
-}
-
-type CatalogState = { phase: "loading" | "failed" } | { phase: "ready"; data: SkillsCatalog };
-
-export function SkillsPage({ active, onOpenInternet, onOpenDeepSeek, onOpenCodingApi, onOpenCoding, onCodingAgentStatusChanged }: {
+export function SkillsPage({
+  active,
+  onOpenInternet,
+  onOpenDeepSeek,
+  onOpenTavily,
+  onRemindersChanged,
+  onOpenCoding,
+  onOpenCodingApi,
+  onCodingAgentStatusChanged,
+}: {
   active: boolean;
   onOpenInternet: () => void;
   onOpenDeepSeek: () => void;
-  onOpenCodingApi: () => void;
-  onOpenCoding: () => void;
-  onCodingAgentStatusChanged: (status: BuiltinPluginStatus | null) => void;
+  onOpenTavily?: () => void;
+  onRemindersChanged?: (enabled: boolean) => void;
+  onOpenCoding?: () => void;
+  onOpenCodingApi?: () => void;
+  onCodingAgentStatusChanged?: (status: BuiltinPluginStatus | null) => void;
 }) {
-  const [catalog, setCatalog] = useState<CatalogState>({ phase: "loading" });
-  const [attempt, setAttempt] = useState(0);
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState(false);
-  const [syncError, setSyncError] = useState<EditorAvailability | null>(null);
+  const {
+    catalog, data, desktop, editor, externalSearch, quickActions,
+    needsKey, searchNeedsKey, syncPending,
+    saving, saveError, savingReminders, remindersError, savingSearch, searchError,
+    activeById, activeCount, totalCount,
+    refresh, saveEditor, saveReminders, saveExternalSearch, patchEditor, updatePlugin,
+  } = useSkillsCatalog({ active, onRemindersChanged });
+
   const [codingAgentSaving, setCodingAgentSaving] = useState(false);
   const [codingAgentError, setCodingAgentError] = useState<string | null>(null);
   const [codingAgentUnavailable, setCodingAgentUnavailable] = useState(false);
   const [disableCodingAgentDialog, setDisableCodingAgentDialog] = useState(false);
   const [disableChoice, setDisableChoice] = useState<"wait" | "stop" | null>(null);
-  const savingRef = useRef(false);
   const codingAgentSavingRef = useRef(false);
-  const desktop = isDesktopApp();
+  const [filter, setFilter] = useState<SkillsFilter>("all");
+  const [quickOpen, setQuickOpen] = useState(false);
+  const pageRef = useRef<HTMLElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const refreshBtnRef = useRef<HTMLButtonElement>(null);
+  const didMountFilterRef = useRef(false);
 
   useEffect(() => {
-    if (!active || savingRef.current) return;
-    const controller = new AbortController();
-    setCatalog({ phase: "loading" });
-    void getSkills(controller.signal).then(
-      data => {
-        if (controller.signal.aborted) return;
-        setCatalog({ phase: "ready", data });
-        onCodingAgentStatusChanged(data.plugins?.["coding-agent"] ?? null);
-      },
-      () => { if (!controller.signal.aborted) setCatalog({ phase: "failed" }); },
-    );
-    return () => controller.abort();
-  }, [active, attempt, onCodingAgentStatusChanged]);
+    if (!editor?.enabled) setQuickOpen(false);
+  }, [editor?.enabled]);
 
-  const data = catalog.phase === "ready" ? catalog.data : null;
-  const editor = data?.text_editor;
-  const quickActions = editor?.quick_actions ?? DEFAULT_QUICK_ACTIONS;
-  const needsKey = desktop && editor?.model_available === false;
-  const syncPending = syncError !== null && editor?.revision === syncError.revision && editor.enabled === syncError.enabled;
+  useEffect(() => {
+    if (!active || !pageRef.current) return;
+    const motion = animateStaggerCards(pageRef.current, ".skills-reveal", 24);
+    return () => { motion?.revert(); };
+  }, [active]);
+
+  useLayoutEffect(() => {
+    if (!didMountFilterRef.current) { didMountFilterRef.current = true; return; }
+    if (!gridRef.current || isTestEnvironment()) return;
+    const cards = Array.from(gridRef.current.children) as HTMLElement[];
+    if (!cards.length) return;
+    const reduced = prefersReducedMotion();
+    const motion = animate(cards, {
+      opacity: [0.55, 1],
+      translateY: reduced ? 0 : [6, 0],
+      duration: reduced ? 100 : 200,
+      delay: reduced ? 0 : stagger(20),
+      ease: "outQuad",
+      onComplete: () => { cards.forEach(card => card.style.removeProperty("transform")); },
+    });
+    return () => { motion.revert(); };
+  }, [filter]);
+
+  useEffect(() => {
+    const icon = refreshBtnRef.current?.querySelector("svg");
+    if (!icon || catalog.phase !== "loading" || isTestEnvironment() || prefersReducedMotion()) return;
+    const motion = animate(icon, { rotate: [0, 360], duration: 900, loop: true, ease: "linear" });
+    return () => { motion.revert(); };
+  }, [catalog.phase]);
+
   const editorStatus = !desktop ? "Только в приложении для Windows"
     : saving ? "Сохраняем…"
     : needsKey ? "Нужен ключ DeepSeek"
-    : editor ? (editor.enabled ? "Подключён" : "Не подключён")
-    : undefined;
+    : editor ? (editor.enabled ? "Подключён" : "Не подключён") : undefined;
+
+  const externalSearchStatus = savingSearch ? "Сохраняем…"
+    : searchNeedsKey ? "Нужен ключ Tavily"
+    : externalSearch ? (
+      externalSearch.provider === "tavily" ? "Tavily подключён"
+      : externalSearch.provider === "free" ? "Активен" : "Не выбран"
+    ) : undefined;
+
   const codingAgent = data?.plugins?.["coding-agent"];
+
+  useEffect(() => {
+    if (catalog.phase === "ready") onCodingAgentStatusChanged?.(codingAgent ?? null);
+  }, [codingAgent, catalog.phase, onCodingAgentStatusChanged]);
 
   useEffect(() => {
     if (!active || !codingAgent?.disabling) return;
@@ -114,8 +134,7 @@ export function SkillsPage({ active, onOpenInternet, onOpenDeepSeek, onOpenCodin
       try {
         const next = await getSkills();
         if (cancelled) return;
-        setCatalog({ phase: "ready", data: next });
-        onCodingAgentStatusChanged(next.plugins?.["coding-agent"] ?? null);
+        updatePlugin("coding-agent", next.plugins?.["coding-agent"]);
         if (next.plugins?.["coding-agent"]?.disabling) {
           timer = window.setTimeout(() => void poll(), 1200);
         } else {
@@ -130,14 +149,7 @@ export function SkillsPage({ active, onOpenInternet, onOpenDeepSeek, onOpenCodin
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [active, codingAgent?.disabling, onCodingAgentStatusChanged]);
-
-  function applyCodingAgentStatus(status: BuiltinPluginStatus) {
-    setCatalog(current => current.phase === "ready"
-      ? { phase: "ready", data: { ...current.data, plugins: { ...current.data.plugins, "coding-agent": status } } }
-      : current);
-    onCodingAgentStatusChanged(status);
-  }
+  }, [active, codingAgent?.disabling, updatePlugin]);
 
   async function changeCodingAgent(enabled: boolean, whenActive?: "wait" | "stop") {
     if (codingAgentSavingRef.current) return;
@@ -147,7 +159,7 @@ export function SkillsPage({ active, onOpenInternet, onOpenDeepSeek, onOpenCodin
     setCodingAgentUnavailable(false);
     try {
       const next = await setPluginEnabled("coding-agent", enabled, whenActive);
-      applyCodingAgentStatus(next);
+      updatePlugin("coding-agent", next);
       if (whenActive) setDisableCodingAgentDialog(false);
       setDisableChoice(whenActive ?? null);
     } catch (cause) {
@@ -164,109 +176,245 @@ export function SkillsPage({ active, onOpenInternet, onOpenDeepSeek, onOpenCodin
     }
   }
 
-  async function saveEditor(save: () => Promise<EditorAvailability>) {
-    if (!editor || savingRef.current) return;
-    savingRef.current = true;
-    setSaving(true);
-    setSaveError(false);
-    try {
-      const next = syncPending ? editor : await save();
-      setCatalog(current => current.phase === "ready"
-        ? { phase: "ready", data: { ...current.data, text_editor: next } }
-        : current);
-      const update = await Promise.allSettled([
-        emit(EDITOR_SETTING_EVENT, next),
-        ...(!next.enabled ? [closeEditor(null)] : []),
-      ]);
-      setSyncError(update.some(result => result.status === "rejected") ? next : null);
-    } catch {
-      setSaveError(true);
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
-  }
+  const cards: SkillEntry[] = [
+    {
+      id: "web_search", kind: "builtin", surface: 1,
+      title: "Поиск DeepSeek",
+      description: "DeepSeek ищет сведения и читает страницы во время ответа.",
+      icon: IconInterfaceSearch,
+      isActive: activeById.web_search,
+      state: data?.web_search ? "active" : "idle",
+      status: data ? (data.web_search ? "Включён" : "Выключен") : undefined,
+      statusTone: data?.web_search ? "active" : undefined,
+      actions: (
+        <MaterialButton type="button" materialKey="skills.internet" className="skills-action" onClick={onOpenInternet}>
+          <span>Настройки поиска</span>
+          <IconInterfaceArrowUpRight size={16} aria-hidden="true" />
+        </MaterialButton>
+      ),
+    },
+    ...(codingAgent ? [{
+      id: "coding_agent", kind: "builtin", surface: 1,
+      title: "Coding Agent",
+      description: "Выполняет задачи разработки в изолированной среде проекта.",
+      icon: IconProgrammingScript2,
+      isActive: activeById.coding_agent,
+      state: codingAgent.enabled ? "active" : "idle",
+      status: "Экспериментальный",
+      statusTone: "warning",
+      note: codingAgent.disabling
+        ? disableChoice === "stop" ? "Останавливаем активную задачу перед отключением."
+          : disableChoice === "wait" ? "Отключение начнётся после завершения задачи." : "Отключение выполняется."
+        : codingAgent.enabled ? "Включён для этой установки Iris." : "Выключен по умолчанию.",
+      error: codingAgentError && <div>
+        <p className="skills-error" role="alert">{codingAgentError}</p>
+        {codingAgentUnavailable && onOpenCodingApi && <MaterialButton type="button" materialKey="skills.coding.api"
+          className="skills-action" onClick={onOpenCodingApi}>Настройки API</MaterialButton>}
+      </div>,
+      actions: <>
+        {codingAgent.enabled && onOpenCoding && <MaterialButton type="button" materialKey="skills.coding.open"
+          className="skills-action" disabled={codingAgentSaving} onClick={onOpenCoding}>Открыть задачи</MaterialButton>}
+        <MaterialButton type="button" materialKey="skills.coding.toggle" className="skills-action"
+          tone={codingAgent.enabled ? "graphite" : "accent"}
+          disabled={codingAgentSaving || codingAgent.disabling}
+          onClick={() => void changeCodingAgent(!codingAgent.enabled)}>
+          {codingAgentSaving ? "Сохраняем…" : codingAgent.disabling ? "Отключается…" : codingAgent.enabled ? "Отключить" : "Включить"}
+        </MaterialButton>
+      </>,
+    } satisfies SkillEntry] : []),
+    {
+      id: "reminders", kind: "connectable", surface: 2,
+      title: "Напоминания",
+      description: "Скажите Ирис, о чём и когда напомнить.",
+      icon: IconInterfaceAlertAlarmBell2,
+      isActive: activeById.reminders,
+      state: data?.reminders ? "active" : "idle",
+      status: savingReminders ? "Сохраняем…" : data
+        ? (data.reminders ? "Подключены" : data.reminders_installed ? "Не подключены" : "Временно недоступны") : undefined,
+      statusTone: data?.reminders && !savingReminders ? "active" : undefined,
+      error: remindersError && <p className="skills-error" role="alert">Не удалось сохранить настройку. Попробуйте ещё раз.</p>,
+      actions: data?.reminders_installed && (
+        <MaterialButton type="button" materialKey="skills.reminders.connection" className="skills-action"
+          tone={data.reminders ? "graphite" : "accent"} disabled={savingReminders}
+          aria-label={data.reminders ? "Отключить напоминания" : "Подключить напоминания"}
+          onClick={() => void saveReminders()}>
+          {data.reminders ? "Отключить" : "Подключить"}
+        </MaterialButton>
+      ),
+    },
+    {
+      id: "text_editor", kind: "connectable", surface: 3,
+      title: "Редактор текста",
+      description: "Исправляет, сокращает и переводит выделенный или вставленный текст.",
+      note: desktop ? "Действия у аватара отправляют выбранный текст в DeepSeek. Если выделение недоступно, кнопка берёт текст из буфера обмена." : undefined,
+      icon: IconInterfaceEditQuill,
+      isActive: activeById.text_editor,
+      state: needsKey ? "warning" : desktop && editor?.enabled ? "active" : "idle",
+      status: editorStatus,
+      statusTone: saving ? undefined : needsKey ? "warning" : desktop && editor?.enabled ? "active" : undefined,
+      error: saveError ? <p className="skills-error" role="alert">Не удалось сохранить настройку. Попробуйте ещё раз.</p>
+        : syncPending ? <p className="skills-error" role="alert">Настройка сохранена. Не удалось обновить настольный интерфейс.</p> : undefined,
+      actions: (needsKey && !syncPending) || (desktop && editor && (syncPending || editor.enabled || !needsKey)) ? <>
+        {needsKey && !syncPending && (
+          <MaterialButton type="button" materialKey="skills.editor.key" className="skills-action"
+            disabled={saving} onClick={onOpenDeepSeek}>
+            <IconInterfaceKey size={16} aria-hidden="true" />
+            <span>Настроить ключ</span>
+          </MaterialButton>
+        )}
+        {desktop && editor && (syncPending || editor.enabled || !needsKey) && (
+          <MaterialButton type="button" materialKey="skills.editor.connection" className="skills-action"
+            tone={editor.enabled || syncPending ? "graphite" : "accent"} disabled={saving}
+            onClick={() => void saveEditor(() => toggleEditor(!editor.enabled))}>
+            {syncPending ? "Повторить обновление" : editor.enabled ? "Отключить" : "Подключить"}
+          </MaterialButton>
+        )}
+      </> : undefined,
+      disclosure: desktop && editor?.enabled ? {
+        materialKey: "skills.editor.quick",
+        label: "Кнопки у аватара",
+        open: quickOpen,
+        onToggle: () => setQuickOpen(value => !value),
+        content: (
+          <fieldset className="skills-quick-actions" aria-labelledby="skills-quick-legend" disabled={saving || syncPending}>
+            <span id="skills-quick-legend" className="skills-quick-legend">Показывать в панели инструментов</span>
+            <div className="skills-quick-grid">
+              {QUICK_ACTION_ORDER.map(action => {
+                const { icon: Glyph, label } = QUICK_ACTIONS[action];
+                const checked = (quickActions ?? DEFAULT_QUICK_ACTIONS).includes(action);
+                const locked = checked && quickActions.length === 1;
+                return (
+                  <label key={action} className={`skills-quick-row${checked ? " is-checked" : ""}${locked ? " is-locked" : ""}`}>
+                    <span className="skills-quick-row-main">
+                      <span className="skills-quick-icon" aria-hidden="true">
+                        <Glyph size={16} />
+                      </span>
+                      <span className="skills-quick-label">{label}</span>
+                    </span>
+                    <AppCheckbox
+                      checked={checked}
+                      disabled={locked}
+                      aria-label={label}
+                      onChange={event => {
+                        const next = event.target.checked ? [...quickActions, action] : quickActions.filter(item => item !== action);
+                        void saveEditor(() => patchEditor({ quick_actions: QUICK_ACTION_ORDER.filter(item => next.includes(item)) }));
+                      }}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        ),
+      } : undefined,
+    },
+    {
+      id: "external_web_search", kind: "connectable", surface: 4,
+      title: "Внешний веб-поиск",
+      description: "Добавляет веб-поиск для моделей без встроенного поиска.",
+      note: searchNeedsKey ? "Без ключа поиск использует открытые источники." : undefined,
+      icon: IconTravelMapEarth1,
+      isActive: activeById.external_web_search,
+      state: searchNeedsKey ? "warning" : externalSearch && externalSearch.provider !== "off" ? "active" : "idle",
+      status: externalSearchStatus,
+      statusTone: savingSearch ? undefined : searchNeedsKey ? "warning" : externalSearch && externalSearch.provider !== "off" ? "active" : undefined,
+      config: externalSearch && (
+        <label className="skills-field" htmlFor="external-search-provider">
+          <span className="skills-field-label">Источник внешнего поиска</span>
+          <CustomSelect id="external-search-provider" value={externalSearch.provider} disabled={savingSearch}
+            onChange={event => void saveExternalSearch(event.target.value as ExternalSearchProvider)}>
+            <option value="off">Отключён</option>
+            <option value="free">Открытые источники</option>
+            <option value="tavily">Tavily</option>
+          </CustomSelect>
+        </label>
+      ),
+      error: searchError && <p className="skills-error" role="alert">Не удалось сохранить источник. Попробуйте ещё раз.</p>,
+      actions: searchNeedsKey && onOpenTavily && (
+        <MaterialButton type="button" materialKey="skills.external-search.key" className="skills-action" onClick={onOpenTavily}>
+          <IconInterfaceKey size={16} aria-hidden="true" />
+          <span>Настроить ключ Tavily</span>
+        </MaterialButton>
+      ),
+    },
+  ];
+
+  const visibleCards = cards.filter(card => {
+    if (filter === "active") return card.isActive;
+    if (filter === "builtin" || filter === "connectable") return card.kind === filter;
+    return true;
+  });
 
   return (
-    <section className="panel skills-page" aria-label="Навыки Ирис">
-      <div className="skills-groups">
-        <p className="skills-intro">В разговоре Ирис сама выбирает подходящий навык. Дополнительные возможности можно подключить здесь.</p>
-        {catalog.phase === "loading" && <p className="skills-feedback" role="status">Проверяем доступность навыков…</p>}
-        {catalog.phase === "failed" && <div className="skills-feedback">
-          <p role="alert">Не удалось проверить доступность навыков.</p>
-          <MaterialButton type="button" materialKey="skills.refresh" className="skills-action"
-            onClick={() => setAttempt(value => value + 1)}>Повторить</MaterialButton>
-        </div>}
-        <section className="skills-group" aria-labelledby="skills-builtin">
-          <h2 id="skills-builtin">Встроенные</h2>
-          <div className="skills-row skills-row--lead">
-            <SkillCard id="web_search" status={data ? (data.web_search ? "Доступен" : "Недоступен") : undefined}
-              statusTone={data?.web_search ? "active" : undefined}>
-              <MaterialButton type="button" materialKey="skills.internet" className="skills-action" onClick={onOpenInternet}>
-                <Settings2 size={16} aria-hidden="true" /> Настройки поиска
+    <section ref={pageRef} className="panel skills-page" aria-label="Навыки Ирис">
+      <div className="skills-layout">
+        <div className="skills-toolbar skills-reveal">
+          <SlidingSegments className="skills-filter-segments" value={filter} aria-label="Фильтр навыков">
+            {FILTER_OPTIONS.map(({ id, label }) => (
+              <MaterialButton key={id} appearance="plain" materialKey={`skills.filter.${id}`} type="button"
+                className={filter === id ? "is-active" : ""} aria-pressed={filter === id} onClick={() => setFilter(id)}>
+                <span>{label}</span>
+                {id === "active" && catalog.phase === "ready" && (
+                  <span className="skills-filter-count" data-i18n-skip>{activeCount}</span>
+                )}
               </MaterialButton>
-            </SkillCard>
-            <SkillCard id="reminders" status={data ? (data.reminders ? "Доступны" : "Временно недоступны") : undefined}
-              statusTone={data?.reminders ? "active" : undefined} />
-            <SkillCard id="coding_agent" status="Экспериментальный" statusTone="warning"
-              note={codingAgent?.disabling
-                ? disableChoice === "stop" ? "Останавливаем активную задачу перед отключением." : disableChoice === "wait" ? "Отключение начнётся после завершения задачи." : "Отключение выполняется."
-                : codingAgent?.enabled ? "Включён для этой установки Iris." : "Выключен по умолчанию."}
-                error={codingAgentError && <div>
-                  <p className="skills-error" role="alert">{codingAgentError}</p>
-                  {codingAgentUnavailable && <MaterialButton type="button" materialKey="skills.coding.api" className="skills-action"
-                    onClick={onOpenCodingApi}>Настройки API</MaterialButton>}
-                </div>}>
-              {codingAgent?.enabled &&
-                <MaterialButton type="button" materialKey="skills.coding.open" className="skills-action"
-                  disabled={codingAgentSaving} onClick={onOpenCoding}>Открыть задачи</MaterialButton>}
-              <MaterialButton type="button" materialKey="skills.coding.toggle" className="skills-action"
-                tone={codingAgent?.enabled ? "graphite" : "accent"}
-                disabled={!codingAgent || codingAgentSaving || codingAgent.disabling}
-                onClick={() => void changeCodingAgent(!codingAgent?.enabled)}>
-                {codingAgentSaving ? "Сохраняем…" : codingAgent?.disabling ? "Отключается…" : codingAgent?.enabled ? "Отключить" : "Включить"}
-              </MaterialButton>
-            </SkillCard>
+            ))}
+          </SlidingSegments>
+          <div className="skills-toolbar-meta">
+            {catalog.phase === "loading" && (
+              <div className="skills-loading-inline" role="status">
+                <LoadingRing className="is-inline skills-loading-ring" label="Проверяем доступность навыков…" />
+                <span>Проверяем доступность навыков…</span>
+              </div>
+            )}
+            {catalog.phase === "ready" && (
+              <span className="skills-count-caption">
+                <strong data-testid="skills-active-count" data-i18n-skip>{activeCount} из {totalCount}</strong>{" "}
+                <span>активно</span>
+              </span>
+            )}
+            <MaterialButton ref={refreshBtnRef} type="button" materialKey="skills.refresh-header" appearance="quiet"
+              className="icon-button skills-refresh-btn" aria-label="Обновить список навыков"
+              title="Обновить список навыков" disabled={catalog.phase === "loading"} onClick={refresh}>
+              <IconInterfaceRefresh size={18} aria-hidden="true" />
+            </MaterialButton>
           </div>
-        </section>
-        <section className="skills-group" aria-labelledby="skills-connectable">
-          <h2 id="skills-connectable">Подключаемые</h2>
-          <div className="skills-row">
-            <SkillCard id="text_editor" status={editorStatus}
-              statusTone={saving ? undefined : needsKey ? "warning" : desktop && editor?.enabled ? "active" : undefined}
-              note={desktop ? "Действия у аватара отправляют выбранный текст в DeepSeek. Если выделение недоступно, кнопка берёт текст из буфера обмена." : undefined}
-              settings={desktop && editor?.enabled && <Disclosure materialKey="skills.editor.quick"
-                className="skills-quick" label="Кнопки у аватара">
-                <fieldset className="skills-quick-actions" disabled={saving || syncPending}>
-                  <legend>Показывать в панели инструментов</legend>
-                  {QUICK_ACTION_ORDER.map(action => {
-                    const { icon: Glyph, label } = QUICK_ACTIONS[action];
-                    const checked = quickActions.includes(action);
-                    return <label key={action}>
-                      <AppCheckbox checked={checked} disabled={checked && quickActions.length === 1}
-                        onChange={event => {
-                          const next = event.target.checked ? [...quickActions, action] : quickActions.filter(item => item !== action);
-                          void saveEditor(() => patchEditor({ quick_actions: QUICK_ACTION_ORDER.filter(item => next.includes(item)) }));
-                        }} />
-                      <Glyph size={17} aria-hidden="true" /> {label}
-                    </label>;
-                  })}
-                </fieldset>
-              </Disclosure>}
-              error={saveError ? <p className="skills-error" role="alert">Не удалось сохранить настройку. Попробуйте ещё раз.</p>
-                : syncPending ? <p className="skills-error" role="alert">Настройка сохранена. Не удалось обновить настольный интерфейс.</p> : undefined}>
-              {needsKey && !syncPending && <MaterialButton type="button" materialKey="skills.editor.key" className="skills-action"
-                disabled={saving} onClick={onOpenDeepSeek}><KeyRound size={16} aria-hidden="true" /> Настроить ключ</MaterialButton>}
-              {desktop && editor && (syncPending || editor.enabled || !needsKey) &&
-                <MaterialButton type="button" materialKey="skills.editor.connection" className="skills-action"
-                  tone={editor.enabled || syncPending ? "graphite" : "accent"} disabled={saving}
-                  onClick={() => void saveEditor(() => toggleEditor(!editor.enabled))}>
-                  <Plug size={16} aria-hidden="true" />
-                  {syncPending ? "Повторить обновление" : editor.enabled ? "Отключить" : "Подключить"}
-                </MaterialButton>}
-            </SkillCard>
+        </div>
+
+        <p className="skills-intro-line skills-reveal">
+          В разговоре Ирис сама выбирает подходящий навык. Дополнительные возможности можно подключить здесь.
+        </p>
+
+        {catalog.phase === "failed" && (
+          <div className="skills-error-banner skills-reveal">
+            <div className="skills-error-banner-copy">
+              <IconInterfaceAlertTriangle size={18} aria-hidden="true" />
+              <p role="alert">Не удалось проверить доступность навыков.</p>
+            </div>
+            <MaterialButton type="button" materialKey="skills.refresh" className="skills-action" onClick={refresh}>
+              Повторить
+            </MaterialButton>
           </div>
-        </section>
+        )}
+
+        {visibleCards.length > 0 ? (
+          <div className="skills-grid" ref={gridRef}>
+            {visibleCards.map(({ kind: _kind, isActive: _isActive, ...cardProps }) => (
+              <SkillCard key={cardProps.id} {...cardProps} />
+            ))}
+          </div>
+        ) : (
+          <div className="skills-empty skills-reveal">
+            <span className="skills-empty-icon" aria-hidden="true"><IconProgrammingModulePuzzle2 size={24} /></span>
+            <div className="skills-empty-copy">
+              <h2>Сейчас нет активных навыков</h2>
+              <p>Включите поиск или подключите нужные возможности, чтобы Ирис могла использовать их в разговоре.</p>
+            </div>
+            <MaterialButton type="button" materialKey="skills.filter.reset" className="skills-action" onClick={() => setFilter("all")}>
+              Показать все навыки
+            </MaterialButton>
+          </div>
+        )}
       </div>
       <AppDialog open={disableCodingAgentDialog} title="Отключить Coding Agent?"
         description="Сейчас выполняется задача. Выберите, дождаться её завершения или остановить задачу и отключить навык."

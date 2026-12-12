@@ -26,6 +26,7 @@ import type {
   MemeCard,
   IrisOpinion,
   OpinionRevision,
+  GameModePreferences,
 } from "./types";
 
 const DESKTOP_RUNTIME =
@@ -166,6 +167,20 @@ export function controlVoicePreparation(action: "interface" | "dialog" | "start"
   return requestJson<import("./types").VoicePreparation>(`/voice/preparation/${action}`, { method: "POST" });
 }
 
+export function unloadVoiceModels() {
+  if (isDesktopManaged()) {
+    return invokeDesktop<import("./types").VoicePreparation>("voice_unload_models");
+  }
+  return requestJson<import("./types").VoicePreparation>("/voice/unload", { method: "POST" });
+}
+
+export function restoreVoiceModels() {
+  if (isDesktopManaged()) {
+    return invokeDesktop<import("./types").VoicePreparation>("voice_restore_models");
+  }
+  return controlVoicePreparation("start");
+}
+
 export function getSettings(): Promise<PublicSettings> {
   return requestJson<PublicSettings>("/settings/public");
 }
@@ -206,6 +221,10 @@ export function updateRuntimeSettings(payload: {
   personality?: string;
   interface_locale?: PublicSettings["interface_locale"];
   background_conversation_notifications_enabled?: boolean;
+  reminder_voice_enabled?: boolean;
+  reminder_system_notifications_enabled?: boolean;
+  reminder_snooze_minutes?: PublicSettings["reminder_snooze_minutes"];
+  game_mode?: GameModePreferences;
   developer_mode_enabled?: boolean;
   voice_language?: string;
   voice_microphone_profile?: PublicSettings["voice_microphone_profile"];

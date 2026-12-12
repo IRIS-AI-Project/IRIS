@@ -32,6 +32,11 @@ class SpeechOrchestrator:
         self._tasks: set[asyncio.Task[None]] = set()
         self._tasks_by_session: dict[str, set[asyncio.Task[None]]] = {}
         self._request_ids: dict[asyncio.Task[None], str] = {}
+        self.models_available = lambda: True
+
+    @property
+    def busy(self) -> bool:
+        return any(not task.done() for task in self._tasks)
 
     def enqueue(
         self,
@@ -50,6 +55,11 @@ class SpeechOrchestrator:
         playback_rate: float = 1.0,
     ) -> str:
         request_id = voice_request_id or uuid4().hex
+        if not self.models_available():
+            self.voice_service.set_tts_job(
+                request_id, {"status": "cancelled", "audio_url": None, "voice": voice},
+            )
+            return request_id
         self.voice_service.set_tts_job(
             request_id, {"status": "queued", "audio_url": None, "voice": voice}
         )

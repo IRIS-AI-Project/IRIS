@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import logging
 import math
 import re
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from threading import RLock
 from typing import Protocol
 
 
 _query_vectors: ContextVar[dict | None] = ContextVar("memory_query_vectors", default=None)
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -79,21 +84,61 @@ class LocalE5EmbeddingProvider:
     present in the configured local path; this provider never downloads them.
     """
 
-    def __init__(self, model_path: Path, revision: str | None = None) -> None:
+    def __init__(self, model_path: Path, revision: str | None = None, *, preload: bool = True) -> None:
         if not model_path.is_dir():
             raise FileNotFoundError(f"Local E5 model is not installed: {model_path}")
+        self.model_id = f"intfloat/multilingual-e5-small@{revision or 'local'}"
+        self._model_path = model_path
+        self._revision = revision
+        self._model = None
+        self._dimension: int | None = None
+        self._lock = RLock()
+        if preload:
+            self._ensure_model()
+
+    def _ensure_model(self):
+        if self._model is not None:
+            return self._model
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:  # pragma: no cover - optional runtime dependency
             raise RuntimeError("sentence-transformers is required for local E5 retrieval") from exc
-        self.model_id = f"intfloat/multilingual-e5-small@{revision or 'local'}"
-        self._model = SentenceTransformer(str(model_path), trust_remote_code=False, local_files_only=True, revision=revision)
-        self.dimension = int(self._model.get_sentence_embedding_dimension())
+        model = SentenceTransformer(
+            str(self._model_path), trust_remote_code=False, local_files_only=True, revision=self._revision,
+        )
+        self._dimension = int(model.get_sentence_embedding_dimension())
+        self._model = model
+        return model
+
+    @property
+    def dimension(self) -> int:
+        with self._lock:
+            if self._dimension is None:
+                self._ensure_model()
+            assert self._dimension is not None
+            return self._dimension
+
+    def unload(self) -> None:
+        with self._lock:
+            if self._model is None:
+                return
+            on_cuda = getattr(getattr(self._model, "device", None), "type", None) == "cuda"
+            self._model = None
+            gc.collect()
+            torch = sys.modules.get("torch") if on_cuda else None
+            if torch is not None and torch.cuda.is_initialized():
+                try:
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    logger.debug("Could not clear unused CUDA cache after E5 unload", exc_info=True)
 
     def embed(self, text: str) -> list[float]:
-        vector = self._model.encode("passage: " + text, normalize_embeddings=True, show_progress_bar=False)
-        return [float(value) for value in vector]
+        return self._encode("passage: " + text)
 
     def embed_query(self, text: str) -> list[float]:
-        vector = self._model.encode("query: " + text, normalize_embeddings=True, show_progress_bar=False)
-        return [float(value) for value in vector]
+        return self._encode("query: " + text)
+
+    def _encode(self, text: str) -> list[float]:
+        with self._lock:
+            vector = self._ensure_model().encode(text, normalize_embeddings=True, show_progress_bar=False)
+            return [float(value) for value in vector]

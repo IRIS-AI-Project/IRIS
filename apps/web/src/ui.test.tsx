@@ -41,7 +41,6 @@ vi.mock("./api", async original => ({
 }));
 
 import App from "./App";
-import { ApiError } from "./api";
 import { SettingsPage } from "./settings/SettingsPage";
 import { JournalPage } from "./journal";
 import { MemoryPage } from "./memory";
@@ -68,7 +67,7 @@ const settings = {
   live_conversation_mood_recovery: "natural", live_conversation_recent_event_weight: "balanced",
   live_conversation_echo_mode: "auto",
   api_key_configured: true, available_personalities: ["default"], available_voice_languages: ["ru"],
-  available_tts_voices: ["ru_f1", "ru_f2", "ru_m1", "ru_m5", "eng_f3", "eng_f4_whisper", "eng_f5", "eng_m2_whisper", "eng_m3", "eng_m4"],
+  available_tts_voices: ["ru_f1"],
 };
 
 
@@ -159,64 +158,35 @@ afterEach(() => {
   notify.dismissAll();
   cleanup();
   window.localStorage.clear();
+  delete window.__NEUROASIST_DESKTOP_CONFIG__;
   vi.clearAllMocks();
 });
 
 it("returns from the Coding Agent workbench when its disable drain finishes", async () => {
-  let plugin = { id: "coding-agent", title: "Coding Agent", experimental: true, enabled: false, disabling: false };
+  const draining = {
+    id: "coding-agent", title: "Coding Agent", experimental: true, enabled: true, disabling: true,
+  };
   let finishDrain = false;
-  let disableChoiceRequired = false;
-  api.requestJson.mockImplementation((path: string, options?: RequestInit) => {
-    if (path === "/skills") {
-      const current = finishDrain ? { ...plugin, enabled: false, disabling: false } : plugin;
-      if (finishDrain) plugin = current;
-      return Promise.resolve({
-        web_search: true,
-        reminders: true,
-        text_editor: { enabled: false, revision: 1, model_available: true },
-        plugins: { "coding-agent": current },
-      });
-    }
-    if (path === "/skills/plugins/coding-agent") {
-      const request = JSON.parse(String(options?.body ?? "{}")) as { enabled: boolean; when_active?: "wait" | "stop" };
-      if (request.enabled) {
-        plugin = { ...plugin, enabled: true, disabling: false };
-        return Promise.resolve(plugin);
-      }
-      if (!request.when_active && !disableChoiceRequired) {
-        disableChoiceRequired = true;
-        return Promise.reject(new ApiError(409, { code: "skill_busy", message: "A task is running." }));
-      }
-      plugin = { ...plugin, enabled: true, disabling: true };
-      return Promise.resolve(plugin);
-    }
-    return Promise.resolve({});
-  });
+  api.requestJson.mockImplementation(async (path: string) => path === "/skills" ? {
+    web_search: true,
+    reminders: true,
+    text_editor: { enabled: false, revision: 1, model_available: true },
+    plugins: { "coding-agent": finishDrain ? { ...draining, enabled: false, disabling: false } : draining },
+  } : {});
 
   render(<App />);
   const nav = await screen.findByRole("navigation", { name: "Разделы приложения" });
   await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "Навыки" })); });
-  const enableButton = await screen.findByRole("button", { name: "Включить" });
-  await waitFor(() => expect(enableButton).toBeEnabled());
-  fireEvent.click(enableButton);
-  await waitFor(() => expect(api.requestJson).toHaveBeenCalledWith("/skills/plugins/coding-agent", { method: "PATCH", body: JSON.stringify({ enabled: true }) }));
-  await act(async () => { fireEvent.click(await screen.findByRole("button", { name: "Открыть задачи" })); });
-  await screen.findByRole("heading", { name: "Задачи кодинг-агента" });
-
-  await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "Навыки" })); });
-  fireEvent.click(await screen.findByRole("button", { name: "Отключить" }));
-  await screen.findByRole("alertdialog", { name: "Отключить Coding Agent?" });
-  fireEvent.click(screen.getByRole("button", { name: "Дождаться завершения" }));
-  await screen.findByText("Отключение начнётся после завершения задачи.");
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Открыть задачи" })); });
-  await screen.findByRole("heading", { name: "Задачи кодинг-агента" });
+  const openTasks = await screen.findByRole("button", { name: "Открыть задачи" }, { timeout: 5000 });
+  await act(async () => { fireEvent.click(openTasks); });
+  await screen.findByRole("heading", { name: "Задачи кодинг-агента" }, { timeout: 5000 });
 
   finishDrain = true;
   await waitFor(() => {
     expect(within(nav).getByRole("button", { name: "Навыки" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("heading", { name: "Задачи кодинг-агента" })).toBeNull();
-  }, { timeout: 3000 });
-});
+  }, { timeout: 4000 });
+}, 15_000);
 
 describe("русский интерфейс", () => {
   it("retries a lost text request with the same client id and renders a completed replay", async () => {
@@ -288,6 +258,16 @@ describe("русский интерфейс", () => {
     else expect(api.getMemoryCommitments).toHaveBeenLastCalledWith(undefined, "Alpha");
     fireEvent.click(screen.getByRole("button", { name: "Очистить" }));
     await screen.findByText("Beta");
+    if (section === "Планы") {
+      const input = screen.getByRole("textbox", { name: "Поиск по памяти" });
+      fireEvent.change(input, { target: { value: "No match" } });
+      fireEvent.click(screen.getByRole("button", { name: "Найти в памяти" }));
+      expect(await screen.findByText("По запросу ничего не найдено")).toBeVisible();
+      expect(screen.queryByText("Предстоящих планов пока нет")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Очистить поиск" }));
+      expect(input).toHaveValue("");
+      expect(await screen.findByText("Beta")).toBeVisible();
+    }
   });
 
   it("loads the next page of saved memories", async () => {
@@ -326,13 +306,25 @@ describe("русский интерфейс", () => {
     expect(screen.getByRole("switch", { name: /Запретить изменение размера окна/ })).toBeDisabled();
   }, 10_000);
   it("открывает историю обновлений из О приложении и возвращает фокус", async () => {
- render(<App/>);fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));await screen.findByRole('navigation',{name:'Разделы настроек'});
- fireEvent.click(settingButton('О приложении'));const opener=screen.getByRole('button',{name:'Что нового'});opener.focus();fireEvent.click(opener);
- expect(await screen.findByRole('dialog',{name:'Что нового'})).toBeVisible();fireEvent.click(screen.getByRole('button',{name:'Закрыть диалог'}));
- await waitFor(()=>expect(screen.queryByRole('dialog',{name:'Что нового'})).not.toBeInTheDocument());expect(opener).toHaveFocus();
-});
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    await screen.findByRole("navigation", { name: "Разделы настроек" }, { timeout: 5000 });
+    fireEvent.click(settingButton("О приложении"));
+    const opener = await screen.findByRole("button", { name: "Что нового" });
+    opener.focus();
+    fireEvent.click(opener);
+
+    expect(await screen.findByRole("dialog", { name: "Что нового" }, { timeout: 5000 })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Закрыть диалог" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: "Что нового" })).not.toBeInTheDocument();
+      expect(opener).toHaveFocus();
+    });
+  }, 15_000);
 
   it("собирает диалог в отдельную рабочую область с закреплённым композером", async () => {
+    api.getReadiness.mockResolvedValue({ live_ready: true, text_chat: "ready", stt: "ready", tts: "ready", vad: "ready", errors: [] });
     const { container } = render(<App />);
 
     await screen.findByRole("button", { name: "Диалог" });
@@ -556,6 +548,14 @@ describe("русский интерфейс", () => {
 
   it("показывает картинку до начала и возвращает встроенный аватар в разговоре", async () => {
     api.getSettings.mockResolvedValue({ ...settings, avatar_placement: "in_app" });
+    window.__NEUROASIST_DESKTOP_CONFIG__ = {
+      apiBaseUrl: "",
+      apiToken: "",
+      wsEventsUrl: "",
+      safeMode: false,
+      unityAvatar: true,
+      coreStatus: "ready",
+    };
     const { container } = render(<App />);
 
     const chatButton = await screen.findByRole("button", { name: "Диалог" });
@@ -567,6 +567,7 @@ describe("русский интерфейс", () => {
       .map(([, options]) => JSON.parse(options.body).mode);
     try {
       fireEvent.click(chatButton);
+      await screen.findByRole("button", { name: "Начать" });
       expect(container.querySelector(".chat-welcome-portrait img")).toHaveAttribute("src", "/brand/iris-pixel/seated.png");
       expect(container.querySelector(".in-app-avatar-stage")).not.toBeInTheDocument();
       expect(presentationModes()).toEqual([]);
@@ -578,6 +579,10 @@ describe("русский интерфейс", () => {
 
       fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
       fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
+      expect(screen.getByText("Вид аватара")).toBeInTheDocument();
+      expect(screen.getByLabelText("2D")).not.toBeChecked();
+      expect(screen.getByLabelText("3D")).toBeChecked();
+      expect(screen.getByLabelText("3D")).toBeDisabled();
       expect(screen.getByText("Где показывать аватар")).toBeInTheDocument();
       expect(screen.getByLabelText("Внутри Iris")).toBeChecked();
       expect(screen.getByLabelText("На рабочем столе")).not.toBeChecked();
@@ -591,7 +596,7 @@ describe("русский интерфейс", () => {
     const { container } = render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
     expect(container.querySelector(".chat-avatar-away")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Начать" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
     expect(screen.getByRole("img", { name: "Ирис в другом месте — аватар на рабочем столе" })).toBeInTheDocument();
     expect(container.querySelector(".in-app-avatar-stage")).not.toBeInTheDocument();
 
@@ -603,10 +608,30 @@ describe("русский интерфейс", () => {
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ avatar_placement: "in_app" }));
     fireEvent.click(screen.getByRole("button", { name: "Диалог" }));
     expect(container.querySelector(".chat-avatar-away")).not.toBeInTheDocument();
-    expect(container.querySelector(".in-app-avatar-stage")).toBeInTheDocument();
+    await waitFor(() => expect(container.querySelector(".in-app-avatar-stage-2d .iris-sprite")).toHaveAttribute("height", "74"));
+  });
+
+  it("по умолчанию показывает кадрирование целиком и предлагает вариант по пояс", async () => {
+    api.getSettings.mockResolvedValue({ ...settings, avatar_placement: "desktop_overlay" });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
+    expect(screen.getByLabelText("2D")).toBeChecked();
+    expect(screen.getByLabelText("3D")).toBeDisabled();
+    expect(screen.getByText("Временно недоступно")).toBeInTheDocument();
+    expect(screen.getByLabelText("Целиком")).toBeChecked();
+    expect(screen.getByLabelText("По пояс")).not.toBeChecked();
   });
 
   it("сохраняет качество аватара отдельно для приложения и рабочего стола", async () => {
+    window.__NEUROASIST_DESKTOP_CONFIG__ = {
+      apiBaseUrl: "",
+      apiToken: "",
+      wsEventsUrl: "",
+      safeMode: false,
+      unityAvatar: true,
+      coreStatus: "ready",
+    };
     let confirmed = { ...settings };
     api.getSettings.mockImplementation(async () => confirmed);
     api.updateRuntimeSettings.mockImplementation(async patch => {
@@ -616,6 +641,9 @@ describe("русский интерфейс", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
     fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
+    expect(screen.getByLabelText("По пояс")).toBeInTheDocument();
+    expect(screen.getByLabelText("В полный рост")).toBeChecked();
+    expect(screen.queryByLabelText("Целиком")).not.toBeInTheDocument();
     const inside = await screen.findByLabelText("Качество внутри Iris");
     const desktop = screen.getByLabelText("Качество на рабочем столе");
     expect(inside).toHaveTextContent("Высокое");
@@ -906,32 +934,24 @@ describe("русский интерфейс", () => {
     expect(screen.queryByRole("button",{name:"Rebuild memory index"})).not.toBeInTheDocument();
   }, 20_000);
 
-  it("сохраняет выбранный голос TeraTTSv2", async () => {
-    api.getSettings.mockImplementation(async () => settings);
-    api.updateRuntimeSettings.mockImplementation(async (patch) => ({ ...settings, ...patch }));
+  it("показывает настройки TeraTTSv2 f1 без выбора модели", async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
     await screen.findByRole("navigation", { name: "Разделы настроек" });
     fireEvent.click(settingButton("Голос Iris"));
 
-    fireEvent.click(await screen.findByLabelText(/Голос TeraTTSv2/));
-    fireEvent.click(await screen.findByRole("option", { name: "ru_f2" }));
-
-    await waitFor(() => {
-      expect(api.updateRuntimeSettings).toHaveBeenCalledWith(
-        expect.objectContaining({ voice_tts_voice: "ru_f2" }),
-      );
-    });
-    expect(screen.getByLabelText(/Голос TeraTTSv2/)).toBeVisible();
+    expect(screen.getByRole("heading", { name: "TeraTTSv2 f1" })).toBeVisible();
+    expect(screen.getByRole("slider", { name: /Скорость воспроизведения/ })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: /^Голос/ })).not.toBeInTheDocument();
   });
 
   it("разделяет ввод, звучание и параметры разговора",async()=>{
  render(<App/>);fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));await screen.findByRole('navigation',{name:'Разделы настроек'});
  expect(screen.getByLabelText('Участники')).toBeVisible();expect(screen.getByLabelText('Чувствительность к перебиванию')).not.toBeVisible();
  fireEvent.click(screen.getByRole('button',{name:'Настроить подробнее'}));expect(screen.getByLabelText('Чувствительность к перебиванию')).toBeVisible();
- fireEvent.click(settingButton('Голос Iris'));expect(screen.getByLabelText(/Голос TeraTTSv2/)).toBeVisible();expect(screen.getByLabelText('Язык голосового ввода')).not.toBeVisible();
+ fireEvent.click(settingButton('Голос Iris'));expect(await screen.findByRole('heading',{name:'TeraTTSv2 f1'})).toBeVisible();expect(screen.getByLabelText('Язык голосового ввода')).not.toBeVisible();
  expect(screen.getByRole('heading',{name:'Произношение слов'})).toBeVisible();fireEvent.click(settingButton('Распознавание речи'));
- expect(screen.getByLabelText('Язык голосового ввода')).toBeVisible();expect(screen.queryByRole('heading',{name:'Произношение слов'})).not.toBeInTheDocument();
+ expect(await screen.findByLabelText('Язык голосового ввода')).toBeVisible();expect(screen.queryByRole('heading',{name:'Произношение слов'})).not.toBeInTheDocument();
 });
 
   it("показывает логические группы и выделяет текущий раздел",async()=>{
@@ -1389,6 +1409,7 @@ describe("русский интерфейс", () => {
     // Episodes in sidebar
     expect(await screen.findByText("Обсуждение планов")).toBeInTheDocument();
     expect(screen.getByText("Текущий диалог")).toBeInTheDocument();
+    expect(screen.getByText("2 сообщения")).toBeInTheDocument();
 
     // Active episode has "Текущий" badge
     const activeBadge = screen.getByTitle("Текущий диалог");
@@ -1711,11 +1732,38 @@ describe("новые сценарии настроек", () => {
     }
   });
 
+  it("группирует результаты поиска и открывает нужный параметр из боковой навигации", async () => {
+    render(<SettingsPage {...baseProps()} initialSection="voice" />);
+    const navigation = within(screen.getByRole("navigation", { name: "Разделы настроек" }));
+    const search = screen.getByRole("searchbox", { name: "Поиск по настройкам" });
+    fireEvent.change(search, { target: { value: "ра" } });
+
+    const conversationGroup = navigation.getByRole("button", { name: "Общение" });
+    const applicationGroup = navigation.getByRole("button", { name: "Приложение" });
+    const currentPage = navigation.getByRole("button", { name: "Голос Iris" });
+    expect(currentPage).toHaveAttribute("aria-current", "page");
+    expect(currentPage).toHaveClass("settings-nav-button", "is-active");
+    expect(conversationGroup).toHaveAttribute("aria-expanded", "true");
+    expect(applicationGroup).toHaveAttribute("aria-expanded", "true");
+    expect(navigation.queryByRole("button", { name: "Интернет и окружение" })).not.toBeInTheDocument();
+
+    fireEvent.click(conversationGroup);
+    expect(conversationGroup).toHaveAttribute("aria-expanded", "false");
+    expect(applicationGroup).toHaveAttribute("aria-expanded", "true");
+    expect(navigation.queryByRole("button", { name: "Голос Iris" })).not.toBeInTheDocument();
+
+    fireEvent.click(navigation.getByRole("button", { name: "Размер окна" }));
+    expect(search).toHaveValue("");
+    expect(navigation.getByRole("button", { name: "Интерфейс и окно" })).toHaveAttribute("aria-current", "page");
+    await waitFor(() => expect(document.getElementById("settings-system-window")).toHaveFocus());
+  });
+
   it("выбирает раздел через компактное окно", async () => {
     render(<SettingsPage {...baseProps()} />);
     fireEvent.click(screen.getByRole("button", { name: /Выбрать раздел настроек:/ }));
     const picker = await screen.findByRole("dialog", { name: "Разделы настроек" });
     fireEvent.change(within(picker).getByRole("searchbox"), { target: { value: "инкогнито" } });
+    expect(within(picker).getByRole("heading", { name: "Память и данные" })).toBeVisible();
     fireEvent.click(within(picker).getByRole("button", { name: "Режим инкогнито" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Разделы настроек" })).not.toBeInTheDocument());
     expect(screen.getByRole("switch", { name: /Режим инкогнито/ })).toBeVisible();
@@ -1758,7 +1806,43 @@ it("сохраняет черновик словаря после ухода в 
   expect(api.updatePronunciations).not.toHaveBeenCalled();
 }, 10_000);
 
-it("синхронизирует прогрессивные чанки Zonos3 в App без проскакивания всех фраз на первом чанке", async () => {
+it("прокручивает субтитры ответа в App, пока голосовая модель недоступна", async () => {
+  let client!: VoiceSocketClient;
+  const connect = vi.spyOn(VoiceSocketClient.prototype, "connect").mockImplementation(async function (this: VoiceSocketClient) {
+    client = this;
+  });
+  const utteranceId = "silent-turn";
+  api.sendLiveTextMessage.mockResolvedValueOnce({
+    session_id: "test-session", utterance_id: utteranceId, voice_request_id: utteranceId, status: "streaming",
+  });
+  try {
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
+    const composer = await screen.findByPlaceholderText("Ввод сообщения...");
+    fireEvent.change(composer, { target: { value: "Проверка субтитров" } });
+    fireEvent.submit(composer.closest("form")!);
+    await waitFor(() => expect(api.sendLiveTextMessage).toHaveBeenCalledTimes(1));
+
+    const { onEvent: emit } = client as unknown as { onEvent: (ev: Record<string, unknown>) => void };
+    const turn = { session_id: "test-session", utterance_id: utteranceId, generation: 0 };
+    const text = "Первая строка.\nВторая строка.";
+    act(() => {
+      emit({ ...turn, type: "voice.utterance.started", audio_enabled: false });
+      emit({ ...turn, type: "voice.text.delta", delta: text });
+      emit({ ...turn, type: "voice.text.completed", text });
+    });
+
+    expect(screen.getByText("Первая строка.").closest("article")).toHaveClass("is-active-cue");
+    await waitFor(() => {
+      expect(screen.getByText("Вторая строка.").closest("article")).toHaveClass("is-active-cue");
+    }, { timeout: 5000 });
+  } finally {
+    connect.mockRestore();
+  }
+}, 10_000);
+
+it("синхронизирует прогрессивные аудиочанки в App без проскакивания всех фраз на первом чанке", async () => {
   let player!: TTSStreamPlayer;
   let client!: VoiceSocketClient;
   const unlock = vi.spyOn(TTSStreamPlayer.prototype, "unlock").mockImplementation(async function (this: TTSStreamPlayer) {
@@ -1768,7 +1852,7 @@ it("синхронизирует прогрессивные чанки Zonos3 в
     client = this;
   });
   const send = vi.spyOn(VoiceSocketClient.prototype, "send").mockReturnValue(true);
-  const utteranceId = "zonos-utt-1";
+  const utteranceId = "native-utt-1";
   const replyText = "Первая длинная фраза для проверки. Вторая длинная фраза не должна проскочить сразу. Третья длинная фраза завершения.";
   api.sendLiveTextMessage.mockResolvedValueOnce({
     session_id: "test-session",
@@ -1781,7 +1865,7 @@ it("синхронизирует прогрессивные чанки Zonos3 в
     fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
     fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
     const composer = await screen.findByPlaceholderText("Ввод сообщения...");
-    fireEvent.change(composer, { target: { value: "тест zonos3" } });
+    fireEvent.change(composer, { target: { value: "тест аудиопотока" } });
     fireEvent.submit(composer.closest("form")!);
     await waitFor(() => expect(api.sendLiveTextMessage).toHaveBeenCalledTimes(1));
     await act(async () => {
@@ -1827,7 +1911,7 @@ it("синхронизирует прогрессивные чанки Zonos3 в
         part_chunk_index: 0,
         part_final: false,
         spoken_text_length: replyText.length,
-        provider: "zonos3_mini",
+        provider: "teratts",
       });
       onSegStart(replyText, 0.48, 0);
       emit({

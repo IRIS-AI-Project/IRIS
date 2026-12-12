@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.check_ffmpeg_profile import report_libraries
+
 
 def create(destination: Path) -> dict:
     destination.mkdir(parents=True, exist_ok=True)
@@ -110,7 +112,7 @@ def create(destination: Path) -> dict:
               "source_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in source_files},
               "distribution_approved": False, "python": python, "npm": npm, "npm_workspaces": npm_workspaces, "rust": rust,
               "models": model_records, "model_notices": model_notices, "font_notices": font_notices,
-              "ffmpeg_version": av._core.ffmpeg_version_info, "ffmpeg_libraries": av._core.library_meta,
+              "ffmpeg_version": av._core.ffmpeg_version_info, "ffmpeg_libraries": report_libraries(av._core.library_meta),
               "ffmpeg_license_texts": ffmpeg_notices,
               "distribution_components": assets["components"],
               "owner_review_required": [item["id"] for item in assets["components"] if item["status"] not in {"license_recorded", "notice_required"}]}
@@ -125,8 +127,10 @@ def create(destination: Path) -> dict:
         lines.extend([f"{item['component']}: {item['license']} [{item['status']}]", item["source"], item["required"], ""])
     lines.append("Complete model notices: " + ", ".join("licenses/" + n["path"] for n in model_notices))
     lines.append("Complete font notices: " + ", ".join("licenses/" + n["path"] for n in font_notices))
+    source_kit = next(item["local_source_kit"] for item in assets["components"] if item["id"] == "pyav-ffmpeg")
     lines.extend(["", f"This software uses libraries from the FFmpeg project ({av._core.ffmpeg_version_info}).",
                   "https://ffmpeg.org/ - full license texts: licenses/ffmpeg/COPYING.*",
+                  f"Corresponding source/build archive for the public release: {source_kit['filename']} (SHA-256 {source_kit['sha256']}).",
                   "The build report records linked library configuration and declarations; corresponding source/build materials require release verification."])
     (destination.parent / "THIRD_PARTY_NOTICES.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return result

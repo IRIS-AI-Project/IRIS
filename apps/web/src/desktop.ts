@@ -28,6 +28,7 @@ export type DesktopRuntime = {
   apiToken: string;
   wsEventsUrl: string;
   safeMode: boolean;
+  unityAvatar?: boolean;
   coreStatus: CoreStatus;
   coreError?: string | null;
 };
@@ -65,6 +66,10 @@ export function shouldWaitForInAppAvatar(
 
 export function isDesktopApp(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+export function isUnityAvatarBuild(): boolean {
+  return typeof window !== "undefined" && window.__NEUROASIST_DESKTOP_CONFIG__?.unityAvatar === true;
 }
 
 export type DesktopWindowPreferences = {

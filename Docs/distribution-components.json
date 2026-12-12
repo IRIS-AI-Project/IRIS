@@ -3,6 +3,26 @@
   "distribution_approved": false,
   "components": [
     {
+      "id": "iris-avatar-2d",
+      "component": "Iris 2D avatar state frames and poses",
+      "status": "owner_authorship_confirmed",
+      "delivery": "123 processed PNGs in Git and the 2D application's web assets bundled in NSIS. The original pose archive is stored separately.",
+      "license": "Owner-authored artwork. The project owner's confirmation covers project use of the avatar.",
+      "source": "apps/web/public/avatar-2d/",
+      "evidence": "On 2026-12-12 the Iris owner confirmed personally drawing all 112 state frames and 11 poses and confirmed the project's right to use the avatar. The pose manifest records the pose processing inputs.",
+      "required": "Verify that the 2D NSIS candidate includes the supplied 123 frames and excludes the separate pose archive."
+    },
+    {
+      "id": "readme-graphics",
+      "component": "README posters, mascots, footer portraits and interface screenshots",
+      "status": "redistribution_scope_pending",
+      "delivery": "Documentation media in Git for README.md and README.en.md.",
+      "license": "Publication and adaptation terms pending for the identified artwork.",
+      "source": "Docs/media/readme/README.md",
+      "evidence": "The documentation identifies the project landing page as the source of the posters and mascots, describes screenshots including the previous 3D app, and records the footer credits bad1and, Gogowski and Claude.",
+      "required": "Record publication and adaptation terms for the posters, mascots and portraits. Confirm that the avatar permission covers publication of the README screenshots showing the 3D avatar."
+    },
+    {
       "id": "geologica",
       "component": "Geologica variable UI font, Version 1.010;gftools[0.9.28]",
       "status": "notice_required",
@@ -77,7 +97,8 @@
       "id": "iris-vrm",
       "component": "Flow 2.1 / IRIS.vrm",
       "status": "public_heads_cleaned_actions_pending",
-      "delivery": "Private Unity build from pinned public code; public application build receives a hash-pinned compiled Player. Public branch histories are cleaned; readonly GitHub PR refs still expose old source assets.",
+      "delivery": "NSIS is designed to include the avatar as compiled data inside the hash-pinned Unity Player built in the private repository. Standalone IRIS.vrm stays in the private build inputs. Read-only legacy GitHub PR refs still expose the old source asset.",
+      "post_install_download": "None. The installed application uses the packaged Player and avatar data.",
       "license": "Custom Kado terms and separate owner-confirmed permission",
       "source": "https://note.com/masakikado/n/nac5949dd52a6",
       "evidence": "Owner clarified that the author objects only to source VRM redistribution; correspondence was not inspected. On 2026-10-24 a fresh public clone had no excluded assets across reachable branch histories; readonly PR refs still contain the VRM. Local Unity build from fresh public/private clones succeeded; 151 packaged Player files passed verification. Cloud split build and installed runtime were not tested. See Docs/avatar-distribution-result-2026-10-24.md. On 2026-10-24 the owner accepted residual access through legacy PR refs and excluded further removal from installer prerequisites. See Docs/release-runbook.md.",
@@ -111,12 +132,13 @@
     {
       "id": "mixamo",
       "component": "Mixamo FBX and derived performance curves",
-      "status": "binary_only_policy_selected_ai_review_pending",
-      "delivery": "Public code excludes Mixamo FBX and derived motion data; release embeds Unity animations for playback, with no asset export function",
+      "status": "playback_use_confirmed_release_check_pending",
+      "delivery": "NSIS is designed to include compiled playback animations inside the Unity Player. Standalone FBX, generated Performances.asset and its metadata, exported clips, and separate motion libraries are excluded from the intended package.",
+      "post_install_download": "None. Iris plays the animations packaged in the Player.",
       "license": "Adobe Mixamo additional terms",
       "source": "https://wwwimages2.adobe.com/content/dam/cc/en/legal/servicetou/Mixamo-Addl-Terms-en_US-20210623.pdf",
-      "evidence": "Owner selected split source/binary distribution on 2026-10-20. Policy is documented in Docs/mixamo-distribution.md; public source/history filtering and AI/ML terms applicability remain unverified.",
-      "required": "Exclude original and derived motion assets from public files/history; verify no standalone animation package/export; record decision on Adobe AI/ML clause before distribution.",
+      "evidence": "The owner confirmed on 2026-12-07 that Iris uses Mixamo clips solely for ordinary Unity playback. The existing code audit traced the clips to Animator playback inside the Player. No clips or derivatives are used to create, train, test or improve AI/ML. The planned release has no separate FBX or clip distribution. The audit at 7060cdc7 found older copies in legacy PR refs; the hashes below identify private build inputs.",
+      "required": "Keep the confirmed playback-only and embedded-only distribution scope. Verify the installed candidate for standalone motion files and keep the absence of a separate clip export in the delivery check.",
       "source_files": {
         "apps/avatar-unity/Assets/NeuroAsistAvatar/Animations/X Bot@Agreeing.fbx": "05417f0c3445fe937def98e56197e59fafef93541c412b27b8645c12b9d27711",
         "apps/avatar-unity/Assets/NeuroAsistAvatar/Animations/X Bot@Angry.fbx": "fceb0a3e2915d5937ec2f22fa6448bad0d880957e3dba2866e0aabc857157f6c",
@@ -159,19 +181,38 @@
     },
     {
       "id": "teratts-v2",
-      "component": "TeraTTSv2 ONNX samplers and other snapshot files",
+      "component": "TeraTTSv2 ONNX weights and other snapshot files",
       "status": "artifact_review_pending",
-      "delivery": "Direct author Hugging Face download through Model Manager, pinned revision and SHA-256; never bundled or mirrored by Iris; optional source/terms links and pre-packaging resource guard implemented 2026-10-21",
-      "license": "Confirmed for sampler_distilled_cfg3_8step.onnx and sampler_teacher_8step.onnx: TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0 / terattsv2-openrail-m-commercial-attribution), incorporating BigScience Open RAIL-M (2022-08-18) and upstream Supertone/supertonic terms. RUAccent MIT is separate.",
+      "delivery": "NSIS is designed to include Iris integration code and the pinned Model Manager catalog in the core, plus the two TeraTTSv2 license texts and the separate RUAccent MIT notice in the legal resources. The upstream snapshot, including its Python code, ONNX files, voice references and RUAccent payload, is download-only.",
+      "post_install_download": "On model installation, Model Manager downloads all 65 catalog entries (1,171,861,703 bytes) directly from the author's Hugging Face revision f05ea799094571a3553904a555df3834fb0b963b and verifies each SHA-256. The payload includes the inference code, five TeraTTSv2 ONNX files, 20 .npy voice references, model configuration and the separately licensed RUAccent subtree.",
+      "license": "TeraTTSv2 Model License (Open RAIL-M with Commercial Attribution, version 1.0 / terattsv2-openrail-m-commercial-attribution), incorporating BigScience Open RAIL-M (2022-08-18) and upstream Supertone/supertonic terms. The verified scope is limited to the files listed under confirmed_license_files. RUAccent MIT is tracked separately.",
+      "confirmed_license_files": [
+        "models/sampler_distilled_cfg3_8step.onnx",
+        "models/sampler_teacher_8step.onnx",
+        "models/duration_predictor.onnx",
+        "models/text_encoder.onnx",
+        "models/vocoder.onnx"
+      ],
+      "owner_reported_confirmation": "On 2026-12-12 the Iris owner reported that the TeraTTSv2 developer confirmed the ru_f1 reference (styles/ru_f1/style_dp.npy and styles/ru_f1/style_ttl.npy). The original wording and recording provenance were unavailable for inspection.",
+      "license_scope_pending": [
+        "TeraTTSv2 inference code and data: configuration_teratts.py, modeling_teratts.py, teratts.py, config.json and unicode_indexer.json. Public file identity is confirmed. Open RAIL-M defines Complementary Material, but the TeraSpace model license does not identify these exact files as licensed source or complementary material. The separate RUAccent MIT notice and source header identify teratts_ruaccent.py as the local RUAccent adaptation.",
+        "Voice style arrays under styles/ other than the owner-reported ru_f1 confirmation. The ru_f1 arrays match the catalog and the public revisions, including the clean-25s style_flacs replacement commit f2fe7cdb1fe0422ba3e45cab9826d299421c16ea. The model card credits a training dataset without linking it to those arrays.",
+        "Other TeraTTSv2 snapshot materials beyond the confirmed ONNX weights and separately licensed RUAccent material."
+      ],
       "source": "https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE",
-      "required": "Keep direct author Hugging Face download through Model Manager without bundling or mirroring weights; include TeraTTSv2-LICENSE.txt, TeraTTSv2-LICENSE-OPENRAIL.txt and RUAccent-MIT.txt in licenses/models/; follow BigScience Open RAIL-M use restrictions; for commercial products or services include visible attribution ('Text-to-speech powered by TeraTTSv2 by TeraSpace.' with link to https://huggingface.co/TeraSpace/TeraTTSv2) in the public product description. Review license evidence separately for the remaining TeraTTSv2 files, including inference code and voice references.",
-      "evidence": "On 2026-10-22 (commit 75983ac96062591d06ecd2ddb2aefb894104bc9e, preserved in 4c3bf2eb99c148cb657af10bd3bf717befb714c8), TeraSpace published LICENSE and LICENSE-OPENRAIL for the TeraTTSv2 model weights. The SHA-256 values of the two pinned ONNX samplers match between f05ea799094571a3553904a555df3834fb0b963b and 4c3bf2eb99c148cb657af10bd3bf717befb714c8. License review for the remaining TeraTTSv2 files is open."
+      "license_scope_sources": [
+        "https://huggingface.co/TeraSpace/TeraTTSv2/discussions/1",
+        "https://huggingface.co/TeraSpace/TeraTTSv2/commit/f2fe7cdb1fe0422ba3e45cab9826d299421c16ea"
+      ],
+      "required": "Resolve the pending file-level terms for the full download or approve a smaller verified payload the runtime can load. Keep direct upstream delivery. Verify TeraTTSv2-LICENSE.txt, TeraTTSv2-LICENSE-OPENRAIL.txt and RUAccent-MIT.txt under licenses/models/ and confirm the upstream snapshot is absent from the installed candidate. Follow BigScience Open RAIL-M use restrictions. For commercial products or services include visible attribution ('Text-to-speech powered by TeraTTSv2 by TeraSpace.' with link to https://huggingface.co/TeraSpace/TeraTTSv2) in the public product description.",
+      "evidence": "On 2026-10-22 (commit 75983ac96062591d06ecd2ddb2aefb894104bc9e, preserved in 4c3bf2eb99c148cb657af10bd3bf717befb714c8), TeraSpace published LICENSE and LICENSE-OPENRAIL for the model weights. The SHA-256 values of all five ONNX files under models/ match Iris's catalog and both Hugging Face revisions. Section 1 covers the model weights and their ONNX representations. See the exact file and provenance links in Docs/tts-ffmpeg-delivery.md."
     },
     {
       "id": "ruaccent",
-      "component": "Bundled RUAccent adaptation and model assets",
+      "component": "RUAccent adaptation and model assets in the TeraTTSv2 download",
       "status": "notice_required",
-      "delivery": "Part of TeraTTS snapshot",
+      "delivery": "The intended NSIS legal resources include RUAccent-MIT.txt.",
+      "post_install_download": "Model Manager downloads the RUAccent subtree and RUACCENT_NOTICE.txt in the pinned TeraTTSv2 payload.",
       "license": "MIT, Denis Petrov 2026",
       "source": "https://huggingface.co/TeraSpace/TeraTTSv2/blob/f05ea799094571a3553904a555df3834fb0b963b/RUACCENT_NOTICE.txt",
       "required": "Retain RUACCENT_NOTICE.txt and MIT copyright notice."
@@ -198,21 +239,44 @@
       "id": "unity-packages",
       "component": "Unity player, UniVRM/glTF, uLipSync and Unity packages",
       "status": "artifact_review_pending",
-      "delivery": "Compiled Unity player",
-      "license": "Per-package MIT/Unity terms; full list in Unity package lock",
+      "delivery": "NSIS is designed to embed the verified Unity Player as the avatar resource, including NeuroAsistAvatar.exe, UnityPlayer.dll, and the compiled Player data and runtime files present in the pinned package.",
+      "post_install_download": "None. The Player and its runtime are installed from the EXE.",
+      "license": "Per-package terms. The checked-in MIT text covers the embedded UniGLTF source package at apps/avatar-unity/Packages/com.vrmc.gltf/LICENSE.md. The Unity package lock records build inputs. Unity runtime redistribution and notices for packages actually shipped in the Player still need artifact-level review.",
       "source": "apps/avatar-unity/Packages/packages-lock.json",
-      "required": "Collect actual player/package notices; verify Unity redistribution terms for selected build."
+      "evidence": "Both inspected NSIS archives contained the same 151-file Player, reporting Unity 2022.3.62f3 (96770f904ca7). Unity Editor Software Terms sections 2.2 and 2.2.1 distinguish embedded Runtime distribution and Industry Customer authorization. Iris has utility functions beyond entertainment, so the Industry Customer rule is relevant independently of the plan name.",
+      "terms_sources": [
+        "https://unity.com/legal/editor-terms-of-service/software",
+        "https://unity.com/legal/terms-of-service/software-legacy",
+        "https://unity.com/legal/industry-terms-of-service",
+        "https://unity.com/products/pricing-updates"
+      ],
+      "required": "Record the actual licensee and active Editor tier used to build this Player, the accepted agreement revision, and evidence that the licensee meets that tier's trailing 12-month Total Finances threshold. Confirm Unity's Industry Customer classification and, where applicable, its express authorization covering public delivery of the embedded Runtime in Iris and the applicable downstream agreement. Match the trusted Player to the installed inventory and verify the notices for shipped packages and the avatar credit."
     },
     {
       "id": "pyav-ffmpeg",
-      "component": "PyAV 18 and bundled FFmpeg libraries",
-      "status": "clean_profile_selected_build_pending",
-      "delivery": "Python wheel libraries in PyInstaller core",
-      "license": "Current wheel declares LGPLv3+ but includes x264/x265; selected replacement profile uses unmodified upstream without GPL/nonfree/external video codecs",
+      "component": "PyAV 18.0.0, FFmpeg 8.1.2 shared libraries and libwinpthread",
+      "status": "wheel_and_source_kit_verified_installer_review_pending",
+      "delivery": "NSIS is designed to embed PyAV native extensions and FFmpeg shared DLLs from the hash-pinned Windows x64 wheel in the PyInstaller core, with license texts and a profile report in the legal resources.",
+      "post_install_download": "None. Audio decoding uses the libraries installed from the EXE.",
+      "license": "The release wheel uses unmodified upstream FFmpeg in the shared-library LGPL profile, with GPL, nonfree, version3, x264 and x265 disabled. PyAV is BSD-3-Clause and the bundled MSYS2 libwinpthread dependency has its own license notice.",
       "source": "https://pyav.org/docs/stable/overview/installation.html",
-      "required": "Build and qualify selected shared-library profile, provide matching source/build archive and full notices, preserve LGPL rights, and verify legal resources in installed NSIS. No end-user setup or mandatory startup dialogs.",
-      "evidence": "FFmpeg 8.1.2 and linked configuration inspected; pyav-ffmpeg 8.1.2-1 changes x264/x265 classification in configure. Unmodified source archive hash verified; complete license texts saved. Replacement wheel has not been built or qualified.",
-      "implementation": "Docs/tts-ffmpeg-delivery.md; third-party/ffmpeg/profile.json; scripts/check_ffmpeg_profile.py"
+      "required": "Attach a source and build archive matching the shipped DLLs to the same release as the installer. Preserve shared linking and LGPL rights. Expose the source archive from the release notices and the application's legal information, and verify the DLLs and notices in the installed candidate.",
+      "evidence": "On 2026-12-12 the pinned wheel and 56 native files in the release verification environment matched. The strict FFmpeg 8.1.2 profile passed across eight DLLs. All three source archives and the MSYS2 binary package matched their pinned SHA-256 values, and the wheel's libwinpthread DLL matched the file in that binary package byte for byte. Installed contents for the final NSIS candidate remain unverified.",
+      "local_source_kit": {
+        "filename": "iris-091-ffmpeg-pyav-libwinpthread-sources.zip",
+        "sha256": "ef08ecb798ebc29b5d58798eb559d9abba03eaee29b038ea4e49d50e95ab9244",
+        "contents": "Verified archives for FFmpeg 8.1.2, PyAV 18.0.0 and MSYS2 winpthreads, the Windows x64 recipe, license and copyright texts, pinned wheel metadata, the FFmpeg profile with a placeholder install prefix, and verified internal SHA256SUMS. Prepared locally for attachment to the final release."
+      },
+      "release_materials_pending": {
+        "corresponding_sources": [
+          "Unmodified ffmpeg-8.1.2.tar.xz with the SHA-256 from third-party/ffmpeg/profile.json.",
+          "PyAV 18.0.0 source archive av-18.0.0.tar.gz with the SHA-256 from third-party/ffmpeg/windows-x64-wheel.json.",
+          "MSYS2 UCRT64 winpthreads source package mingw-w64-winpthreads-14.0.0.r770.g7e515116e-1.src.tar.zst matching the bundled libwinpthread-1.dll, with source and binary package hashes from third-party/ffmpeg/notices/sources.json."
+        ],
+        "build_instructions": "Include the existing Windows x64 recipe from third-party/ffmpeg/README.md, with exact MSYS2/GCC/binutils/NASM/Make and CPython/MSVC/SDK toolchain versions, the FFmpeg configure flags and the PyAV build and delvewheel repair steps. Retain the wheel checksum and verification reports linking the sources and recipe to the shipped native files.",
+        "notices": "Carry the PyAV license and copyright, the full FFmpeg license texts under licenses/ffmpeg/COPYING.*, the libwinpthread copyright and license in COPYING.libwinpthread, and THIRD_PARTY_NOTICES.txt. Include the FFmpeg version, configuration and source archive location in the release materials."
+      },
+      "implementation": "Docs/tts-ffmpeg-delivery.md; third-party/ffmpeg/README.md; third-party/ffmpeg/profile.json; third-party/ffmpeg/windows-x64-wheel.json; scripts/check_release_pyav.py; scripts/check_ffmpeg_profile.py"
     },
     {
       "id": "python-npm-rust",

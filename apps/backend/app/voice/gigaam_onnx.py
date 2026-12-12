@@ -11,6 +11,7 @@ from pathlib import Path
 from apps.backend.app.voice.audio import Pcm16Audio, decode_audio_file
 from apps.backend.app.voice.latency import latency_mark, latency_span
 from apps.backend.app.voice.providers import GigaAMSTTProvider, STTProvider, STTResult
+from apps.backend.app.voice.runtime import NativeVoiceWork
 
 logger = logging.getLogger(__name__)
 MODEL_REVISION = "322c3b29492673eb7d0b434bfa9dfb8653e34d02"
@@ -38,6 +39,7 @@ class GigaAMOnnxSTTProvider(STTProvider):
         # Model loading, warmup and inference share one lock. A CPU retry cannot
         # race another utterance or leave an old CUDA session serving requests.
         self._lock = threading.Lock()
+        self._native_work = NativeVoiceWork()
         self._chunker = GigaAMSTTProvider("v3_rnnt", "cpu")
         self._warmed_up = False
         self._warmup_duration_ms = None
@@ -166,7 +168,36 @@ class GigaAMOnnxSTTProvider(STTProvider):
             self._warmed_up = True
 
     async def preload(self) -> None:
-        await asyncio.to_thread(self._preload_sync)
+        await self._native_work.run(self._preload_sync)
+
+    async def unload(self) -> None:
+        """Release ONNX sessions after any active transcription finishes."""
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._lock:
+            model = self._model
+            selected_device = self._selected_device
+            self._model = None
+            self._selected_device = None
+            self._warmed_up = False
+            self._warmup_duration_ms = None
+            for directory in self._dll_directories:
+                try:
+                    directory.close()
+                except Exception:
+                    pass
+            self._dll_directories.clear()
+        del model
+        gc.collect()
+        if selected_device == "cuda":
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                logger.debug("Could not clear unused CUDA cache after GigaAM ONNX unload", exc_info=True)
 
     def _transcribe_sync(self, audio: Pcm16Audio, language: str, started: float, split: bool = True) -> STTResult:
         latency_mark("stt.worker_entered")
@@ -181,7 +212,7 @@ class GigaAMOnnxSTTProvider(STTProvider):
 
     async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_sync, audio, language, started)
+        return await self._native_work.run(self._transcribe_sync, audio, language, started)
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         audio = await asyncio.to_thread(decode_audio_file, audio_path)
@@ -193,7 +224,7 @@ class GigaAMOnnxSTTProvider(STTProvider):
     async def transcribe_chunk(self, audio: Pcm16Audio, language: str) -> STTResult:
         # Already partitioned by the batch quiet-cut algorithm, including its
         # overlap. Do not split the final <=24.75 s chunk a second time.
-        return await asyncio.to_thread(self._transcribe_sync, audio, language, time.perf_counter(), False)
+        return await self._native_work.run(self._transcribe_sync, audio, language, time.perf_counter(), False)
 
 
 class LiveGigaAMTranscription:

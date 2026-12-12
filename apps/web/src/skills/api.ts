@@ -17,9 +17,18 @@ export interface BuiltinPluginStatus {
   disabling: boolean;
 }
 
+export type ExternalSearchProvider = "off" | "free" | "tavily";
+
+export interface ExternalSearchSettings {
+  provider: ExternalSearchProvider;
+  tavily_configured: boolean;
+}
+
 export interface SkillsCatalog {
   web_search: boolean;
+  external_web_search: ExternalSearchSettings;
   reminders: boolean;
+  reminders_installed: boolean;
   text_editor: EditorAvailability;
   plugins?: Record<string, BuiltinPluginStatus>;
 }
@@ -54,12 +63,22 @@ export const setPluginEnabled = (pluginId: string, enabled: boolean, when_active
     body: JSON.stringify({ enabled, ...(when_active ? { when_active } : {}) }),
   });
 
+export const configureExternalSearch = (provider: ExternalSearchProvider) =>
+  requestJson<ExternalSearchSettings>("/skills/external-web-search", {
+    method: "PATCH", body: JSON.stringify({ provider }),
+  });
+
 export const patchEditor = (patch: Partial<Pick<EditorAvailability, "enabled" | "quick_actions">>) =>
   requestJson<EditorAvailability>("/skills/text-editor", {
   method: "PATCH", body: JSON.stringify(patch),
 });
 
 export const toggleEditor = (enabled: boolean) => patchEditor({ enabled });
+
+export const toggleReminders = (enabled: boolean) =>
+  requestJson<{ enabled: boolean }>("/skills/reminders", { method: "PATCH", body: JSON.stringify({ enabled }) });
+
+export const syncEditor = () => invoke<void>("sync_text_editor");
 
 export const openEditor = (revision: number, voice: VoiceEditIntent | null = null) =>
   invoke<number>("open_text_editor", { revision, voice });

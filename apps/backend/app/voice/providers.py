@@ -1,5 +1,6 @@
 import asyncio
 import array
+import gc
 import io
 import logging
 import math
@@ -20,6 +21,7 @@ from apps.backend.app.voice.delivery import (
     SpeechPace,
 )
 from apps.backend.app.voice.style import VoiceStyle
+from apps.backend.app.voice.runtime import NativeVoiceWork
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +82,10 @@ class STTProvider:
     async def preload(self) -> None:
         return None
 
+    async def unload(self) -> None:
+        """Release any resident model while keeping the provider reusable."""
+        return None
+
     async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
         with tempfile.TemporaryDirectory(prefix="neuroasist-stt-") as directory:
             path = Path(directory) / "input.wav"
@@ -101,6 +107,10 @@ class TTSProvider:
         return ".wav"
 
     async def preload(self) -> None:
+        return None
+
+    async def unload(self) -> None:
+        """Release any resident model while keeping the provider reusable."""
         return None
 
     def resolve_voice(self, language: str, requested_voice: str | None = None) -> str:
@@ -187,13 +197,32 @@ class FasterWhisperSTTProvider(STTProvider):
         self._model = None
         self._selected_device: str | None = None
         self._selected_compute_type: str | None = None
+        self._model_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language, started)
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
 
     async def preload(self) -> None:
-        await asyncio.to_thread(self._ensure_model)
+        await self._native_work.run(self._preload_sync)
+
+    def _preload_sync(self) -> None:
+        with self._model_lock:
+            self._ensure_model()
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._model_lock:
+            model = self._model
+            self._model = None
+            self._selected_device = None
+            self._selected_compute_type = None
+        del model
+        gc.collect()
 
     def _ensure_model(self):
         try:
@@ -230,25 +259,28 @@ class FasterWhisperSTTProvider(STTProvider):
         return self._model
 
     def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
-        try:
-            return self._transcribe_with_current_model(audio_path, language, started)
-        except Exception as exc:
-            if not self._should_retry_stt_on_cpu(exc):
-                raise
-            logger.info(
-                "FasterWhisper CUDA runtime failed, retrying on CPU: model=%s "
-                "device=%s compute_type=%s error_type=%s",
-                self._model_name,
-                self._selected_device,
-                self._selected_compute_type,
-                type(exc).__name__,
-            )
-            self._model = None
-            self._device = "cpu"
-            self._compute_type = "int8"
-            self._selected_device = None
-            self._selected_compute_type = None
-            return self._transcribe_with_current_model(audio_path, language, started)
+        with self._model_lock:
+            try:
+                return self._transcribe_with_current_model(audio_path, language, started)
+            except Exception as exc:
+                if not self._should_retry_stt_on_cpu(exc):
+                    raise
+                logger.info(
+                    "FasterWhisper CUDA runtime failed, retrying on CPU: model=%s "
+                    "device=%s compute_type=%s error_type=%s",
+                    self._model_name,
+                    self._selected_device,
+                    self._selected_compute_type,
+                    type(exc).__name__,
+                )
+                model = self._model
+                self._model = None
+                self._device = "cpu"
+                self._compute_type = "int8"
+                self._selected_device = None
+                self._selected_compute_type = None
+                del model
+                return self._transcribe_with_current_model(audio_path, language, started)
 
     def _transcribe_with_current_model(self, audio_path: Path, language: str, started: float) -> STTResult:
         model = self._ensure_model()
@@ -336,14 +368,39 @@ class Qwen3ASRProvider(STTProvider):
         self._device = device
         self._model = None
         self._selected_device: str | None = None
-        self._load_lock = threading.Lock()
+        self._model_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language, started)
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
 
     async def preload(self) -> None:
-        await asyncio.to_thread(self._ensure_model)
+        await self._native_work.run(self._preload_sync)
+
+    def _preload_sync(self) -> None:
+        with self._model_lock:
+            self._ensure_model()
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._model_lock:
+            model = self._model
+            selected_device = self._selected_device
+            self._model = None
+            self._selected_device = None
+        del model
+        gc.collect()
+        if selected_device and selected_device.startswith("cuda"):
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                logger.debug("Could not clear unused CUDA cache after Qwen unload", exc_info=True)
 
     @property
     def metadata(self) -> dict[str, object]:
@@ -362,9 +419,7 @@ class Qwen3ASRProvider(STTProvider):
                 "Qwen3-ASR is not installed; install the optional qwen-asr package"
             ) from exc
 
-        if self._model is not None:
-            return self._model
-        with self._load_lock:
+        with self._model_lock:
             if self._model is not None:
                 return self._model
             selected_device = self._device
@@ -384,9 +439,10 @@ class Qwen3ASRProvider(STTProvider):
         return self._model
 
     def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
-        model = self._ensure_model()
-        selected_language = self._LANGUAGES.get(language)
-        results = model.transcribe(audio=str(audio_path), language=selected_language)
+        with self._model_lock:
+            model = self._ensure_model()
+            selected_language = self._LANGUAGES.get(language)
+            results = model.transcribe(audio=str(audio_path), language=selected_language)
         first = results[0] if isinstance(results, (list, tuple)) else results
         text = str(getattr(first, "text", first)).strip()
         detected_language = str(getattr(first, "language", None) or language or "auto")
@@ -419,6 +475,14 @@ class FallbackSTTProvider(STTProvider):
         # Keep the secondary model cold until it is actually needed. This is
         # important for a live session's startup time and resident memory.
         await self.primary.preload()
+
+    async def unload(self) -> None:
+        seen: set[int] = set()
+        for provider in (self.primary, self.fallback):
+            if id(provider) in seen:
+                continue
+            seen.add(id(provider))
+            await provider.unload()
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         primary_result = await self.primary.transcribe(audio_path, language)
@@ -495,19 +559,21 @@ class GigaAMSTTProvider(STTProvider):
         self._load_lock = threading.Lock()
         self._inference_lock = threading.Lock()
         self._warmup_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
         self._warmed_up = False
         self._warmup_duration_ms: int | None = None
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language, started)
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
 
     async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_pcm_sync, audio, language, started)
+        return await self._native_work.run(self._transcribe_pcm_sync, audio, language, started)
 
     async def preload(self) -> None:
-        await asyncio.to_thread(self._preload_sync)
+        await self._native_work.run(self._preload_sync)
 
     @property
     def metadata(self) -> dict[str, object]:
@@ -520,30 +586,55 @@ class GigaAMSTTProvider(STTProvider):
         }
 
     def _preload_sync(self) -> None:
-        self._ensure_model()
-        if self._warmed_up:
-            return
-        with self._warmup_lock:
+        with self._lifecycle_lock:
+            self._ensure_model()
             if self._warmed_up:
                 return
-            started = time.perf_counter()
-            # A short silence exercises preprocessing, encoder and RNNT decode
-            # without persisting microphone audio or creating a temporary WAV.
-            model = self._ensure_model()
-            if all(hasattr(model, name) for name in ("_device", "_dtype", "_decode", "forward")):
-                self._transcribe_pcm_sync(
-                    Pcm16Audio(b"\x00\x00" * 6_400),
-                    "ru",
-                    started,
+            with self._warmup_lock:
+                if self._warmed_up:
+                    return
+                started = time.perf_counter()
+                # A short silence exercises preprocessing, encoder and RNNT decode
+                # without persisting microphone audio or creating a temporary WAV.
+                model = self._ensure_model()
+                if all(hasattr(model, name) for name in ("_device", "_dtype", "_decode", "forward")):
+                    self._transcribe_pcm_sync(
+                        Pcm16Audio(b"\x00\x00" * 6_400),
+                        "ru",
+                        started,
+                    )
+                self._warmup_duration_ms = int((time.perf_counter() - started) * 1000)
+                self._warmed_up = True
+                logger.info(
+                    "GigaAM STT warmed up: model=%s device=%s duration_ms=%s",
+                    self._model_name,
+                    self._selected_device,
+                    self._warmup_duration_ms,
                 )
-            self._warmup_duration_ms = int((time.perf_counter() - started) * 1000)
-            self._warmed_up = True
-            logger.info(
-                "GigaAM STT warmed up: model=%s device=%s duration_ms=%s",
-                self._model_name,
-                self._selected_device,
-                self._warmup_duration_ms,
-            )
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                with self._load_lock:
+                    model = self._model
+                    selected_device = self._selected_device
+                    self._model = None
+                    self._selected_device = None
+                    self._warmed_up = False
+                    self._warmup_duration_ms = None
+        del model
+        gc.collect()
+        if selected_device == "cuda":
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                logger.debug("Could not clear unused CUDA cache after GigaAM unload", exc_info=True)
 
     def _ensure_model(self):
         try:
@@ -588,21 +679,24 @@ class GigaAMSTTProvider(STTProvider):
         return self._model
 
     def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
-        with self._inference_lock:
-            try:
-                text = self._transcribe_with_current_model(audio_path)
-            except Exception as exc:
-                if not self._should_retry_on_cpu(exc):
-                    raise
-                logger.info(
-                    "GigaAM CUDA runtime failed, retrying on CPU: model=%s error_type=%s",
-                    self._model_name,
-                    type(exc).__name__,
-                )
-                self._model = None
-                self._device = "cpu"
-                self._selected_device = None
-                text = self._transcribe_with_current_model(audio_path)
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                try:
+                    text = self._transcribe_with_current_model(audio_path)
+                except Exception as exc:
+                    if not self._should_retry_on_cpu(exc):
+                        raise
+                    logger.info(
+                        "GigaAM CUDA runtime failed, retrying on CPU: model=%s error_type=%s",
+                        self._model_name,
+                        type(exc).__name__,
+                    )
+                    model = self._model
+                    self._model = None
+                    self._device = "cpu"
+                    self._selected_device = None
+                    del model
+                    text = self._transcribe_with_current_model(audio_path)
         return STTResult(
             text=text,
             language="ru" if language == "auto" else language,
@@ -617,21 +711,24 @@ class GigaAMSTTProvider(STTProvider):
         language: str,
         started: float,
     ) -> STTResult:
-        with self._inference_lock:
-            try:
-                text = self._transcribe_pcm_with_current_model(audio)
-            except Exception as exc:
-                if not self._should_retry_on_cpu(exc):
-                    raise
-                logger.info(
-                    "GigaAM CUDA runtime failed, retrying PCM inference on CPU: model=%s error_type=%s",
-                    self._model_name,
-                    type(exc).__name__,
-                )
-                self._model = None
-                self._device = "cpu"
-                self._selected_device = None
-                text = self._transcribe_pcm_with_current_model(audio)
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                try:
+                    text = self._transcribe_pcm_with_current_model(audio)
+                except Exception as exc:
+                    if not self._should_retry_on_cpu(exc):
+                        raise
+                    logger.info(
+                        "GigaAM CUDA runtime failed to retry PCM inference on CPU: model=%s error_type=%s",
+                        self._model_name,
+                        type(exc).__name__,
+                    )
+                    model = self._model
+                    self._model = None
+                    self._device = "cpu"
+                    self._selected_device = None
+                    del model
+                    text = self._transcribe_pcm_with_current_model(audio)
         return STTResult(
             text=text,
             language="ru" if language == "auto" else language,

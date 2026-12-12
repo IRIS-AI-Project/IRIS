@@ -37,7 +37,7 @@
 
 <br>
 
-Iris is a voice and text assistant for Windows with persistent memory and an optional 3D avatar. Speech recognition and synthesis run locally on your machine, while replies come from an external model service — so conversations require internet access and your own API key. Right now, Iris runs from source ([release status](Docs/MILESTONES.md)).
+Iris is a voice and text assistant for Windows with persistent memory and an avatar. Speech recognition and synthesis run locally. Replies come from an external model service, so conversations require internet access and your own API key. Iris 0.9.1 is still in preview. The public build includes only the 2D avatar. You can run Iris from source ([release status](Docs/MILESTONES.md)).
 
 <a id="overview"></a>
 
@@ -49,7 +49,7 @@ Iris is a voice and text assistant for Windows with persistent memory and an opt
     </picture>
   </a>
   <br>
-  <sub>Screenshots use the Russian interface in a <code>1135 × 760</code> window with prepared example chats and memory records.</sub>
+  <sub>Screenshots use the Russian interface in a <code>1135 × 760</code> window with prepared example chats and memory records. Some screenshots show the 3D avatar from an earlier build.</sub>
 </div>
 
 <a id="voice"></a>
@@ -70,7 +70,7 @@ Iris is a voice and text assistant for Windows with persistent memory and an opt
   </a>
 </div>
 
-Speak out loud or type — you can switch mid-conversation whenever you want. Iris detects the end of your turn, stops speaking if you interrupt, and lets you tune pacing and pronunciation rules. When multiple people are talking, she tells whether you're addressing her, asks *"Was that to me?"* when unsure, and keeps outside chatter out of your facts. An optional Unity 3D avatar sits beside the dialogue window or directly on your desktop ([voice conversation](Docs/live-conversation.md) · [avatar setup](apps/avatar-unity/README.md)).
+Speak out loud or type — you can switch mid-conversation whenever you want. Iris detects the end of your turn, stops speaking if you interrupt, and lets you tune pacing and pronunciation rules. When multiple people are talking, she tells whether you're addressing her, asks *"Was that to me?"* when unsure, and keeps outside chatter out of your facts. You can show the 2D avatar in the conversation or on your desktop. The desktop avatar supports waist-up and full-body views ([voice conversation](Docs/live-conversation.md) · [avatar setup](Docs/user-guide.md)).
 
 <a id="capabilities"></a>
 
@@ -101,7 +101,7 @@ Long-term memory is stored locally in SQLite and indexed with **ChromaDB** — I
   </a>
 </div>
 
-Attach documents, spreadsheets, presentations, scanned PDFs, and images up to **10 MB** directly to a conversation — uploaded files are temporary while answers and source links stay in history. Game Mode unloads speech models from memory while you play, and the **Coding Agent** runs in an isolated Docker container and shows you a diff before touching any files ([Coding Agent](Docs/coding-agent.md)).
+Attach documents, spreadsheets, presentations, scanned PDFs, and images up to **10 MB** directly to a conversation — uploaded files are temporary while answers and source links stay in history. Game Mode unloads speech models from memory while you play, and you can enable the experimental **Coding Agent** in Skills. It runs in an isolated Docker container and shows you a diff before touching any files ([Coding Agent](Docs/coding-agent.md)).
 
 <div align="center">
   <a href="Docs/media/readme/screens/skills.png">
@@ -188,9 +188,9 @@ Tauri launches the local backend on an open `127.0.0.1` port with an ephemeral t
 | Directory | Contents |
 | :--- | :--- |
 | `apps/desktop` | Windows shell built on Tauri |
-| `apps/web` | React interface |
+| `apps/web` | React interface and 2D avatar assets |
 | `apps/backend` | Local core: dialogue, speech, memory, and API |
-| `apps/avatar-unity` | Optional Unity 3D avatar |
+| `apps/avatar-unity` | Unity 3D avatar for internal builds |
 | `apps/protocol` | Character and avatar contracts |
 | `Docs`, `scripts`, `tests` | Documentation, utilities, and test suites |
 
@@ -260,7 +260,7 @@ Once launched, add your dialogue model key under **Settings → Connections → 
   .\.venv\Scripts\python.exe -m pip install -r requirements/stt-cuda.txt
   .\.venv\Scripts\python.exe scripts/check_python_dependencies.py --stt-cuda
   ```
-- **Unity avatar** (Unity 2022.3.62f3 + Windows Build Support Mono, [guide](apps/avatar-unity/README.md)):
+- **Unity avatar for internal builds** (Unity 2022.3.62f3 + Windows Build Support Mono, [guide](apps/avatar-unity/README.md)):
   ```powershell
   $env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
   npm --prefix apps/desktop run build:avatar

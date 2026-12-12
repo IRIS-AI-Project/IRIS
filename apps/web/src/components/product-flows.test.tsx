@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 
 const api = vi.hoisted(() => ({ requestJson: vi.fn(), getVoicePreview: vi.fn() }));
-const reminders = vi.hoisted(() => ({ getReminders: vi.fn(), updateReminder: vi.fn() }));
+const reminders = vi.hoisted(() => ({ createReminder: vi.fn(), getReminders: vi.fn(), updateReminder: vi.fn() }));
 vi.mock("../api", () => api);
 vi.mock("../product-api", () => reminders);
 vi.mock("./ReminderDelivery", () => ({ allowReminderNotifications: vi.fn().mockResolvedValue(false) }));
@@ -234,12 +234,42 @@ it("reschedules only after explicit Save, keeping the edited time local", async 
   reminders.getReminders.mockResolvedValue({ items: [{ id: "r", title: "Сборка", status: "open", due_at: future, delivery_token: "revision", delivered_at: null }] });
   reminders.updateReminder.mockResolvedValue({});
   render(<RemindersPanel plans={[]} onChanged={vi.fn()} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Перенести" }));
-  const input = await screen.findByLabelText("Перенести: Сборка");
+  fireEvent.click(await screen.findByRole("button", { name: "Изменить напоминание" }));
+  const form = screen.getByRole("button", { name: "Сохранить напоминание" }).closest("form")!;
+  const input = within(form).getByLabelText("Дата и время");
   fireEvent.change(input, { target: { value: "2030-10-20T19:00" } });
   expect(reminders.updateReminder).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Сохранить срок" }));
-  await waitFor(() => expect(reminders.updateReminder).toHaveBeenCalledWith("r", { due_at: new Date("2030-10-20T19:00").toISOString() }));
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить напоминание" }));
+  await waitFor(() => expect(reminders.updateReminder).toHaveBeenCalledWith("r", {
+    due_at: new Date("2030-10-20T19:00").toISOString(), delivery_token: "revision",
+  }));
+});
+
+it("creates a reminder manually and renames it without moving its deadline", async () => {
+  const due = "2030-10-20T19:00";
+  const onChanged = vi.fn();
+  const item = { id: "r", title: "Сборка", status: "open", due_at: new Date(due).toISOString(), delivery_token: "original" };
+  reminders.createReminder.mockImplementation(async () => {
+    reminders.getReminders.mockResolvedValue({ items: [item] });
+    return item;
+  });
+  reminders.updateReminder.mockResolvedValue({});
+  render(<RemindersPanel plans={[]} onChanged={onChanged} />);
+  const create = screen.getByRole("button", { name: "Новое напоминание" });
+  fireEvent.click(create);
+  fireEvent.change(screen.getByLabelText("Текст напоминания"), { target: { value: "  Сборка  " } });
+  fireEvent.change(screen.getByLabelText("Дата и время"), { target: { value: due } });
+  fireEvent.click(screen.getByRole("button", { name: "Создать напоминание" }));
+  await waitFor(() => expect(create).toHaveAttribute("aria-expanded", "false"));
+  expect(reminders.createReminder).toHaveBeenCalledWith({ title: "Сборка", due_at: new Date(due).toISOString() });
+  fireEvent.click(await screen.findByRole("button", { name: "Изменить напоминание" }));
+  const visibleForm = screen.getByRole("button", { name: "Сохранить напоминание" }).closest("form")!;
+  fireEvent.change(within(visibleForm).getByLabelText("Текст напоминания"), { target: { value: "Проверить сборку" } });
+  fireEvent.click(screen.getByRole("button", { name: "Сохранить напоминание" }));
+  await waitFor(() => expect(reminders.updateReminder).toHaveBeenCalledWith("r", {
+    title: "Проверить сборку", delivery_token: "original",
+  }));
+  await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(2));
 });
 
 it("filters reminders as well as plans and honors every parent sort order", async () => {

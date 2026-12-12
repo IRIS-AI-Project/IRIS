@@ -119,6 +119,7 @@ export interface IrisSubtitlesProps {
   compact?: boolean;
   cueMaxChars?: number;
   silentPlayback?: boolean;
+  completedUtteranceId?: string | null;
   onCueChange?: (text: string) => void;
 }
 
@@ -195,6 +196,7 @@ export function IrisSubtitles({
   compact = false,
   cueMaxChars = 45,
   silentPlayback = false,
+  completedUtteranceId,
   onCueChange,
 }: IrisSubtitlesProps) {
   const thinkingRef = useRef<HTMLDivElement | null>(null);
@@ -207,8 +209,10 @@ export function IrisSubtitles({
   );
   const latestAssistantMessage = assistantMessages[assistantMessages.length - 1];
   const messageContent = latestAssistantMessage?.content || "";
-  const messageId = latestAssistantMessage?.id || "";
+  const messageId = latestAssistantMessage?.utteranceId ?? latestAssistantMessage?.id ?? "";
   const ttsStatus = latestAssistantMessage?.ttsStatus;
+  const latestIsAssistant = messages.at(-1)?.role === "assistant";
+  const waitingForText = loading && !(latestIsAssistant && completedUtteranceId != null && messageId === completedUtteranceId);
   const hasVoicePending = !latestAssistantMessage?.utteranceId
     && latestAssistantMessage?.voiceRequestId
     && (ttsStatus === "queued" || ttsStatus === undefined);
@@ -233,27 +237,16 @@ export function IrisSubtitles({
   const cueCallback = useRef(onCueChange);
   cueCallback.current = onCueChange;
 
-  useEffect(() => {
-    if (!silentPlayback || loading || voiceState === "speaking" || !messageId || !cues.length) return;
-    setActiveCueIndex(0); setSpeechCompleted(false);
-    let elapsed = 0;
-    const timers = cues.slice(0, -1).map((cue, index) => {
-      elapsed += Math.max(1400, cue.length / 14 * 1000);
-      return window.setTimeout(() => setActiveCueIndex(index+1), elapsed);
-    });
-    return () => timers.forEach(timer => clearTimeout(timer));
-  }, [silentPlayback, loading, voiceState, messageId, cues]);
-
   // Thinking wave animation
   useEffect(() => {
-    if (loading && thinkingRef.current) {
+    if (waitingForText && thinkingRef.current) {
       const dots = thinkingRef.current.querySelectorAll<HTMLElement>("span");
       const anim = animateThinkingWave(dots);
       return () => {
         anim?.cancel();
       };
     }
-  }, [loading]);
+  }, [waitingForText]);
 
   // Handle new message arrival
   useEffect(() => {
@@ -264,13 +257,30 @@ export function IrisSubtitles({
       return;
     }
 
-    if (messageId && messageId !== lastMessageIdRef.current) {
+    if (messageId !== lastMessageIdRef.current) {
       lastMessageIdRef.current = messageId;
       setActiveCueIndex(0);
       setSpeechCompleted(false);
       wasSpeakingRef.current = false;
     }
   }, [messageId, cues.length]);
+
+  const hasAudioClock = Boolean(activeAudio || (voiceState === "speaking" && livePlaybackSegment));
+  const allowReading = !waitingForText && latestIsAssistant && voiceState !== "stopping";
+  const cueToRead = cues[activeCueIndex];
+  const nextCueExists = activeCueIndex + 1 < cues.length;
+  const audioExpected = !silentPlayback && voiceState !== "error"
+    && (ttsStatus === "queued" || ttsStatus === "ready" || (latestAssistantMessage?.utteranceId != null && ttsStatus === undefined));
+
+  useEffect(() => {
+    if (!messageId || !allowReading || hasAudioClock || speechCompleted || !cueToRead || !nextCueExists) return;
+    const punctuationPause = /[.!?…]$/.test(cueToRead) ? 250 : 0;
+    const readTime = Math.max(1400, cueToRead.length / 14 * 1000) + punctuationPause;
+    // Give a pending first audio segment time to take over the cue clock.
+    const waitForAudio = audioExpected && activeCueIndex === 0 ? 1200 : 0;
+    const timer = window.setTimeout(() => setActiveCueIndex(activeCueIndex + 1), readTime + waitForAudio);
+    return () => window.clearTimeout(timer);
+  }, [messageId, allowReading, hasAudioClock, speechCompleted, cueToRead, nextCueExists, audioExpected, activeCueIndex]);
 
   // Move with the segment that has actually started playing. A single TTS
   // segment can span several visual cues (commas are a common boundary), so
@@ -303,7 +313,8 @@ export function IrisSubtitles({
         for (let i = cueStarts.length; i < cues.length; i++) {
           cueStarts.push(cueStarts[i - 1] + cues[i - 1].length + 1);
         }
-        setActiveCueIndex((previous) => Math.max(previous, matchedStartIndex));
+        const takingOver = !wasSpeakingRef.current;
+        setActiveCueIndex((previous) => takingOver ? matchedStartIndex : Math.max(previous, matchedStartIndex));
 
         const totalDuration = livePlaybackTotalDurationSeconds > 0
           ? livePlaybackTotalDurationSeconds
@@ -339,18 +350,21 @@ export function IrisSubtitles({
   // Once playback ends, keep only the final cue as the muted previous line.
   // A newly generated but not-yet-spoken message remains current.
   useEffect(() => {
-    if (silentPlayback) { wasSpeakingRef.current = false; return; }
-    if (voiceState === "speaking" || activeAudio) {
+    if (hasAudioClock) {
       wasSpeakingRef.current = true;
       setSpeechCompleted(false);
       return;
     }
-    if (wasSpeakingRef.current && !loading && !hasVoicePending) {
+    if (silentPlayback || voiceState === "error") {
+      wasSpeakingRef.current = false;
+      return;
+    }
+    if (wasSpeakingRef.current && voiceState !== "speaking" && !loading && !hasVoicePending) {
       wasSpeakingRef.current = false;
       setActiveCueIndex(cues.length > 0 ? cues.length - 1 : 0);
       setSpeechCompleted(true);
     }
-  }, [voiceState, activeAudio, loading, hasVoicePending, cues.length, silentPlayback]);
+  }, [voiceState, hasAudioClock, loading, hasVoicePending, cues.length, silentPlayback]);
 
   // HTML5 Audio Sync (REST Mode)
   useEffect(() => {
@@ -412,10 +426,13 @@ export function IrisSubtitles({
 
   // Build the visible cue stack
   const MAX_VISIBLE_CUES = 2;
-  const effectiveIndex = Math.min(Math.max(0, activeCueIndex), Math.max(0, cues.length - 1));
+  const effectiveIndex = messageId === lastMessageIdRef.current
+    ? Math.min(Math.max(0, activeCueIndex), Math.max(0, cues.length - 1))
+    : 0;
+  const currentCue = cues[effectiveIndex] ?? "";
   useEffect(() => {
-    cueCallback.current?.(cues[effectiveIndex] ?? "");
-  }, [cues, effectiveIndex]);
+    cueCallback.current?.(currentCue);
+  }, [messageId, currentCue]);
 
   const visibleCues: { text: string; index: number; key: string; age: number }[] = [];
 
@@ -497,7 +514,7 @@ export function IrisSubtitles({
           </div>
         )}
 
-        {loading && (
+        {waitingForText && (
           <div className="assistant-thinking subtitle-status" ref={thinkingRef} role="status">
             <span></span>
             <span></span>

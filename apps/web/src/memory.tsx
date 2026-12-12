@@ -285,7 +285,9 @@ function MemoryActionMenu({ children }: { children: ReactNode }) {
   </details>;
 }
 
-export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }: { developerMode?: boolean; focusRequest?: SearchFocus; onOpenSource?: (id: string) => void }) {
+export function MemoryPage({ developerMode = false, focusRequest, onOpenSource, remindersEnabled = true }: {
+  developerMode?: boolean; focusRequest?: SearchFocus; onOpenSource?: (id: string) => void; remindersEnabled?: boolean;
+}) {
   const [loading, setLoading] = useState(true);
   const [focusApplied, setFocusApplied] = useState("");
   const focused = useRef("");
@@ -392,6 +394,11 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
     } finally {
       if (revision === requestRevision.current) { loadedSection.current = section; startTransition(() => setLoading(false)); }
     }
+  };
+
+  const clearSearch = () => {
+    setQuery("");
+    void refresh("");
   };
 
   const loadMore = async () => {
@@ -524,10 +531,7 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
                   appearance="quiet"
                   type="button"
                   className="search-clear-btn"
-                  onClick={() => {
-                    setQuery("");
-                    void refresh("");
-                  }}
+                  onClick={clearSearch}
                   aria-label="Очистить"
                 >
                   <X size={12} aria-hidden="true" />
@@ -613,7 +617,8 @@ export function MemoryPage({ developerMode = false, focusRequest, onOpenSource }
             </>
           )}
 
-          {section === "commitments" && <RemindersPanel plans={sortedCommitments} query={loadedQuery.current} sortOrder={sortOrder} onChanged={() => void refresh()} />}
+          {section === "commitments" && <RemindersPanel plans={sortedCommitments} remindersEnabled={remindersEnabled}
+            query={loadedQuery.current} sortOrder={sortOrder} onClearSearch={clearSearch} onChanged={() => void refresh()} />}
 
           {section === "diagnostics" && (
             <>

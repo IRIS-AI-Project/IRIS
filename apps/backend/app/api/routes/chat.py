@@ -31,6 +31,25 @@ def _voice_reply_ready(request: Request, voice: str) -> bool:
     return request.app.state.settings.voice_tts_enabled and (check is None or check(voice))
 
 
+def _desktop_editor(request: Request):
+    state = request.app.state
+    return getattr(state, "text_editor", None) if getattr(state.settings, "desktop_auth_token", None) else None
+
+
+async def _editor_handoff(request: Request, payload: ChatRequest) -> dict:
+    editor = _desktop_editor(request)
+    if editor is None or not editor.enabled:
+        return {}
+    revision = editor.revision
+    intent = await editor.classify_intent(payload.message)
+    if intent is None or not editor.connection.matches(revision):
+        return {}
+    await require_active_session_async(request, payload.session_id)
+    if not editor.connection.matches(revision):
+        return {}
+    return {"editor_intent": intent, "editor_revision": revision}
+
+
 @router.post("/chat/live", response_model=VoiceLiveResponse)
 async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse:
     """Stream a typed message through the same LLM/TTS path as live voice.
@@ -40,6 +59,12 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
     the selected synthesis model has already been prepared.
     """
     await require_active_session_async(request, payload.session_id)
+    handoff = await _editor_handoff(request, payload)
+    if handoff:
+        return VoiceLiveResponse(
+            session_id=payload.session_id, utterance_id="", voice_request_id="",
+            transcript=payload.message, status="editor", **handoff,
+        )
     settings = request.app.state.settings
     manager = request.app.state.voice_session_manager
     if not manager.connected(payload.session_id):
@@ -71,6 +96,7 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
         opinion_store=getattr(request.app.state, "opinion_store", None),
         avatar_service=getattr(request.app.state, "avatar_service", None),
         reminder_service=getattr(request.app.state, "reminder_service", None),
+        editor_connection=editor.connection if (editor := _desktop_editor(request)) is not None else None,
         document_service=getattr(request.app.state, "document_service", None),
     )
     voice = (
@@ -219,6 +245,9 @@ async def live_chat(payload: ChatRequest, request: Request) -> VoiceLiveResponse
 @router.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
     await require_active_session_async(request, payload.session_id)
+    handoff = await _editor_handoff(request, payload)
+    if handoff:
+        return ChatResponse(reply="", status="editor", **handoff)
     settings = request.app.state.settings
     history = request.app.state.history
     event_bus = request.app.state.event_bus
@@ -254,6 +283,7 @@ async def chat(payload: ChatRequest, request: Request) -> ChatResponse:
             opinion_store=getattr(request.app.state, "opinion_store", None),
             avatar_service=getattr(request.app.state, "avatar_service", None),
             reminder_service=getattr(request.app.state, "reminder_service", None),
+            editor_connection=editor.connection if (editor := _desktop_editor(request)) is not None else None,
             document_service=getattr(request.app.state, "document_service", None),
         )
         coordinator = getattr(request.app.state, "turn_coordinator", None)

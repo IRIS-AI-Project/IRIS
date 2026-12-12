@@ -63,42 +63,87 @@ pub struct Updates {
     updates: Vec<Update>,
 }
 
-fn enabled(app: &AppHandle, revision: u64) -> bool {
+fn enabled_revision(app: &AppHandle) -> Option<u64> {
     let desktop = app.state::<DesktopState>();
     let path = desktop_data_root(&desktop.root).join("settings.json");
     std::fs::read(path).ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|value| {
-            value["schema_version"].as_u64() == Some(1)
-                && value["settings"]["text_editor_enabled"].as_bool() == Some(true)
-                && value["settings"]["text_editor_revision"].as_u64() == Some(revision)
+        .and_then(|value| {
+            if value["schema_version"].as_u64() == Some(1)
+                && value["settings"]["text_editor_enabled"].as_bool() == Some(true) {
+                value["settings"]["text_editor_revision"].as_u64().or(Some(0))
+            } else {
+                None
+            }
         })
 }
 
-pub fn remember_avatar_source(_host: &WebviewWindow) -> Result<(), String> {
+fn enabled(app: &AppHandle, revision: u64) -> bool {
+    enabled_revision(app) == Some(revision)
+}
+
+pub fn watch_editor_source(_host: &WebviewWindow) -> Result<(), String> {
     #[cfg(windows)]
     {
         // The avatar is created by the background player launcher. Windows
         // subclass helpers must run on the thread owning the native window.
         let watched = _host.clone();
         _host.app_handle().run_on_main_thread(move || {
-            if let Err(error) = selection::watch_avatar(&watched) {
-                eprintln!("Cannot watch editor source window: {error}");
+            if enabled_revision(watched.app_handle()).is_some() {
+                selection::set_active(true);
+                if let Err(error) = selection::watch_window(&watched) {
+                    eprintln!("Cannot watch editor source window: {error}");
+                }
             }
         }).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
+#[tauri::command]
+pub fn sync_text_editor(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(CLOSED.into());
+    }
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let active = enabled_revision(&handle).is_some();
+            selection::set_active(active);
+            for label in ["main", AVATAR, LABEL] {
+                if let Some(window) = handle.get_webview_window(label) {
+                    if active {
+                        if let Err(error) = selection::watch_window(&window) {
+                            eprintln!("Cannot watch editor source window: {error}");
+                        }
+                    } else {
+                        selection::unwatch_window(&window);
+                    }
+                }
+            }
+        }).map_err(|error| error.to_string())?;
+    }
+    let _ = app;
+    Ok(())
+}
+
 pub fn poll_avatar_source(app: &AppHandle) {
     #[cfg(windows)]
-    if let Some(host) = app.get_webview_window(AVATAR) { selection::poll_source(&host); }
+    if selection::is_active() {
+        if let Some(host) = app.get_webview_window(AVATAR) {
+            selection::poll_source(&host);
+        }
+    }
 }
 
 pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
     match event {
         WindowEvent::Focused(false) => {
-            window.state::<EditorState>().focus_epoch.fetch_add(1, Ordering::SeqCst);
+            #[cfg(windows)]
+            if selection::is_active() {
+                window.state::<EditorState>().focus_epoch.fetch_add(1, Ordering::SeqCst);
+            }
         }
         WindowEvent::CloseRequested { api, .. } if window.label() == LABEL => {
             api.prevent_close();
@@ -117,11 +162,14 @@ pub async fn open_text_editor(
     if !(from_avatar || from_voice) {
         return Err(CLOSED.into());
     }
+    if !enabled(&app, revision) {
+        return Err(CLOSED.into());
+    }
     if voice.as_ref().is_some_and(|v| v.instruction.len() > 12000 || v.example.len() > 12000) {
         return Err("Указание для редактора слишком длинное.".into());
     }
     #[cfg(windows)]
-    let focus = selection::source(&window, from_avatar);
+    let focus = selection::source(&window, from_avatar || from_voice);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<EditorState>();
         let _opening = state.opening.lock().map_err(|_| CLOSED)?;
@@ -208,7 +256,7 @@ fn build_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         .initialization_script(bootstrap)
         .build()
         .map_err(|err| err.to_string())?;
-    remember_avatar_source(&window)?;
+    watch_editor_source(&window)?;
     Ok(window)
 }
 
@@ -253,19 +301,23 @@ pub fn take_text_editor_updates(app: AppHandle, window: WebviewWindow, id: Optio
 
 #[tauri::command]
 pub async fn capture_editor_selection(app: AppHandle, window: WebviewWindow, id: u64) -> Result<Selection, String> {
-    #[cfg(windows)]
-    let focus = selection::source(&window, true);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<EditorState>();
         let _opening = state.opening.lock().map_err(|_| CLOSED)?;
-        {
+        let revision = {
             let session = state.session.lock().map_err(|_| CLOSED)?;
-            if session.host != Some(window.label()) || id != session.id
-                || !session.revision.is_some_and(|rev| enabled(&app, rev)) {
+            if session.host != Some(window.label()) || id != session.id {
                 return Err(CLOSED.into());
             }
+            session.revision.filter(|rev| enabled(&app, *rev)).ok_or(CLOSED)?
+        };
+        #[cfg(windows)]
+        let focus = selection::source(&window, true);
+        let result = record_selection(&state, #[cfg(windows)] focus, true)?;
+        if !enabled(&app, revision) {
+            return Err(CLOSED.into());
         }
-        record_selection(&state, #[cfg(windows)] focus, true)
+        Ok(result)
     }).await.map_err(|_| CLOSED)?
 }
 
@@ -334,6 +386,9 @@ pub async fn close_text_editor(app: AppHandle, window: WebviewWindow, id: Option
         let host = session.host;
         if host == Some(LABEL) {
             // Hiding keeps the WebView's draft and editing options for reopening.
+            if !session.revision.is_some_and(|rev| enabled(&app, rev)) {
+                session.updates.clear();
+            }
             #[cfg(windows)]
             { session.target = None; }
             drop(session);

@@ -57,7 +57,7 @@
   },
   {
     "id": "teratts-v2",
-    "name": "TeraTTS v2",
+    "name": "TeraTTSv2 f1",
     "revision": "f05ea799094571a3553904a555df3834fb0b963b",
     "repository": "TeraSpace/TeraTTSv2",
     "delivery": "upstream_download",

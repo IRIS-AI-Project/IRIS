@@ -11,7 +11,7 @@ import { openEditor } from "../skills/api";
 import { FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IconInterfaceCursorArrow2 as SendHorizontal, IconMailChatBubblePlus as MessageSquarePlus } from "../CustomIcons";
 import { FigmaStartFlowerIcon, FigmaMicIcon, FigmaHeadphonesIcon, FigmaSettingsIcon, FigmaExitIcon, FigmaNewChatIcon, FigmaDockBg, FigmaInputPlateFullBg } from "../FigmaIcons";
-import { controlVoicePreparation, getTimelineMessages, getCharacterState, getConversationDebug, getReadiness, getVoiceTtsStatus, interruptVoiceSession, resolveApiUrl, sendChatMessage, sendLiveTextMessage, voiceWebSocketUrl, voiceInputWebSocketUrl, type ConversationBoundaryReason } from "../api";
+import { controlVoicePreparation, getTimelineMessages, getCharacterState, getConversationDebug, getReadiness, getVoiceTtsStatus, interruptVoiceSession, resolveApiUrl, restoreVoiceModels, sendChatMessage, sendLiveTextMessage, voiceWebSocketUrl, voiceInputWebSocketUrl, type ConversationBoundaryReason } from "../api";
 import type { BackendEvent, AvatarStatusResponse, ChatMessage, PublicSettings, ReadinessResponse, VoiceTtsStatusResponse, MemoryUpdate, ConversationDebug, VoiceState } from "../types";
 import type { VoiceServerEvent } from "../types";
 import { PlaybackCoordinator, TTSStreamPlayer, VoiceSocketClient } from "../voice-live";
@@ -19,7 +19,7 @@ import { canSelectAudioOutput, setAudioElementOutput } from "../audio-devices";
 import { BrowserVadRecorder, PcmInputClient } from "../vad";
 import { useShortcutCommands, useShortcutBindings, formatBinding } from "../shortcuts";
 import { DocumentAttachment } from "../components/DocumentAttachment";
-import { isDesktopApp, type AvatarHostStatus } from "../desktop";
+import { isDesktopApp, isUnityAvatarBuild, type AvatarHostStatus } from "../desktop";
 import { AppDialog } from "../components/AppDialog";
 import { InAppAvatarHost } from "../components/InAppAvatarHost";
 import { IrisPortalBackground } from "../components/IrisPortalBackground";
@@ -27,6 +27,8 @@ import { IrisSubtitles } from "../components/IrisSubtitles";
 import { ConversationSurface } from "../components/ConversationSurface";
 import { notify } from "../notifications";
 import { audioAnalyzer } from "../audio-analyzer";
+import { IrisSprite, irisExpression } from "../components/IrisSprite";
+import { useIrisMouth } from "../iris-mouth";
 import { animateButtonPress, animateMessagePop, animateThinkingWave } from "../animations";
 
 function IrisPetalsIcon({ size = 20, className = "" }: { size?: number; className?: string }) {
@@ -39,7 +41,8 @@ const CHAT_ERROR_AUTO_DISMISS_MS = 8_000;
 
 function voiceReadinessProgress(readiness: ReadinessResponse | null): number {
   if (!readiness) return 0.08;
-  if (readiness.live_ready) return 0.72;
+  if (readiness.live_ready && readiness.stt === "ready" && readiness.tts === "ready"
+    && (readiness.vad === "ready" || readiness.vad === "fallback")) return 0.72;
   const readyParts = [
     readiness.text_chat === "ready",
     readiness.stt === "ready",
@@ -47,6 +50,13 @@ function voiceReadinessProgress(readiness: ReadinessResponse | null): number {
     readiness.vad === "ready" || readiness.vad === "fallback",
   ].filter(Boolean).length;
   return 0.08 + readyParts * 0.14;
+}
+
+function voiceModelsReady(readiness: ReadinessResponse | null): boolean {
+  return Boolean(readiness?.live_ready
+    && readiness.stt === "ready"
+    && (readiness.tts === "ready" || readiness.tts_paused)
+    && (readiness.vad === "ready" || readiness.vad === "fallback"));
 }
 
 function isLiveVoiceTransportError(error: unknown): boolean {
@@ -72,6 +82,8 @@ export function ChatPage({
   events,
   settings,
   readiness,
+  gameModeVoicePaused = false,
+  gameModeTtsPaused = false,
   avatarStatus,
   avatarHostStatus,
   showInAppAvatar,
@@ -91,6 +103,8 @@ export function ChatPage({
   events: BackendEvent[];
   settings: PublicSettings | null;
   readiness: ReadinessResponse | null;
+  gameModeVoicePaused?: boolean;
+  gameModeTtsPaused?: boolean;
   avatarStatus: AvatarStatusResponse | null;
   avatarHostStatus: AvatarHostStatus | null;
   showInAppAvatar: boolean;
@@ -129,6 +143,7 @@ export function ChatPage({
   const [microphoneMuted, setMicrophoneMuted] = useState(false);
   const [microphoneStarting, setMicrophoneStarting] = useState(false);
   const [activeAudioElement, setActiveAudioElement] = useState<HTMLAudioElement | null>(null);
+  const [completedSubtitleUtterance, setCompletedSubtitleUtterance] = useState<string | null>(null);
   const [livePlaybackSegment, setLivePlaybackSegment] = useState("");
   const [livePlaybackDurationSeconds, setLivePlaybackDurationSeconds] = useState(0);
   const [livePlaybackElapsedSeconds, setLivePlaybackElapsedSeconds] = useState(0);
@@ -641,8 +656,22 @@ export function ChatPage({
     typeof navigator !== "undefined"
     && Boolean(navigator.mediaDevices?.getUserMedia)
     && typeof AudioWorkletNode !== "undefined";
-  const liveReady = Boolean(readiness?.live_ready);
-  const liveStatusLabel = readiness?.stt === "failed" || readiness?.tts === "failed"
+  const preparationPhase = readiness?.voice_preparation?.phase;
+  const voicePaused = gameModeVoicePaused || Boolean(readiness?.game_mode_voice_paused);
+  const ttsPaused = voicePaused || gameModeTtsPaused || Boolean(readiness?.tts_paused);
+  const voicePausedRef = useRef(voicePaused);
+  const ttsPausedRef = useRef(ttsPaused);
+  const voicePauseRevision = useRef(0);
+  voicePausedRef.current = voicePaused;
+  ttsPausedRef.current = ttsPaused;
+  const liveReady = voiceModelsReady(readiness) && !voicePaused;
+  const liveStatusLabel = voicePaused
+    ? (readiness?.game_mode_transitioning ? "Выгружаю голосовые модели" : "Голосовые модели выгружены")
+    : preparationPhase === "unloading"
+    ? "Выгружаю голосовые модели"
+    : preparationPhase === "unloaded"
+      ? "Голосовые модели выгружены"
+      : preparationPhase === "failed" || readiness?.stt === "failed" || readiness?.tts === "failed" || readiness?.vad === "failed"
     ? "Голос недоступен"
     : liveReady
       ? "Голос готов"
@@ -657,18 +686,20 @@ export function ChatPage({
   // avatar remains visually in sync but its Unity AudioSource is muted by the
   // backend, so the browser is the only audible playback owner.
   const routeAvatarAudioThroughDesktop = Boolean(selectedOutputDeviceId && canSelectAudioOutput());
+  const unityAvatar = isUnityAvatarBuild();
   const avatarOwnsAudio = Boolean(
-    avatarStatus?.enabled
+    (!isDesktopApp() || unityAvatar)
+    && avatarStatus?.enabled
     && avatarStatus.client_count > 0
     && !routeAvatarAudioThroughDesktop,
   );
 
   useEffect(() => {
-    if (!avatarStatus?.enabled) return;
+    if (!avatarStatus?.enabled || (isDesktopApp() && !unityAvatar)) return;
     muteQueueRef.current = muteQueueRef.current.catch(() => {}).then(() => requestJson("/avatar/audio/mute", {
       method: "POST", body: JSON.stringify({muted: soundMuted}),
     })).catch(() => setError("Не удалось применить выключение звука к аватару."));
-  }, [soundMuted, selectedOutputDeviceId, avatarStatus?.enabled, avatarStatus?.client_count]);
+  }, [soundMuted, selectedOutputDeviceId, avatarStatus?.enabled, avatarStatus?.client_count, unityAvatar]);
 
   useEffect(() => {
     avatarOwnsAudioRef.current = avatarOwnsAudio;
@@ -708,6 +739,32 @@ export function ChatPage({
     setActiveAudioElement(except ?? null);
   }, []);
 
+  useEffect(() => {
+    if (!voicePaused) return;
+    voicePauseRevision.current++;
+    cancelPendingBargeIn();
+    vadRecorderRef.current?.stop();
+    pcmInputRef.current?.close(false);
+    vadRecorderRef.current = null;
+    pcmInputRef.current = null;
+    setLiveConversation(false);
+    setMicrophoneMuted(false);
+    clearLiveSttTranscript();
+    setVoiceState(current => current === "thinking" ? current : "idle");
+    notify.dismiss("voice-microphone-startup");
+  }, [voicePaused, cancelPendingBargeIn, clearLiveSttTranscript]);
+
+  useEffect(() => {
+    if (!ttsPaused) return;
+    liveSpeechEnabledRef.current = false;
+    livePlayerRef.current?.stop();
+    stopVoicePlayback();
+    playbackCoordinatorRef.current.cancel();
+    clearAvatarSubtitleTimer();
+    clearPlaybackSubtitleState();
+    setVoiceState(current => current === "thinking" ? current : "idle");
+  }, [ttsPaused, stopVoicePlayback, clearAvatarSubtitleTimer, clearPlaybackSubtitleState]);
+
   const interruptAssistantSpeech = useCallback(() => {
     const socket = liveSocketRef.current;
     const utteranceId = socket?.activeUtteranceId ?? undefined;
@@ -718,6 +775,7 @@ export function ChatPage({
     socket?.clearActive();
     playbackCoordinatorRef.current.cancel();
     setLoading(false);
+    setVoiceState("idle");
     // A live socket normally carries the cancellation.  REST covers a batch
     // fallback (or a temporarily disconnected socket), including Unity audio.
     if (!sentOverLiveSocket && sessionId) {
@@ -750,12 +808,11 @@ export function ChatPage({
 
   const playAudioUrl = useCallback(
     async (audioUrl: string): Promise<boolean> => {
-      if (soundMuted) return false;
+      if (soundMuted || ttsPausedRef.current) return false;
       stopVoicePlayback();
       const audio = new Audio(audioUrl);
       audio.playbackRate = 1;
       activeAudioRef.current = audio;
-      setActiveAudioElement(audio);
       audio.onended = () => {
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
@@ -767,24 +824,31 @@ export function ChatPage({
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
           setActiveAudioElement(null);
-          setVoiceState("idle");
+          setVoiceState("error");
         }
       };
 
       try {
         await setAudioElementOutput(audio, selectedOutputDeviceId);
+        if (ttsPausedRef.current || activeAudioRef.current !== audio) return false;
         try {
           audioAnalyzer.attachAudioElement(audio);
         } catch {
           // Analyzer connection optional
         }
         await audio.play();
+        if (ttsPausedRef.current || activeAudioRef.current !== audio) {
+          audio.pause();
+          return false;
+        }
+        setActiveAudioElement(audio);
         setVoiceState("speaking");
         return true;
       } catch {
         if (activeAudioRef.current === audio) {
           activeAudioRef.current = null;
           setActiveAudioElement(null);
+          setVoiceState("error");
         }
         return false;
       }
@@ -794,7 +858,7 @@ export function ChatPage({
 
   const speakTextInBrowser = useCallback(
     (text: string): boolean => {
-      if (soundMuted || !browserSpeechSupported) {
+      if (soundMuted || !browserSpeechSupported || ttsPausedRef.current) {
         return false;
       }
       stopVoicePlayback();
@@ -904,7 +968,7 @@ export function ChatPage({
 
   const ensureLiveOutput = useCallback(async (withAudio: boolean) => {
     if (!sessionId) throw new Error("Сессия ещё создаётся");
-    const player = withAudio ? ensureLivePlayer() : null;
+    const player = withAudio && !ttsPausedRef.current ? ensureLivePlayer() : null;
     // A conversation reset gives the microphone a new session URL. Reusing an
     // output socket from the previous session leaves STT working but gives the
     // backend no matching channel on which to stream its answer.
@@ -917,12 +981,13 @@ export function ChatPage({
       const onEvent = (event: VoiceServerEvent) => {
         if (event.type === "voice.utterance.started") {
           latestStartedUtteranceRef.current = event.utterance_id;
+          setCompletedSubtitleUtterance(null);
           clearLiveSttTranscript();
           clearAvatarSubtitleTimer();
           resetPlaybackSegmentRefs();
           avatarSubtitleUsesBoundariesRef.current = false;
           activeVoiceGenerationRef.current = event.generation;
-          liveSpeechEnabledRef.current = event.audio_enabled !== false;
+          liveSpeechEnabledRef.current = event.audio_enabled !== false && !ttsPausedRef.current;
           liveSocketRef.current?.activate(event.utterance_id);
           if (liveSpeechEnabledRef.current) {
             const player = ensureLivePlayer();
@@ -961,6 +1026,7 @@ export function ChatPage({
         } else if (event.type === "voice.text.completed") {
           clearLiveSttTranscript();
           flushPendingTextDeltas();
+          setCompletedSubtitleUtterance(event.utterance_id);
           showMemoryUpdates(event.memory_updates);
         } else if (event.type === "tts.segment.started") {
           clearLiveSttTranscript();
@@ -1081,7 +1147,7 @@ export function ChatPage({
         onEvent,
         (audio, segment) => {
           if (
-            segment.segment_id !== undefined
+            !ttsPausedRef.current && segment.segment_id !== undefined
             && playbackCoordinatorRef.current.isOwner("desktop_ui", segment.utterance_id)
           ) {
             void livePlayerRef.current?.enqueue(
@@ -1377,6 +1443,18 @@ export function ChatPage({
     setError(null);
     setRetryText(null);
 
+    const handleEditor = async (response: { editor_intent?: Parameters<typeof openEditor>[1]; editor_revision?: number | null }) => {
+      if (!response.editor_intent || response.editor_revision == null) return false;
+      setMessages(current => current.filter(message => message.clientMessageId !== clientId));
+      try {
+        await openEditor(response.editor_revision, response.editor_intent);
+      } catch {
+        notify.error("Редактор текста", "Не удалось открыть редактор. Проверьте, подключён ли навык.");
+        if (revision === chatRevisionRef.current && currentSessionRef.current === sessionId) setDraft(text);
+      }
+      return true;
+    };
+
     try {
       try {
         await ensureLiveOutput(readiness?.tts === "ready");
@@ -1386,6 +1464,7 @@ export function ChatPage({
         const response = await sendLiveTextMessage(sessionId, text, clientId);
         if (revision !== chatRevisionRef.current || currentSessionRef.current !== sessionId) return;
         submissionRef.current = null;
+        if (await handleEditor(response)) return;
         if (response.message_id) {
           setMessages((current) => current.map((message) =>
             message.clientMessageId === clientId ? { ...message, id: response.message_id! } : message,
@@ -1452,6 +1531,7 @@ export function ChatPage({
       const response = await sendChatMessage(sessionId, text, clientId);
       if (revision !== chatRevisionRef.current || currentSessionRef.current !== sessionId) return;
       submissionRef.current = null;
+      if (await handleEditor(response)) return;
       showMemoryUpdates(response.memory_updates);
       if (response.emotion && response.emotion !== "neutral") {
         setPersistentEmotion(response.emotion);
@@ -1506,7 +1586,7 @@ export function ChatPage({
   };
 
   const toggleLive = async () => {
-    if (!sessionId || liveConnectingRef.current || microphoneStarting) return;
+    if (!sessionId || liveConnectingRef.current || microphoneStarting || voicePausedRef.current) return;
     if (liveConversation) {
       cancelPendingBargeIn();
       vadRecorderRef.current?.stop();
@@ -1524,6 +1604,8 @@ export function ChatPage({
       return;
     }
     const startupNotificationId = "voice-microphone-startup";
+    const voiceRevision = voicePauseRevision.current;
+    const captureWasPaused = () => voicePausedRef.current || voicePauseRevision.current !== voiceRevision;
     liveConnectingRef.current = true;
     setMicrophoneStarting(true);
     cancelPendingBargeIn();
@@ -1534,23 +1616,39 @@ export function ChatPage({
     setMicrophoneMuted(false);
     setLiveConversation(false);
     try {
-      let nextReadiness = readiness?.live_ready ? readiness : await getReadiness(false).catch(() => readiness);
-      if (nextReadiness?.voice_preparation && ["waiting", "paused", "failed"].includes(nextReadiness.voice_preparation.phase)) {
+      let nextReadiness = voiceModelsReady(readiness) ? readiness : await getReadiness(false).catch(() => readiness);
+      if (captureWasPaused() || nextReadiness?.game_mode_voice_paused) return;
+      if (nextReadiness?.voice_preparation?.phase === "unloaded") {
+        await restoreVoiceModels();
+        nextReadiness = await getReadiness(false);
+      } else if (nextReadiness?.voice_preparation && ["waiting", "paused", "failed"].includes(nextReadiness.voice_preparation.phase)) {
         await controlVoicePreparation("start");
         nextReadiness = await getReadiness(false);
       }
       const readinessDeadline = Date.now() + 90_000;
-      while (!nextReadiness?.live_ready) {
+      while (!voiceModelsReady(nextReadiness)) {
+        if (captureWasPaused() || nextReadiness?.game_mode_voice_paused) return;
+        if (nextReadiness?.voice_preparation?.phase === "unloaded") {
+          await restoreVoiceModels();
+          nextReadiness = await getReadiness(false);
+          continue;
+        }
+        if (nextReadiness?.voice_preparation?.phase === "unloading") {
+          throw new Error("Выгрузка голосовых моделей ещё не завершена.");
+        }
         if (nextReadiness?.voice_preparation?.phase === "paused") {
           throw new Error("Загрузка голосовых моделей приостановлена.");
         }
-        const preparing = nextReadiness?.voice_preparation?.phase === "loading";
-        const voiceUnavailable = nextReadiness?.stt === "failed"
+        const preparing = ["loading", "stopping"].includes(nextReadiness?.voice_preparation?.phase ?? "");
+        const voiceUnavailable = nextReadiness?.voice_preparation?.phase === "failed"
+          || nextReadiness?.stt === "failed"
           || nextReadiness?.stt === "disabled"
-          || nextReadiness?.tts === "failed"
-          || nextReadiness?.tts === "disabled";
+          || (!nextReadiness?.tts_paused && (nextReadiness?.tts === "failed" || nextReadiness?.tts === "disabled"))
+          || nextReadiness?.vad === "failed";
         if (voiceUnavailable && !preparing) {
-          throw new Error(nextReadiness?.errors[0] ?? "Голосовые сервисы не запустились");
+          throw new Error(nextReadiness?.voice_preparation?.error
+            ?? nextReadiness?.errors[0]
+            ?? "Голосовые сервисы не запустились");
         }
         if (Date.now() >= readinessDeadline) {
           throw new Error("Голосовые сервисы загружаются слишком долго. Попробуйте ещё раз.");
@@ -1570,7 +1668,9 @@ export function ChatPage({
         { id: startupNotificationId, duration: "persistent", progress: 0.78 },
       );
       await ensureLiveOutput(true);
+      if (captureWasPaused()) return;
       const input = new PcmInputClient(voiceInputWebSocketUrl(sessionId, 3), (event) => {
+        if (captureWasPaused()) return;
         if (event.type === "text_editor.intent" && event.editor_intent && event.editor_revision !== undefined) {
           if (pcmInputRef.current !== input) return;
           clearLiveSttTranscript();
@@ -1651,8 +1751,9 @@ export function ChatPage({
       const recorder = new BrowserVadRecorder();
       vadRecorderRef.current = recorder;
       const capture = await recorder.start(
-        (pcm16) => pcmInputRef.current?.sendPcm(pcm16),
+        (pcm16) => { if (!captureWasPaused()) pcmInputRef.current?.sendPcm(pcm16); },
         (nextState, event) => {
+          if (captureWasPaused()) return;
           // A transient sound must not interrupt the answer.  Cancel the
           // pending barge-in as soon as VAD drops out of confirmed speech.
           if (nextState !== "speech") cancelPendingBargeIn();
@@ -1683,6 +1784,11 @@ export function ChatPage({
         "live",
         selectedInputDeviceId,
       );
+      if (captureWasPaused()) {
+        recorder.stop();
+        input.close(false);
+        return;
+      }
       notify.info(
         "Подготавливаю микрофон",
         "Подключаю поток распознавания · 92%",
@@ -1693,8 +1799,14 @@ export function ChatPage({
         settings?.voice_language ?? "ru",
         capture,
       );
+      if (captureWasPaused()) {
+        recorder.stop();
+        input.close(false);
+        return;
+      }
       setLiveConversation(true);
       setMicrophoneMuted(false);
+      if (captureWasPaused()) return;
       updateConversationStatus("Микрофон включён");
       notify.success(
         "Микрофон готов",
@@ -1702,9 +1814,10 @@ export function ChatPage({
         { id: startupNotificationId },
       );
     } catch (vadError) {
+      if (captureWasPaused()) return;
       cancelPendingBargeIn();
       vadRecorderRef.current?.stop();
-      pcmInputRef.current?.close();
+      pcmInputRef.current?.close(!captureWasPaused());
       vadRecorderRef.current = null;
       pcmInputRef.current = null;
       setMicrophoneMuted(false);
@@ -1733,7 +1846,7 @@ export function ChatPage({
   };
 
   const toggleMicrophoneMute = useCallback(() => {
-    if (!liveConversation || !vadRecorderRef.current) return;
+    if (voicePausedRef.current || !liveConversation || !vadRecorderRef.current) return;
     const nextMuted = !microphoneMuted;
     if (nextMuted) cancelPendingBargeIn();
     vadRecorderRef.current.setMuted(nextMuted);
@@ -1752,7 +1865,10 @@ export function ChatPage({
 
   const isDialogActive = isStarted || messages.length > 0 || liveConversation;
   const showConversationAvatar = isDialogActive && showInAppAvatar && isActive;
-  useAvatarPresentation(showConversationAvatar, avatarHostStatus?.phase);
+  useAvatarPresentation(showConversationAvatar && unityAvatar, avatarHostStatus?.phase);
+  const microphoneActive = liveConversation && !microphoneMuted;
+  const spriteExpression = irisExpression(voiceState, loading, microphoneActive, soundMuted);
+  const spriteMouth = useIrisMouth(!unityAvatar && spriteExpression === "speaking", activeAudioElement, livePlayerRef);
 
   const handleStart = async (event?: React.MouseEvent<HTMLElement>) => {
     if (event) animateButtonPress(event.currentTarget);
@@ -1766,8 +1882,8 @@ export function ChatPage({
   useDesktopConversationBridge({
     session_id: sessionId, ready: Boolean(sessionId && !sessionStarting),
     loading, document_busy: documentBusy || desktopDocumentBusy,
-    microphone_active: liveConversation && !microphoneMuted, microphone_starting: microphoneStarting,
-    sound_muted: soundMuted, voice_state: voiceState, cue: desktopSubtitleCue, error,
+    microphone_active: microphoneActive, microphone_starting: microphoneStarting,
+    sound_muted: soundMuted, voice_state: voiceState, mouth: spriteMouth, cue: desktopSubtitleCue, error,
   }, async command => {
     if (command.type === "attachment_busy") { setDesktopDocumentBusy(Boolean(command.busy)); if(command.busy) setIsStarted(true); return; }
     if (command.type === "attachment_changed") { window.dispatchEvent(new Event(DOCUMENT_CHANGED)); return; }
@@ -1956,9 +2072,13 @@ export function ChatPage({
         showInAppAvatar={showConversationAvatar}
         isActive={isActive}
       />
-      {showConversationAvatar && (
+      {showConversationAvatar && (unityAvatar ? (
         <InAppAvatarHost status={avatarHostStatus} onRetry={onRetryAvatar} suspended={avatarSuspended} />
-      )}
+      ) : (
+        <div className="in-app-avatar-stage in-app-avatar-stage-2d" style={{ visibility: avatarSuspended ? "hidden" : undefined }}>
+          <IrisSprite visible={!avatarSuspended} chest expression={spriteExpression} mouth={spriteMouth} />
+        </div>
+      ))}
       {settings?.avatar_placement === "desktop_overlay" && isActive && (
         <div className="chat-avatar-away">
           <img
@@ -1998,7 +2118,8 @@ export function ChatPage({
           )}
           <IrisSubtitles
             cueMaxChars={settings?.avatar_placement === "desktop_overlay" && isDesktopApp() ? 28 : 45}
-            silentPlayback={settings?.avatar_placement === "desktop_overlay" && soundMuted}
+            silentPlayback={soundMuted || ttsPaused || readiness?.tts !== "ready"}
+            completedUtteranceId={completedSubtitleUtterance}
             onCueChange={setDesktopSubtitleCue}
             messages={messages}
             loading={loading}
@@ -2081,7 +2202,7 @@ export function ChatPage({
                   <MaterialButton materialKey={"App.button-9"}
                     appearance="joined" tone={microphoneMuted ? "danger" : "graphite"}
                     className={`dock-dual-btn ${microphoneMuted ? "is-muted" : ""}${microphoneStarting ? " is-loading" : ""}`}
-                    disabled={!liveVoiceSupported || !sessionId || microphoneStarting || voiceState === "stopping"}
+                    disabled={voicePaused || !liveVoiceSupported || !sessionId || microphoneStarting || voiceState === "stopping" || preparationPhase === "unloading"}
                     onClick={(e) => {
                       animateButtonPress(e.currentTarget);
                       if (!liveConversation) {
@@ -2091,8 +2212,10 @@ export function ChatPage({
                       }
                     }}
                     title={(
-                      microphoneStarting
+                      voicePaused ? liveStatusLabel : microphoneStarting
                         ? "Микрофон подключается"
+                        : preparationPhase === "unloaded"
+                          ? "Восстановить голосовые модели и включить микрофон"
                         : microphoneMuted
                         ? "Микрофон выключен (нажмите, чтобы включить)"
                         : liveConversation
@@ -2101,7 +2224,7 @@ export function ChatPage({
                             ? "Включить микрофон"
                             : "Подготовить голос и включить микрофон"
                     ) + (shortcutBindings.microphone ? ` · ${formatBinding(shortcutBindings.microphone)}` : "")}
-                    aria-label={microphoneStarting ? "Микрофон подключается" : "Live"}
+                    aria-label={microphoneStarting ? "Микрофон подключается" : liveReady ? "Live" : liveStatusLabel}
                     aria-busy={microphoneStarting}
                     aria-pressed={liveConversation && !microphoneMuted}
                     type="button"
@@ -2136,6 +2259,7 @@ export function ChatPage({
                 >
                   <span className="btn-content"><FigmaSettingsIcon width={26} height={26} /></span>
                 </MaterialButton>
+                {ttsPaused && <span className="game-mode-voice-status" role="status">{voicePaused ? liveStatusLabel : "Озвучивание приостановлено"}</span>}
               </div>
 
               <MaterialButton materialKey={"App.button-12"}

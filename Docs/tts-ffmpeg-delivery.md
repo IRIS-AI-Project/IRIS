@@ -34,12 +34,20 @@
 идентификатор `terattsv2-openrail-m-commercial-attribution`) и включённую
 [`TeraTTSv2-LICENSE-OPENRAIL.txt`](../third-party/model-notices/TeraTTSv2-LICENSE-OPENRAIL.txt)
 (**BigScience Open RAIL-M License** от 18 августа 2022 года, с сохранением условий
-upstream `Supertone/supertonic`). У двух ONNX-сэмплеров
-`sampler_distilled_cfg3_8step.onnx` и `sampler_teacher_8step.onnx` совпадают
-SHA-256 в лицензированной ревизии и в закреплённом snapshot
-`f05ea799094571a3553904a555df3834fb0b963b`. Условия для остальных файлов
-TeraTTSv2, включая код инференса и голосовые референсы, требуют отдельных
-подтверждений.
+upstream `Supertone/supertonic`). Раздел 1 лицензии распространяется
+на опубликованные веса модели и их ONNX-представления. У всех пяти файлов
+из `models/` SHA-256 совпали в [закреплённой ревизии](https://huggingface.co/TeraSpace/TeraTTSv2/tree/f05ea799094571a3553904a555df3834fb0b963b/models),
+[ревизии с лицензией](https://huggingface.co/TeraSpace/TeraTTSv2/tree/4c3bf2eb99c148cb657af10bd3bf717befb714c8/models)
+и [каталоге Iris](../apps/backend/app/model_manager/catalog.json).
+
+### Пофайловая сверка
+
+| Файлы | Вывод проверки |
+| :--- | :--- |
+| [`duration_predictor.onnx`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/models/duration_predictor.onnx), [`text_encoder.onnx`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/models/text_encoder.onnx), [`vocoder.onnx`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/models/vocoder.onnx) | Подтверждено для трёх ONNX с весами модели по разделу 1 той же [лицензии](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE), что и для двух сэмплеров. |
+| `configuration_teratts.py`, `modeling_teratts.py`, `teratts.py`, `config.json`, `unicode_indexer.json` | Файлы совпадают с каталогом и обеими ревизиями. История связывает код с [коммитом интерфейса](https://huggingface.co/TeraSpace/TeraTTSv2/commit/e9a0c6d310dbcea061b002a73092b77b628781d2) и [реализацией ONNX Runtime](https://huggingface.co/TeraSpace/TeraTTSv2/commit/f05ea799094571a3553904a555df3834fb0b963b). Приложенный [Open RAIL-M](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/LICENSE-OPENRAIL) описывает Complementary Material. Нужно подтверждение, что точные файлы TeraSpace входят в эту область либо имеют отдельную лицензию. |
+| [`teratts_ruaccent.py`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/teratts_ruaccent.py) | Подтверждена отдельная MIT-лицензия для адаптации RUAccent по заголовку модуля и [RUACCENT_NOTICE.txt](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/RUACCENT_NOTICE.txt). |
+| [`ru_f1/style_dp.npy`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/styles/ru_f1/style_dp.npy), [`ru_f1/style_ttl.npy`](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/styles/ru_f1/style_ttl.npy) | Хеши совпадают с каталогом и обеими ревизиями. [История замены стилей](https://huggingface.co/TeraSpace/TeraTTSv2/commit/f2fe7cdb1fe0422ba3e45cab9826d299421c16ea) указывает набор clean-25s style_flacs. 12 декабря владелец Iris сообщил, что разработчик TeraTTSv2 подтвердил референс `ru_f1`. Текст подтверждения и данные о происхождении записи в материалах выпуска отсутствуют. Упоминание датасета обучения в [карточке модели](https://huggingface.co/TeraSpace/TeraTTSv2/blob/4c3bf2eb99c148cb657af10bd3bf717befb714c8/README.md) не связывает его с этими двумя файлами. |
 
 Лицензия этих весов разрешает локальный инференс и использование для некоммерческих и
 коммерческих задач без лицензионных сборов и роялти при соблюдении ограничений
@@ -50,9 +58,10 @@ BigScience Open RAIL-M, сохранении обоих файлов лицен�
 лицензией MIT (`RUACCENT_NOTICE.txt` /
 [`RUAccent-MIT.txt`](../third-party/model-notices/RUAccent-MIT.txt)).
 
-Прямая загрузка весов пользователем через Model Manager сохраняется без изменений
-(веса не включаются в установщик и не зеркалируются). Для оставшихся файлов
-подготовлен [запрос автору](requests/teratts-permission-request.md).
+В EXE входят интеграция Iris, каталог Model Manager и лицензионные уведомления.
+Проверенный локальный EXE из `target/release` содержит оба текста лицензии
+TeraTTSv2 и MIT RUAccent. После установки Model Manager скачивает все 65 файлов
+снапшота напрямую с Hugging Face, включая веса, код и референсы.
 
 ### Реализация от 21 октября
 
@@ -106,7 +115,11 @@ GPL/nonfree и внешних x264/x265, с shared DLL; отключить ав�
 
 ## Завершить на сборочной машине перед выпуском
 
-1. Сохранить wheel, исходники, инструкции сборки и контрольные суммы кандидата.
+Локальный комплект FFmpeg, PyAV и libwinpthread подготовлен и проверен.
+Имя архива и SHA-256 записаны в [реестре поставки](distribution-components.json).
+
+1. Связать закреплённый wheel и комплект исходников с контрольными суммами
+   итогового кандидата.
 2. Зафиксировать результаты проверки форматов аудио, потоковой нормализации и
    atempo. Пройти проверку настоящего голоса.
 3. Приложить точные исходники и инструкции отдельным архивом к тому же GitHub
@@ -117,6 +130,6 @@ GPL/nonfree и внешних x264/x265, с shared DLL; отключить ав�
    выполнения остальных условий LGPL.
 5. Проверить присутствие материалов после установки NSIS и сохранить решение.
 
-- Подтверждение лицензии TeraTTSv2 касается двух закреплённых ONNX-сэмплеров.
+- Подтверждение лицензии TeraTTSv2 касается пяти закреплённых ONNX-файлов весов.
   Открытые вопросы по остальным файлам TeraTTSv2 и поставке FFmpeg отражены
   в [реестре компонентов](distribution-components.json).

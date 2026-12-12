@@ -329,14 +329,14 @@ export class PcmInputClient {
       this.pendingBytes -= this.pending.shift()!.byteLength;
     }
   }
-  close(): void {
+  close(finalize = true): void {
     this.manuallyClosed = true;
     this.config = null;
     if (this.reconnectTimer !== null) {
       globalThis.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.socket?.readyState === WebSocket.OPEN) {
+    if (finalize && this.socket?.readyState === WebSocket.OPEN) {
       this.socket.send(JSON.stringify({ type: "voice.input.stop" }));
     }
     this.socket?.close();

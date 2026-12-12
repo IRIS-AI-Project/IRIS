@@ -260,7 +260,7 @@ class Settings(BaseSettings):
     @field_validator("voice_tts_provider", mode="before")
     @classmethod
     def migrate_legacy_tts_provider(cls, value: object) -> str:
-        legacy = str(value or "").lower()
+        legacy = str(value or "").strip().lower()
         if legacy in {"silero", "supertonic", "terattsv2", "tera", "zonos3"}:
             return "teratts"
         return legacy or "teratts"

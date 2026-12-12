@@ -10,6 +10,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from apps.backend.app.skills.connection import SkillInactive
+
 logger = logging.getLogger(__name__)
 
 
@@ -214,6 +216,8 @@ class SkillRegistry:
         try:
             async with asyncio.timeout(skill.timeout_seconds):
                 return SkillResult(call.name, "ok", await skill.execute(arguments))
+        except SkillInactive:
+            return SkillResult(call.name, "disabled")
         except TimeoutError:
             return SkillResult(call.name, "timeout")
         except Exception as exc:

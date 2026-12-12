@@ -54,12 +54,12 @@ def test_startup_replaces_persisted_unknown_voice_with_teratts_default(
     assert store.load(RuntimeSettings()).voice_tts_voice == "ru_f1"
 
 
-@pytest.mark.parametrize(
-    ("provider", "voice", "expected_voice"),
-    [("supertonic", "F4", "ru_f1"), ("zonos3", "zonos3_test", "ru_f1"), ("teratts", "ru_f2", "ru_f2")],
-)
-def test_startup_migrates_legacy_tts_provider_and_preserves_profile(
-    monkeypatch, tmp_path, provider, voice, expected_voice,
+@pytest.mark.parametrize(("provider", "voice"), [("supertonic", "F4"), ("zonos3", "zonos3_test"), ("teratts", "ru_f2")])
+def test_startup_migrates_legacy_tts_provider_and_voice_to_ru_f1(
+    monkeypatch,
+    tmp_path,
+    provider,
+    voice,
 ) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -76,18 +76,24 @@ def test_startup_migrates_legacy_tts_provider_and_preserves_profile(
         voice_preload_stt_model=False,
         voice_preload_tts_model=False,
         voice_stt_provider="mock",
+        voice_tts_provider=provider,
     )
     store = RuntimeSettingsStore(settings.app_data_path / "settings.json")
-    store.save(RuntimeSettings(voice_tts_voice=voice, memory_incognito=True))
+    store.save(RuntimeSettings(voice_tts_voice=voice))
     monkeypatch.setattr(backend_main, "get_settings", lambda: settings)
 
     app = backend_main.create_app()
 
-    assert app.state.voice_service.tts_provider.name == "teratts"
-    assert app.state.runtime_settings.voice_tts_voice == expected_voice
-    saved = store.load(RuntimeSettings())
-    assert saved.voice_tts_voice == expected_voice
-    assert saved.memory_incognito is True
+    service = app.state.voice_service
+    assert service.tts_provider.name == "teratts"
+    assert service.available_tts_voices() == ["ru_f1"]
+    assert service.resolve_tts_voice("en") == "ru_f1"
+    assert service.resolve_tts_voice("ru", voice) == "ru_f1"
+    client = TestClient(app)
+    assert client.get("/settings/public").json()["available_tts_voices"] == ["ru_f1"]
+    assert client.patch("/settings/runtime", json={"voice_tts_voice": voice}).status_code == 400
+    assert app.state.runtime_settings.voice_tts_voice == "ru_f1"
+    assert store.load(RuntimeSettings()).voice_tts_voice == "ru_f1"
 
 
 def test_startup_continues_when_tts_preload_fails(

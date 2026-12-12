@@ -178,9 +178,17 @@ async def websocket_voice_input(websocket: WebSocket, session_id: str, version: 
     if not _desktop_token_is_valid(websocket, token) or not await _session_is_active(websocket, session_id) or version != 3:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
-    await websocket.accept()
     manager = websocket.app.state.voice_input_session_manager
+    voice_available = getattr(websocket.app.state, "voice_models_available", lambda: True)
+    if manager.game_mode_paused or not voice_available():
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+        return
+    await websocket.accept()
     connection = await manager.register(session_id, websocket, version=version)
+    if manager.game_mode_paused or not voice_available():
+        await manager.unregister(session_id, connection)
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER)
+        return
     if connection.replaced_owner:
         # A previous input owner may already have handed its transcript to the
         # streaming LLM task before reconnect invalidated the STT lease. Cancel
@@ -237,6 +245,7 @@ async def websocket_voice_input(websocket: WebSocket, session_id: str, version: 
             with contextlib.suppress(Exception):
                 await connection.send({"type": "voice.input.error", "message": str(exc)})
     finally:
+        game_mode_paused = manager.game_mode_paused
         unregister = manager.unregister(
             session_id,
             connection,
@@ -248,7 +257,7 @@ async def websocket_voice_input(websocket: WebSocket, session_id: str, version: 
         with contextlib.suppress(asyncio.CancelledError, RuntimeError):
             connection_is_current = await unregister
         service = getattr(websocket.app.state, "conversation_service", None)
-        if connection_is_current:
+        if connection_is_current and not game_mode_paused and not manager.game_mode_paused:
             if not graceful_stop:
                 interrupt = getattr(websocket.app.state, "interrupt_voice_session", None)
                 if callable(interrupt):

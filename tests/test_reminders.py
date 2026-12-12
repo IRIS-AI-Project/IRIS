@@ -69,6 +69,7 @@ def test_invalid_dates_and_non_requests_do_not_schedule(reminders):
     assert not explicit_reminder("В документе написано «Напомни завтра в 19:00», объясни эту фразу")
     assert explicit_reminder("Ирис, пожалуйста, напомни завтра в 19:00")
     assert explicit_reminder("Можешь мне напомнить завтра в 19:00?")
+    assert explicit_reminder("Можешь поставить напоминание, что надо проверить сборку?")
 
 
 def test_skill_needs_explicit_current_request_and_is_idempotent(reminders):
@@ -83,6 +84,22 @@ def test_skill_needs_explicit_current_request_and_is_idempotent(reminders):
     assert asyncio.run(skill.execute(args))["status"] == "scheduled"
     asyncio.run(skill.execute(args))
     assert len(service.list()) == 1
+
+
+def test_direct_address_after_aside_scopes_the_reminder_to_the_new_request(reminders):
+    service, clock = reminders
+    text = (
+        "они обсуждают отчёт завтра в 19:00 это не тебе ирис можешь пожалуйста поставить "
+        "напоминание ирис получается ну наверное через час сходить в магазин"
+    )
+    skill = reminder_skill(service, lambda: {"text": text, "source_id": "after-aside"})
+    assert skill.available()
+    result = asyncio.run(skill.execute(ReminderArguments(title="Сходить в магазин", due_at="2026-10-19T15:00:00+03:00")))
+    assert result["title"] == "Сходить в магазин"
+    assert datetime.fromisoformat(result["due_at"]) == clock[0] + timedelta(hours=1)
+    assert not explicit_reminder("это не тебе ирис не ставь напоминание")
+    assert not explicit_reminder("он не сказал ирис можешь поставить напоминание через час")
+    assert not explicit_reminder('это не тебе «ирис можешь поставить напоминание через час»')
 
 
 def test_due_delivery_retries_without_ack_and_does_not_publish_completed(reminders):
@@ -155,6 +172,87 @@ def test_english_spoken_clarification_keeps_the_original_reminder_request():
     assert resolve_reminder_time(request, datetime(2026, 10, 20, 8, tzinfo=UTC)) == datetime.fromisoformat("2026-10-21T19:00:00+03:00")
 
 
+@pytest.mark.parametrize(("spoken", "title"), [
+    ("Напомни через ну через пятьдесят минут сходить в магазин", "Сходить в магазин"),
+    ("Напомни через, эм, пять минут перейти через мост", "Перейти через мост"),
+    ("Напомни завтра в 19:00 мск выпить магний. Ой, нет, не магний, Мизил, блять, я не знаю.", "Выпить Мизил"),
+    ("Напомни завтра в 19:00 мск выпить магний ой нет не магний Мизил блять я не знаю", "Выпить Мизил"),
+    ("Напомни завтра в 19:00 мск выпить магний. Нет, намазать Мизил.", "Намазать Мизил"),
+    ("Напомни через пять минут обновить Python до 3.11", "Обновить Python до 3.11"),
+    ("Напомни завтра в 19:00 мск проверить план на послезавтра", "Проверить план на послезавтра"),
+    ("Напомни на пятницу в 19:00 мск проверить план", "Проверить план"),
+    ("Напомни через пять минут проверить, почему нет света", "Проверить, почему нет света"),
+    ("Напомни через пять минут не открывать окно", "Не открывать окно"),
+    ("Напомни через пять минут сказать спасибо", "Сказать спасибо"),
+    ("Напомни завтра в 19:00 мск выпить или намазать Мизил", None),
+])
+def test_saved_title_uses_final_user_wording_and_keeps_task_details(reminders, spoken, title):
+    service, _ = reminders
+    skill = reminder_skill(service, lambda: {"text": spoken, "source_id": "spoken"})
+    result = asyncio.run(skill.execute(ReminderArguments(title="Выпить магний", due_at="2026-10-20T19:00:00+03:00")))
+    if title is None:
+        assert result["status"] == "needs_task"
+        assert not service.list()
+    else:
+        assert result["status"] == "scheduled"
+        assert service.list()[0]["title"] == title
+
+
+def test_reminder_clarification_carries_time_and_task_without_hijacking_chat():
+    from apps.backend.app.llm.base import ChatMessage
+
+    history = [
+        ChatMessage(role="user", content="Напомни выпить или намазать Мизил"),
+        ChatMessage(role="assistant", content="Когда тебе напомнить? Скажи день и время или через сколько."),
+        ChatMessage(role="user", content="Давай завтра в 19:00"),
+        ChatMessage(role="assistant", content="Что именно напомнить?"),
+    ]
+    assert reminder_request_from_context("Завтра я вообще весь день занят", history[:2]) == "Завтра я вообще весь день занят"
+    assert reminder_request_from_context("Когда выйдет сборка?", history[:2]) == "Когда выйдет сборка?"
+    for new_topic in ("Привет", "Расскажи анекдот", "Когда выйдет сборка?"):
+        assert reminder_request_from_context(new_topic, history) == new_topic
+    text = reminder_request_from_context("Намазать Мизил", history)
+    assert explicit_reminder(text)
+    assert resolve_reminder_time(text + " мск", datetime(2026, 10, 20, 8, tzinfo=UTC)) == datetime.fromisoformat("2026-10-21T19:00:00+03:00")
+    assert not explicit_reminder("А можешь напомнить мне, о чём мы вчера говорили?")
+
+
+def test_reminder_can_be_withdrawn_during_task_clarification():
+    from apps.backend.app.llm.base import ChatMessage
+    from apps.backend.app.reminders import reminder_request_withdrawn
+
+    text = reminder_request_from_context("Не надо", [
+        ChatMessage(role="user", content="Поставь напоминание через три минуты"),
+        ChatMessage(role="assistant", content="Что именно напомнить?"),
+    ])
+    assert explicit_reminder(text)
+    assert reminder_request_withdrawn(text)
+
+
+def test_withdrawn_request_is_never_saved(reminders):
+    service, _ = reminders
+    text = "Напомни через минуту написать Лёше. Ой, нет, лучше вообще ничего не надо."
+    skill = reminder_skill(service, lambda: {"text": text, "source_id": "withdrawn"})
+    assert asyncio.run(skill.execute(ReminderArguments(title="Написать Лёше", due_at="2026-10-19T15:00:00+03:00"))) == {"status": "withdrawn"}
+    assert not service.list()
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Напомни через ну через пятьдесят минут сходить в магазин", "2026-10-20T08:50:00+00:00"),
+    ("Remind me in, um, in five minutes to call Max", "2026-10-20T08:05:00+00:00"),
+    ("Напомни через пять минут через десять минут", None),
+    ("Напомни забрать ключи через пять минут, ой, нет, в 19:00 мск", "2026-10-20T19:00:00+03:00"),
+    ("Напомни завтра в 19:00 мск забрать ключи, нет, через 10 секунд", "2026-10-20T11:00:10+03:00"),
+    ("Напомни завтра в семь часов вечера мск", "2026-10-21T19:00:00+03:00"),
+    ("Напомни на пятницу в 19:00 мск проверить сборку", "2026-10-23T19:00:00+03:00"),
+    ("Напомни завтра в 19:00 UTC-02:00 позвонить в Москву", "2026-10-21T19:00:00-02:00"),
+    ("Напомни завтра в 19:00 или в 20:00 мск", None),
+])
+def test_spoken_time_corrections_use_the_selected_deadline(text, expected):
+    due = resolve_reminder_time(text, datetime(2026, 10, 20, 8, tzinfo=UTC))
+    assert due == (datetime.fromisoformat(expected) if expected else None)
+
+
 def test_saved_deadline_is_replayed_after_it_has_passed_and_receipt_cannot_invent_time(reminders):
     service, clock = reminders
     skill = reminder_skill(service, lambda: {"text": "Напомни через пять минут", "source_id": "stable-turn"})
@@ -166,8 +264,9 @@ def test_saved_deadline_is_replayed_after_it_has_passed_and_receipt_cannot_inven
     replay = asyncio.run(skill.execute(args))
     assert replay["due_at"] == first["due_at"]
     assert replay["display_due_at"] == first["display_due_at"]
-    receipt = failed_reminder_reply({"name": "create_reminder", "status": "ok", "reminder_result": first})
-    assert "19.10.2026" in receipt and "25.12.2026" not in receipt
+    receipt = failed_reminder_reply({"name": "create_reminder", "status": "ok", "reminder_result": replay})
+    expected_clock = datetime.fromisoformat(first["display_due_at"]).strftime("%H:%M")
+    assert expected_clock in receipt and "25.12.2026" not in receipt
     old_token = service.get(first["id"])["delivery_token"]
     service.update(first["id"], status="cancelled")
     assert not service.acknowledge(first["id"], old_token)
@@ -181,11 +280,17 @@ def test_announcement_uses_a_dedicated_model_request_and_has_a_fallback():
         async def generate(self, messages):
             assert current_llm_call_purpose() == "reminder_announcement"
             assert messages[-1].content == "Сдать работу"
-            return LLMResponse(content="Пора сдавать работу. Удачи!", model="test")
+            return LLMResponse(content="direct", model="test")
+
+    class RenamesTask:
+        async def generate(self, messages):
+            return LLMResponse(content="Отменить работу", model="test")
 
     class Unavailable:
         async def generate(self, messages):
             raise TimeoutError
 
-    assert asyncio.run(reminder_voice_reply(Provider(), "Сдать работу", "ru")) == "Пора сдавать работу. Удачи!"
+    assert asyncio.run(reminder_voice_reply(Provider(), "Сдать работу", "ru")) == "Пора сдать работу"
+    assert asyncio.run(reminder_voice_reply(RenamesTask(), "Сдать работу", "ru")) == "Напоминаю. Сдать работу"
     assert asyncio.run(reminder_voice_reply(Unavailable(), "Сдать работу", "ru")) == "Напоминаю. Сдать работу"
+    assert asyncio.run(reminder_voice_reply(None, "Таймер", "ru")) == "Время вышло."

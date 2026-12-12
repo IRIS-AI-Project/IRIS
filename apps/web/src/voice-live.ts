@@ -87,7 +87,15 @@ export class TTSStreamPlayer {
       } catch { /* A source may have finished between the snapshot and disconnect. */ }
     }
   }
+  private scheduledFrom = 0;
   private scheduledUntil = 0;
+
+  get isPlaying(): boolean {
+    const context = this.context;
+    return !this.muted && context?.state === "running" &&
+      this.sources.size > 0 && context.currentTime >= this.scheduledFrom && context.currentTime < this.scheduledUntil;
+  }
+
   private sources = new Set<AudioBufferSourceNode>();
   private readyBuffers: DecodedSegment[] = [];
   private generation = 0;
@@ -358,6 +366,7 @@ export class TTSStreamPlayer {
     const startAt = this.started && this.scheduledUntil > context.currentTime
       ? this.scheduledUntil
       : Math.max(context.currentTime + leadSeconds, this.scheduledUntil);
+    if (this.scheduledUntil <= context.currentTime) this.scheduledFrom = startAt;
     this.scheduledUntil = startAt + buffer.duration;
     this.sources.add(source);
     const gen = this.generation;

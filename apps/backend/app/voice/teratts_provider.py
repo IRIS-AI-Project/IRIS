@@ -36,6 +36,7 @@ from apps.backend.app.voice.style import (
 )
 from apps.backend.app.voice.teratts_normalizer import normalize_for_teratts
 from apps.backend.app.voice.lexicon import load_pronunciations
+from apps.backend.app.voice.runtime import NativeVoiceWork
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,7 @@ class TeraTTSProvider(TTSProvider):
         model_path: Path | None = None,
         cache_dir: Path | None = None,
         voice: str = "ru_f1",
+        fixed_voice: bool = False,
         device: str = "cpu",
         threads: int = 8,
         diffusion_model: str = "distilled",
@@ -124,6 +126,7 @@ class TeraTTSProvider(TTSProvider):
         self.model_path = model_path.expanduser() if model_path else None
         self.cache_dir = cache_dir.expanduser() if cache_dir else None
         self.voice = voice
+        self._fixed_voice = fixed_voice
         self.requested_device = device
         self.threads = max(1, int(threads))
         self.diffusion_model = diffusion_model
@@ -145,6 +148,7 @@ class TeraTTSProvider(TTSProvider):
         # Cancelling to_thread only cancels the awaiter. The native worker must
         # retain exclusive access until it actually exits, including on timeout.
         self._model_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
         self._closed = False
         self._pronunciations = (
             load_pronunciations(pronunciation_dictionary_path)
@@ -170,6 +174,8 @@ class TeraTTSProvider(TTSProvider):
 
     @property
     def available_speakers(self) -> list[str]:
+        if self._fixed_voice:
+            return [self.voice]
         voices = list(TERATTS_VOICES)
         if self.voice in voices:
             voices.remove(self.voice)
@@ -200,6 +206,8 @@ class TeraTTSProvider(TTSProvider):
         }
 
     def resolve_voice(self, language: str, requested_voice: str | None = None) -> str:
+        if self._fixed_voice:
+            return self.voice
         if requested_voice in TERATTS_VOICES:
             return str(requested_voice)
         if str(language).lower().startswith("en"):
@@ -219,12 +227,17 @@ class TeraTTSProvider(TTSProvider):
     async def preload(self) -> None:
         await self._ensure_model()
 
-    async def close(self) -> None:
-        """Stop inference and release the remote-code/ONNX model resources."""
-        self._closed = True
+    async def unload(self) -> None:
+        """Release model resources while allowing a later preload or synthesis."""
         async with self._load_lock:
             async with self._infer_lock:
+                await self._native_work.drain()
                 await asyncio.to_thread(self._release_model_sync)
+
+    async def close(self) -> None:
+        """Stop future inference and release the model resources permanently."""
+        self._closed = True
+        await self.unload()
 
     def _release_model_sync(self) -> None:
         with self._model_lock:
@@ -233,6 +246,8 @@ class TeraTTSProvider(TTSProvider):
             self._warmed_up = False
             if model is not None:
                 self._close_model_sync(model)
+        del model
+        gc.collect()
 
     @staticmethod
     def _close_model_sync(model: Any) -> None:
@@ -242,12 +257,10 @@ class TeraTTSProvider(TTSProvider):
                 with contextlib.suppress(Exception):
                     method()
                 break
-        del model
-        gc.collect()
 
     async def _ensure_model(self) -> Any:
         async with self._load_lock:
-            return await asyncio.to_thread(self._ensure_model_sync)
+            return await self._native_work.run(self._ensure_model_sync)
 
     def _ensure_model_sync(self) -> Any:
         with self._model_lock:
@@ -472,7 +485,7 @@ class TeraTTSProvider(TTSProvider):
             latency_mark("tts.infer_lock_acquired")
             try:
                 wav_bytes, normalized, duration_scale = await asyncio.wait_for(
-                    asyncio.to_thread(self._render_sync, text, voice, request.style, request.tempo, cancelled),
+                    self._native_work.run(self._render_sync, text, voice, request.style, request.tempo, cancelled),
                     timeout=self.timeout_seconds,
                 )
             finally:

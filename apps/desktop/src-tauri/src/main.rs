@@ -18,7 +18,7 @@ use std::{
 use keyring::Entry;
 use serde::{Deserialize, Serialize};
 use tauri::{
-    menu::{MenuBuilder, MenuItemBuilder},
+    menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
@@ -27,11 +27,12 @@ use shortcut_preferences::{get_shortcut_preferences, set_shortcut_preferences, s
 
 mod window_preferences;
 mod desktop_avatar;
+mod game_mode;
 mod reminder_window;
 mod text_editor;
-use text_editor::{capture_editor_selection, close_text_editor, open_text_editor, replace_editor_selection, take_text_editor_updates};
+use text_editor::{capture_editor_selection, close_text_editor, open_text_editor, replace_editor_selection, sync_text_editor, take_text_editor_updates};
 use desktop_avatar::{DesktopAvatarState, get_desktop_avatar_monitors, configure_desktop_avatar,
-    set_desktop_avatar_regions, begin_desktop_avatar_transform, desktop_avatar_command,
+    set_desktop_avatar_regions, begin_desktop_avatar_transform, desktop_avatar_rest, desktop_avatar_command,
     desktop_avatar_snapshot, open_main_from_avatar};
 use window_preferences::{
     get_window_preferences, reset_reference_window, set_reference_window_locked, WindowPreferences,
@@ -141,6 +142,7 @@ struct DesktopRuntime {
     api_token: String,
     ws_events_url: String,
     safe_mode: bool,
+    unity_avatar: bool,
     core_status: String,
     core_error: Option<String>,
 }
@@ -154,6 +156,7 @@ struct DesktopState {
     // Serializes every transition that creates or kills Unity. Without this,
     // two settings updates can both observe `None` and start two players.
     avatar_lifecycle: Mutex<()>,
+    avatar_suspended_for_game: AtomicBool,
     in_app_avatar_bounds: Mutex<Option<AvatarInAppBounds>>,
     // `None` means the React chat host has not reported yet.  Keeping this
     // separate from the desktop-overlay preference avoids a late startup
@@ -197,12 +200,14 @@ impl DesktopState {
                 api_base_url,
                 api_token: token,
                 safe_mode: env::args().any(|arg| arg == "--safe-mode"),
+                unity_avatar: cfg!(feature = "unity-avatar"),
                 core_status: "starting".into(),
                 core_error: None,
             }),
             core: Mutex::new(None),
             avatar: Mutex::new(None),
             avatar_lifecycle: Mutex::new(()),
+            avatar_suspended_for_game: AtomicBool::new(false),
             in_app_avatar_bounds: Mutex::new(None),
             in_app_avatar_visible: Mutex::new(None),
             in_app_avatar_revision: Mutex::new(0),
@@ -223,6 +228,14 @@ impl DesktopState {
 
     fn runtime(&self) -> DesktopRuntime {
         self.runtime.lock().expect("runtime mutex poisoned").clone()
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing_requested.load(Ordering::SeqCst)
+    }
+
+    fn game_mode_core_generation(&self) -> u64 {
+        self.core_generation.load(Ordering::SeqCst)
     }
 
     fn set_avatar_lifecycle(
@@ -296,7 +309,10 @@ impl DesktopState {
             read_credential("serper_api_key", "Serper")?,
         ];
         let safe_mode = self.safe_mode.load(Ordering::SeqCst);
-        let avatar_enabled = self.avatar_executable(app).is_some() && !safe_mode;
+        let game_profile = app.state::<game_mode::GameMode>().profile();
+        let avatar_enabled = !safe_mode
+            && !self.avatar_suspended_for_game.load(Ordering::SeqCst)
+            && (!cfg!(feature = "unity-avatar") || self.avatar_executable(app).is_some());
         let process =
             if cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
                 let mut command = core_command(&self.root)?;
@@ -308,6 +324,10 @@ impl DesktopState {
                     &runtime.api_token,
                     safe_mode,
                     avatar_enabled,
+                );
+                command.env(
+                    "NEUROASIST_INITIAL_GAME_PROFILE",
+                    game_profile.map_or("", game_mode::Profile::as_str),
                 );
                 let mut child = command
                     .spawn()
@@ -336,6 +356,10 @@ impl DesktopState {
                     &runtime.api_token,
                     safe_mode,
                     avatar_enabled,
+                );
+                command.env(
+                    "NEUROASIST_INITIAL_GAME_PROFILE",
+                    game_profile.map_or("", game_mode::Profile::as_str),
                 );
                 // PyInstaller onedir resolves its bundled DLLs relative to
                 // the resource directory. The source checkout root is only
@@ -474,6 +498,9 @@ impl DesktopState {
     }
 
     fn avatar_executable(&self, app: &AppHandle) -> Option<PathBuf> {
+        if !cfg!(feature = "unity-avatar") {
+            return None;
+        }
         if let Some(path) = env::var_os("NEUROASIST_AVATAR_EXECUTABLE") {
             let path = PathBuf::from(path);
             return path.exists().then_some(path);
@@ -508,9 +535,18 @@ impl DesktopState {
         app: &AppHandle,
         placement: AvatarPlacement,
     ) -> Result<bool, String> {
-        if self.safe_mode.load(Ordering::SeqCst) {
+        if self.safe_mode.load(Ordering::SeqCst)
+            || self.avatar_suspended_for_game.load(Ordering::SeqCst)
+        {
             self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
             return Ok(false);
+        }
+        if !cfg!(feature = "unity-avatar") {
+            if placement == AvatarPlacement::DesktopOverlay {
+                desktop_avatar::create_host(app)?;
+            }
+            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
+            return Ok(true);
         }
         if self
             .avatar
@@ -793,6 +829,29 @@ impl DesktopState {
         }
     }
 
+    fn set_game_mode_avatar_suspended(
+        &self,
+        app: &AppHandle,
+        suspended: bool,
+    ) -> Result<(), String> {
+        let _lifecycle = self
+            .avatar_lifecycle
+            .lock()
+            .map_err(|_| "avatar lifecycle mutex poisoned")?;
+        self.avatar_suspended_for_game
+            .store(suspended, Ordering::SeqCst);
+        if suspended {
+            self.stop_avatar_locked();
+            desktop_avatar::detach(app);
+            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
+        } else if !self.is_closing() {
+            let app = app.clone();
+            let placement = avatar_placement_from_settings(&desktop_data_root(&self.root));
+            thread::spawn(move || start_avatar_with_retries(app, placement));
+        }
+        Ok(())
+    }
+
     fn avatar_host_status(&self) -> Result<AvatarHostStatus, String> {
         let avatar = self.avatar.lock().map_err(|_| "avatar mutex poisoned")?;
         let visible = *self
@@ -814,7 +873,7 @@ impl DesktopState {
             .unwrap_or_else(|| avatar_placement_from_settings(&desktop_data_root(&self.root)));
         Ok(AvatarHostStatus {
             placement,
-            running: avatar.is_some(),
+            running: avatar.is_some() || (!cfg!(feature = "unity-avatar") && phase == AvatarLifecyclePhase::Ready),
             embedded: avatar
                 .as_ref()
                 .is_some_and(|process| process.placement == AvatarPlacement::InApp && process.embedded_window.is_some()),
@@ -840,7 +899,12 @@ impl DesktopState {
             .map_err(|_| "avatar mutex poisoned")?
             .as_ref()
             .map(|process| process.placement);
-        if current != Some(placement) {
+        if !cfg!(feature = "unity-avatar") {
+            if placement == AvatarPlacement::InApp {
+                desktop_avatar::detach(app);
+            }
+            let _ = self.start_avatar_locked(app, placement)?;
+        } else if current != Some(placement) {
             self.stop_avatar_locked();
             desktop_avatar::detach(app);
             let _ = self.start_avatar_locked(app, placement)?;
@@ -1044,6 +1108,14 @@ impl DesktopState {
             let _ = app.emit("desktop-avatar-visibility", next);
             return Ok(next);
         }
+        if !cfg!(feature = "unity-avatar") {
+            if self.safe_mode.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            let next = !avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
+            avatar_overlay_visibility_request(&self.runtime(), next)?;
+            return Ok(next);
+        }
         let placement = self
             .avatar
             .lock()
@@ -1112,7 +1184,7 @@ fn start_avatar_with_retries(app: AppHandle, placement: AvatarPlacement) {
             Ok(true) | Ok(false) => break,
             Err(error) => {
                 eprintln!(
-                    "Could not start Unity avatar (attempt {}/5): {}",
+                    "Could not start avatar (attempt {}/5): {}",
                     attempt + 1,
                     error
                 );
@@ -1312,6 +1384,26 @@ fn is_avatar_ready(app: AppHandle) -> bool {
 #[tauri::command]
 fn desktop_runtime(app: AppHandle) -> DesktopRuntime {
     app.state::<DesktopState>().runtime()
+}
+
+#[tauri::command]
+async fn voice_unload_models(app: AppHandle) -> Result<serde_json::Value, String> {
+    let runtime = app.state::<DesktopState>().runtime();
+    tauri::async_runtime::spawn_blocking(move || {
+        core_request_json(&runtime, "POST", "/voice/unload")
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn voice_restore_models(app: AppHandle) -> Result<serde_json::Value, String> {
+    let runtime = app.state::<DesktopState>().runtime();
+    tauri::async_runtime::spawn_blocking(move || {
+        core_request_json(&runtime, "POST", "/voice/preparation/start")
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1572,6 +1664,7 @@ fn main() {
             let state = DesktopState::new();
             app.manage(state);
             app.manage(DesktopAvatarState::default());
+            app.manage(game_mode::GameMode::default());
             app.manage(text_editor::EditorState::default());
             app.manage(WindowPreferences::load(
                 app.path().app_config_dir()?.join("window-preferences.json"),
@@ -1586,21 +1679,30 @@ fn main() {
             })
             .map_err(std::io::Error::other)?;
             let state = app.state::<DesktopState>();
-            create_main_window(&app.handle(), state.runtime())?;
-            setup_tray(app)?;
             // Window attachment stays in the background. Startup and later
             // maintenance share ownership of child-process creation.
-            let avatar_handle = app.handle().clone();
-            thread::spawn(move || {
-                let state = avatar_handle.state::<DesktopState>();
-                let placement = avatar_placement_from_settings(&desktop_data_root(&state.root));
-                start_avatar_with_retries(avatar_handle, placement);
-            });
-            let core_handle = app.handle().clone();
-            thread::spawn(move || {
-                let state = core_handle.state::<DesktopState>();
-                let Ok(_guard) = state.maintenance.lock() else { return; };
-                let _ = state.start_core(&core_handle);
+            let start_children = game_mode::prepare_start(app.handle());
+            create_main_window(&app.handle(), state.runtime())?;
+            setup_tray(app)?;
+            start_children(app.handle().clone(), |app| {
+                let window_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Some(window) = window_app.get_webview_window("main") {
+                        let _ = window.show();
+                    }
+                });
+                let avatar_handle = app.clone();
+                thread::spawn(move || {
+                    let state = avatar_handle.state::<DesktopState>();
+                    let placement = avatar_placement_from_settings(&desktop_data_root(&state.root));
+                    start_avatar_with_retries(avatar_handle, placement);
+                });
+                let core_handle = app.clone();
+                thread::spawn(move || {
+                    let state = core_handle.state::<DesktopState>();
+                    let Ok(_guard) = state.maintenance.lock() else { return; };
+                    let _ = state.start_core(&core_handle);
+                });
             });
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
@@ -1609,6 +1711,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            game_mode::get_game_mode_status,
+            game_mode::set_manual_model_unload,
+            game_mode::list_game_mode_apps,
+            game_mode::choose_game_mode_app,
             get_shortcut_preferences,
             reminder_window::show_reminder_window,
             set_shortcut_preferences,
@@ -1617,6 +1723,8 @@ fn main() {
             set_reference_window_locked,
             reset_reference_window,
             desktop_runtime,
+            voice_unload_models,
+            voice_restore_models,
             restart_core,
             choose_coding_project,
             choose_model_directory,
@@ -1646,8 +1754,8 @@ fn main() {
             close_qa_studio,
             is_qa_studio_open,
             get_desktop_avatar_monitors, configure_desktop_avatar, set_desktop_avatar_regions,
-            begin_desktop_avatar_transform, desktop_avatar_command, desktop_avatar_snapshot,
-            open_text_editor, take_text_editor_updates, capture_editor_selection, replace_editor_selection, close_text_editor,
+            begin_desktop_avatar_transform, desktop_avatar_rest, desktop_avatar_command, desktop_avatar_snapshot,
+            open_text_editor, take_text_editor_updates, capture_editor_selection, replace_editor_selection, close_text_editor, sync_text_editor,
             open_main_from_avatar
         ])
         .build(tauri::generate_context!())
@@ -1689,7 +1797,7 @@ fn create_main_window(app: &AppHandle, runtime: DesktopRuntime) -> tauri::Result
         .initialization_script(&bootstrap)
         .build()?;
     window_preferences::apply(&window, locked, true).map_err(std::io::Error::other)?;
-    window.show()?;
+    text_editor::watch_editor_source(&window).map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -1707,6 +1815,16 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let handle=app.clone();
                 thread::spawn(move || {let _=handle.state::<DesktopState>().toggle_avatar(&handle);});
             }
+            "models-unload-tts" => {
+                set_tray_model_unload(app, Some(game_mode::Profile::Tts))
+            }
+            "models-unload-voice" => {
+                set_tray_model_unload(app, Some(game_mode::Profile::Voice))
+            }
+            "models-unload-all" => {
+                set_tray_model_unload(app, Some(game_mode::Profile::All))
+            }
+            "models-restore" => set_tray_model_unload(app, None),
             "safe-mode" => restart_in_safe_mode(app),
             "quit" => {
                 if let Some(window) = app.get_webview_window("main") {
@@ -1740,6 +1858,12 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn set_tray_model_unload(app: &AppHandle, profile: Option<game_mode::Profile>) {
+    if let Err(error) = game_mode::set_manual_model_unload(app.clone(), profile) {
+        eprintln!("Could not change model unloading from the tray: {error}");
+    }
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -1758,7 +1882,11 @@ fn restart_in_safe_mode(app: &AppHandle) {
         let Ok(_guard) = state.maintenance.lock() else { return; };
         if state.runtime().core_status == "closing" { return; }
         state.enable_safe_mode();
+        let locale = interface_locale_from_settings(&desktop_data_root(&state.root));
+        let _ = set_interface_locale(handle.clone(), locale);
         state.stop_avatar();
+        desktop_avatar::detach(&handle);
+        state.set_avatar_lifecycle(&handle, AvatarLifecyclePhase::Disabled, None);
         state.stop_core();
         let _ = state.start_core(&handle);
     });
@@ -2087,10 +2215,35 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     let (show_label, avatar_label, safe_mode_label, quit_label) = tray_copy(locale);
     let show = MenuItemBuilder::with_id("show", show_label).build(manager)?;
     let avatar = MenuItemBuilder::with_id("avatar", avatar_label).build(manager)?;
+    let (models_label, tts_label, voice_label, all_label, restore_label) = if locale == "en" {
+        (
+            "Model unloading",
+            "TTS only",
+            "Speech models (STT + TTS)",
+            "All local models",
+            "Restore models",
+        )
+    } else {
+        (
+            "Выгрузка моделей",
+            "Только TTS",
+            "Голосовые модели (STT + TTS)",
+            "Все локальные модели",
+            "Восстановить модели",
+        )
+    };
+    let models = SubmenuBuilder::new(manager, models_label)
+        .enabled(!manager.state::<DesktopState>().runtime().safe_mode)
+        .text("models-unload-tts", tts_label)
+        .text("models-unload-voice", voice_label)
+        .text("models-unload-all", all_label)
+        .separator()
+        .text("models-restore", restore_label)
+        .build()?;
     let safe_mode = MenuItemBuilder::with_id("safe-mode", safe_mode_label).build(manager)?;
     let quit = MenuItemBuilder::with_id("quit", quit_label).build(manager)?;
     MenuBuilder::new(manager)
-        .items(&[&show, &avatar, &safe_mode, &quit])
+        .items(&[&show, &avatar, &models, &safe_mode, &quit])
         .build()
 }
 
@@ -2582,6 +2735,59 @@ fn core_request(runtime: &DesktopRuntime, method: &str, path: &str) -> Result<()
     } else {
         Err(response.lines().next().unwrap_or("No HTTP response").into())
     }
+}
+
+fn core_request_json(
+    runtime: &DesktopRuntime,
+    method: &str,
+    path: &str,
+) -> Result<serde_json::Value, String> {
+    let address = runtime.api_base_url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
+    let timeout = Some(Duration::from_secs(30));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|error| error.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|error| error.to_string())?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nX-NeuroAsist-Token: {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        runtime.api_token
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or("Invalid voice model response")?;
+    let status_line = headers.lines().next().unwrap_or("No HTTP response");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| status_line.to_owned())?;
+    if !(200..300).contains(&status) {
+        let detail = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|payload| {
+                payload
+                    .get("detail")
+                    .or_else(|| payload.get("error"))
+                    .map(|detail| {
+                        detail
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| detail.to_string())
+                    })
+            });
+        return Err(detail.unwrap_or_else(|| status_line.to_owned()));
+    }
+    serde_json::from_str(body).map_err(|error| format!("Invalid voice model response: {error}"))
 }
 
 fn avatar_overlay_visibility_request(

@@ -1,4 +1,6 @@
-from scripts.check_ffmpeg_profile import profile_issues
+import shlex
+
+from scripts.check_ffmpeg_profile import profile_issues, report_libraries
 
 
 PROFILE = {"ffmpeg_version": "8.1.2"}
@@ -21,3 +23,15 @@ def test_no_false_approval_for_missing_explicit_build_flags():
 
 def test_selected_profile_flags_match_without_granting_distribution_rights():
     assert profile_issues("8.1.2", {"avcodec": SAFE}, PROFILE) == []
+
+
+def test_packaged_configuration_removes_the_local_prefix_and_preserves_flags():
+    configuration = '--arch=x86_64 --prefix="/d/private build/ffmpeg-prefix" --enable-shared'
+    libraries = {"libavcodec": {**SAFE, "configuration": configuration}}
+    report = report_libraries(libraries)
+
+    assert shlex.split(report["libavcodec"]["configuration"]) == [
+        "--arch=x86_64", "--prefix=<build-prefix>", "--enable-shared",
+    ]
+    assert report["libavcodec"]["license"] == SAFE["license"]
+    assert libraries["libavcodec"]["configuration"] == configuration

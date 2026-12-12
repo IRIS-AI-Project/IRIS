@@ -53,6 +53,23 @@ PRIVATE_PATH_PARTS = frozenset({"diagnostics", "stt-audio", "private-corpus"})
 RETIRED_RUNTIME_PACKAGES = frozenset(
     {"edge-tts", "py7zr", "silero", "silero-stress", "supertonic", "torchvision"}
 )
+UNITY_RUNTIME_NAMES = frozenset(
+    {
+        "neuroasistavatar.exe",
+        "unityplayer.dll",
+        "unitycrashhandler64.exe",
+        "neuroasistavatar_data",
+        "monobleedingedge",
+        "gameassembly.dll",
+        "mono-2.0-bdwgc.dll",
+    }
+)
+UNITY_SOURCE_SUFFIXES = frozenset(
+    {
+        ".vrm", ".glb", ".gltf", ".fbx", ".blend", ".psd", ".unitypackage",
+        ".unity", ".prefab", ".meta", ".anim", ".mat", ".asset",
+    }
+)
 
 
 def sha256(path: Path) -> str:
@@ -159,9 +176,34 @@ def download_only_model_paths(roots: Iterable[Path]) -> list[str]:
     return sorted(findings)
 
 
+def unity_runtime_paths(roots: Iterable[Path]) -> list[str]:
+    findings = []
+    for root in roots:
+        if not root.is_dir():
+            raise ValueError(f"Release resource directory does not exist: {root}")
+        for path in root.rglob("*"):
+            if path.name.lower() in UNITY_RUNTIME_NAMES:
+                findings.append(f"{root.name}/{path.relative_to(root).as_posix()}")
+    return sorted(findings)
+
+
+def unity_source_paths(roots: Iterable[Path]) -> list[str]:
+    findings = []
+    for root in roots:
+        if not root.is_dir():
+            raise ValueError(f"Release resource directory does not exist: {root}")
+        for path in root.rglob("*"):
+            if path.is_file() and path.suffix.lower() in UNITY_SOURCE_SUFFIXES:
+                findings.append(f"{root.name}/{path.relative_to(root).as_posix()}")
+    return sorted(findings)
+
+
 def build_manifest(
-    *, artifact: Path, version: str, staging_roots: Iterable[Path], signing_status: str
+    *, artifact: Path, version: str, staging_roots: Iterable[Path], signing_status: str,
+    avatar_profile: str = "3D",
 ) -> dict[str, object]:
+    if avatar_profile not in {"2D", "3D"}:
+        raise ValueError(f"Unsupported avatar profile: {avatar_profile}")
     if not artifact.is_file():
         raise ValueError(f"Release installer does not exist: {artifact}")
     if artifact.suffix.lower() != ".exe":
@@ -174,6 +216,13 @@ def build_manifest(
         raise ValueError(f"Release installer is empty: {artifact}")
 
     scanned_roots = list(staging_roots)
+    if avatar_profile == "2D":
+        unity_files = unity_runtime_paths(scanned_roots)
+        if unity_files:
+            raise ValueError("Unity Player files are present in the 2D profile:\n- " + "\n- ".join(unity_files))
+        unity_sources = unity_source_paths(scanned_roots)
+        if unity_sources:
+            raise ValueError("Unity source assets are present in the 2D profile:\n- " + "\n- ".join(unity_sources))
     raw_models = raw_model_paths(scanned_roots)
     if raw_models:
         raise ValueError("Source avatar assets are present in the package staging tree:\n- " + "\n- ".join(raw_models))
@@ -193,6 +242,7 @@ def build_manifest(
         "schema_version": 1,
         "product": "Iris",
         "version": version,
+        "avatar_profile": avatar_profile,
         "commit": git_revision() or os.getenv("GITHUB_SHA"),
         "created_at_utc": datetime.now(UTC).isoformat(),
         "installer": {
@@ -219,6 +269,8 @@ def build_manifest(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact", type=Path, help="NSIS installer executable")
+    parser.add_argument("--installer-name", help="Filename used when staging the verified installer")
+    parser.add_argument("--source-record", type=Path, help="Snapshot of the source tree before building")
     parser.add_argument("--models-only", action="store_true", help="Reject download-only model resources before packaging")
     parser.add_argument(
         "--staging",
@@ -228,6 +280,7 @@ def main() -> int:
         help="Resource directory included in the package; may be provided more than once",
     )
     parser.add_argument("--version", help="Product SemVer from VERSION")
+    parser.add_argument("--avatar-profile", choices=("2D", "3D"), default="3D")
     parser.add_argument("--output", type=Path, help="Manifest JSON path")
     parser.add_argument(
         "--signing-status",
@@ -258,9 +311,26 @@ def main() -> int:
             version=args.version,
             staging_roots=[path.resolve() for path in args.staging],
             signing_status=args.signing_status,
+            avatar_profile=args.avatar_profile,
         )
     except ValueError as error:
         parser.error(str(error))
+    if args.installer_name:
+        manifest["installer"]["filename"] = args.installer_name
+    if args.source_record:
+        if __package__:
+            from .check_preinstaller_app import source_snapshot
+        else:
+            from check_preinstaller_app import source_snapshot
+
+        source = source_snapshot()
+        if source != json.loads(args.source_record.read_text(encoding="utf-8")):
+            parser.error("Sources changed while building. Build a new candidate.")
+        manifest["source_tree_sha256"] = source["source_tree_sha256"]
+        manifest["source_dirty"] = bool(subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=ROOT,
+        ))
+    manifest["distribution_approved"] = False
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))

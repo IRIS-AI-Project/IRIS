@@ -5,7 +5,7 @@ import { getAvatarOverlay, updateAvatarOverlay, WS_EVENTS_URL } from "../api";
 import { EDITOR_SETTING_EVENT, getSkills, type EditorAvailability } from "../skills/api";
 import { QuickTextActions } from "../skills/QuickTextActions";
 import type { AvatarOverlaySettings, BackendEvent } from "../types";
-import { configureDesktopAvatar, desktopAvatarControls, localAvatarRect, placePanel, type DesktopAvatarGeometry, type DesktopRect } from "../desktop-avatar";
+import { configureDesktopAvatar, desktopAvatarControls, localAvatarRect, localAvatarWorkArea, placePanel, type DesktopAvatarGeometry, type DesktopRect } from "../desktop-avatar";
 import { DOCUMENT_CHANGED, type DesktopConversationCommand, type DesktopConversationSnapshot } from "../desktop-avatar-bridge";
 import { MaterialButton, MaterialButtonGroup } from "./MaterialButton";
 import { DocumentAttachment } from "./DocumentAttachment";
@@ -16,6 +16,11 @@ import { IconInterfaceCross,
   IconMailChatBubbleTextSquare, IconInterfacePageControllerSettings, IconInterfaceArrowUp, IconInterfaceArrowUpRight } from "../CustomIcons";
 import { animate, prefersReducedMotion } from "../animations/core";
 import { usePresence } from "../animations/usePresence";
+import { isUnityAvatarBuild } from "../desktop";
+import { type IrisFacing, type IrisPose } from "../iris-poses";
+import { Disclosure } from "./Disclosure";
+import { IrisSprite, irisExpression } from "./IrisSprite";
+import { useIrisDesktopPose } from "./useIrisDesktopPose";
 import "./DesktopAvatar.css";
 
 type Snapshot = DesktopConversationSnapshot & { ack?: string; command_error?: string };
@@ -47,10 +52,13 @@ function AvatarControl({ children, active = false }: { children: ReactNode; acti
 
 export function DesktopAvatar() {
   const [overlay, setOverlay] = useState<AvatarOverlaySettings | null>(null);
+  const unity = isUnityAvatarBuild();
+  const [renderVisible, setRenderVisible] = useState(false);
   const [geometry, setGeometry] = useState<DesktopAvatarGeometry | null>(null);
   const [conversation, setConversation] = useState<Snapshot>(empty);
   const [subtitle, setSubtitle] = useState<{ session: string | null; text: string }>({session:null,text:""});
   const [hover, setHover] = useState(false);
+  const [cursorX, setCursorX] = useState<number | null>(null);
   const [focused, setFocused] = useState(false);
   const [openPanel, setOpenPanel] = useState<Panel | null>(null);
   const lastPanel = useRef<Panel>("tools");
@@ -96,9 +104,10 @@ export function DesktopAvatar() {
     document.documentElement.classList.add("desktop-avatar-root");
     document.body.classList.add("desktop-avatar-body");
     let disposed=false; let socket: WebSocket | null=null;
-    let retry: ReturnType<typeof setTimeout>; let loading=false;
+    let retry: ReturnType<typeof setTimeout>; let loading=false; let reload=false;
     const load = async () => {
-      if (loading || disposed) return;
+      if (disposed) return;
+      if (loading) { reload=true; return; }
       loading=true;
       try {
         const next=await getAvatarOverlay(); if(disposed) return;
@@ -110,7 +119,10 @@ export function DesktopAvatar() {
         }
         setError("");
       } catch { if(!disposed) retry=setTimeout(() => void load(),1200); }
-      finally { loading=false; }
+      finally {
+        loading=false;
+        if (reload) { reload=false; void load(); }
+      }
     };
     const connect = () => {
       if(disposed) return;
@@ -126,20 +138,14 @@ export function DesktopAvatar() {
       socket.onclose=() => { if(!disposed) retry=setTimeout(connect,1500); };
     };
     const listeners=[
+      listen<boolean>("desktop-avatar-render-visible", ({payload}) => {
+        if (!disposed) setRenderVisible(payload);
+      }),
+      listen("desktop-avatar-reactivated", () => void load()),
       listen<EditorAvailability>(EDITOR_SETTING_EVENT, ({payload}) => {
         catalogRequest.current?.abort();
         setEditor(payload);
         if (!payload.enabled) setVoiceEditor(null);
-      }),
-      listen<number>("text-editor-reveal", ({payload}) => {
-        if (disposed) return;
-        clearTimeout(panelTimer.current);
-        setOpenPanel("tools");
-        setVoiceEditor({ id: payload });
-      }),
-      listen("text-editor-close-requested", () => {
-        setVoiceEditor(null);
-        setOpenPanel(current => current === "tools" ? null : current);
       }),
       listen<boolean>("desktop-avatar-hover", ({payload:over}) => {
         if(disposed) return;
@@ -149,10 +155,15 @@ export function DesktopAvatar() {
         if(over) setHover(true);
         else leaveTimer.current=setTimeout(()=>setHover(false),350);
       }),
+      listen<{ x: number; y: number }>("desktop-avatar-cursor", ({payload}) => {
+        if (disposed || !payload || !Number.isFinite(payload.x)) return;
+        setCursorX(payload.x);
+      }),
       listen<DesktopAvatarGeometry>("desktop-avatar-geometry", ({payload:g}) => {
         if(disposed) return; setGeometry(g);
         if(g.commit) {
-          void updateAvatarOverlay({layouts:{[g.desktop_mode]:g.layout}}).then(setOverlay)
+          void updateAvatarOverlay({layouts:{[g.desktop_mode]:g.layout}})
+            .then(next => setOverlay(next))
             .catch(() => setError("Не удалось сохранить положение Iris. Повторите перемещение."));
         }
       }),
@@ -167,8 +178,12 @@ export function DesktopAvatar() {
         }
       }),
     ];
-    void Promise.all(listeners).then(() => { if(!disposed) void command("snapshot").catch(() => {}); });
-    void load(); connect();
+    void Promise.all(listeners).then(() => {
+      if (disposed) return;
+      void command("snapshot").catch(() => {});
+      void load();
+      connect();
+    });
     const heartbeat=setInterval(() => { setClock(Date.now()); void command("snapshot").catch(() => {}); },3000);
     return () => {
       document.documentElement.classList.remove("desktop-avatar-root");
@@ -183,15 +198,41 @@ export function DesktopAvatar() {
   },[command]);
 
   const visible = hover || focused || picking || fileBusy || openPanel !== null;
+  const catalogLoaded = useRef(false);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible && catalogLoaded.current) return;
     const controller = new AbortController();
     catalogRequest.current = controller;
     void getSkills(controller.signal).then(({ text_editor: skill }) => {
-      if (!controller.signal.aborted) setEditor(skill);
+      if (!controller.signal.aborted) {
+        catalogLoaded.current = true;
+        setEditor(skill);
+      }
     }, () => {});
     return () => controller.abort();
   }, [visible]);
+
+  useEffect(() => {
+    if (!editor?.enabled) return;
+    let active = true;
+    const subscriptions = [
+      listen<number>("text-editor-reveal", ({ payload }) => {
+        if (!active) return;
+        clearTimeout(panelTimer.current);
+        setOpenPanel("tools");
+        setVoiceEditor({ id: payload });
+      }),
+      listen("text-editor-close-requested", () => {
+        if (!active) return;
+        setVoiceEditor(null);
+        setOpenPanel(current => current === "tools" ? null : current);
+      }),
+    ];
+    return () => {
+      active = false;
+      for (const subscription of subscriptions) void subscription.then(unlisten => unlisten(), () => undefined);
+    };
+  }, [editor?.enabled]);
 
   const textOpen = openPanel === "chat" || openPanel === "chat-preview";
   const toolsOpen = openPanel === "tools-preview" || openPanel === "tools";
@@ -210,6 +251,9 @@ export function DesktopAvatar() {
   const panel = useRef<HTMLDivElement>(null);
   const ready=conversation.ready && clock-lastSnapshot.current < 10_000;
   const speaking=ready && conversation.voice_state === "speaking";
+  const expression = ready ? irisExpression(
+    conversation.voice_state, conversation.loading, conversation.microphone_active, conversation.sound_muted,
+  ) : "neutral";
   const subtitleCue=ready && subtitle.session === conversation.session_id ? subtitle.text : "";
   useEffect(() => {
     if (speaking) setSubtitle({session:conversation.session_id,text:conversation.cue});
@@ -223,16 +267,59 @@ export function DesktopAvatar() {
   },[speaking,conversation.session_id]);
   const busy=conversation.loading || conversation.document_busy || sending;
   const rect=geometry ? localAvatarRect(geometry) : {x:0,y:0,width:0,height:0};
-  const work: DesktopRect=geometry ? {x:0,y:0,width:geometry.monitor.area.width/geometry.monitor.scale,
-    height:geometry.monitor.area.height/geometry.monitor.scale} : {x:0,y:0,width:innerWidth,height:innerHeight};
-  const controls=desktopAvatarControls(rect,work);
-  const position=placePanel(rect, (displayChat ? 276 : 296)+(controls.size-44)*5, panelHeight, work);
-  const startTransform=(kind: "move" | "resize") => {
+  const work: DesktopRect=geometry ? localAvatarWorkArea(geometry) : {x:0,y:0,width:innerWidth,height:innerHeight};
+  const physics = geometry?.physics;
+  const visualRect = physics ? { ...rect, y: rect.y + physics.ground_offset / physics.scale } : rect;
+  const controls=desktopAvatarControls(visualRect,work);
+  const position=placePanel(visualRect, (displayChat ? 276 : 296)+(controls.size-44)*5, panelHeight, work);
+  const poseState = useIrisDesktopPose({
+    enabled: !unity && geometry?.desktop_mode === "full_body" && Boolean(overlay?.visible),
+    physics: geometry?.physics,
+    desktopMode: geometry?.desktop_mode ?? "full_body",
+    rect,
+    work,
+    transforming: geometry?.transforming ?? false,
+    hover,
+    openPanel,
+    speaking,
+    loading: conversation.loading,
+    microphoneActive: conversation.microphone_active,
+    cursorX,
+  });
+  const physicsPose = geometry?.physics?.pose;
+  const interacting = visible || busy || speaking || conversation.microphone_active ||
+    conversation.microphone_starting ||
+    ["recording", "transcribing", "thinking", "speaking", "stopping"].includes(conversation.voice_state);
+  const idleRest = renderVisible && overlay?.visible && poseState.debugPose === "auto" && !interacting &&
+    (physicsPose === "standing" || physicsPose === "sitting");
+  useEffect(() => {
+    if (!idleRest) return;
+    const sitting = physicsPose === "sitting";
+    const timer = setTimeout(() => {
+      void invoke("desktop_avatar_rest", { action: sitting ? "lie" : "sit" }).catch(() => {});
+    }, sitting ? 25_000 : 75_000 + Math.random() * 65_000);
+    return () => clearTimeout(timer);
+  }, [idleRest, physicsPose, rect.x, rect.y]);
+  useEffect(() => {
+    if (physicsPose === "lying" && interacting) {
+      void invoke("desktop_avatar_rest", { action: "stand" }).catch(() => {});
+    }
+  }, [physicsPose, interacting]);
+
+  const startTransform=(kind: "move" | "resize", pointer?: {clientX: number; clientY: number}) => {
     if(overlay?.locked) return;
     clearTimeout(panelTimer.current);
     setVoiceEditor(null);
     setOpenPanel(current => current === "chat" ? current : null);
-    void invoke("begin_desktop_avatar_transform",{kind}).catch(() => setError("Не удалось изменить размещение Iris."));
+    const grip = pointer && physics ? [
+      (pointer.clientX - visualRect.x - visualRect.width / 2) * physics.scale,
+      (pointer.clientY - visualRect.y - visualRect.height / 2) * physics.scale,
+    ] : null;
+    void invoke("begin_desktop_avatar_transform", {
+      kind, grip, gripAngle: poseState.debugPose === "auto" ? physics?.angle : undefined,
+      facingLeft: poseState.facing === "left",
+    })
+      .catch(() => setError("Не удалось изменить размещение Iris."));
   };
   useLayoutEffect(() => {
     const element = panel.current;
@@ -268,7 +355,7 @@ export function DesktopAvatar() {
     update(); const observer=new ResizeObserver(update);
     document.querySelectorAll<HTMLElement>("[data-avatar-interactive]").forEach(element => observer.observe(element));
     return () => { stopped=true; observer.disconnect(); };
-  },[geometry,visible,presence.present,popover.present,openPanel,panelHeight,position.x,position.y,position.width,error,ready,conversation.error]);
+  },[rect.x,rect.y,rect.width,rect.height,visible,presence.present,popover.present,openPanel,panelHeight,position.x,position.y,position.width,error,ready,conversation.error]);
   useEffect(() => {
     if(captionElement.current && subtitleCue) {
       const motion=animate(captionElement.current,{opacity:[0.55,1],duration:prefersReducedMotion()?80:150,ease:"outQuad"});
@@ -324,10 +411,10 @@ export function DesktopAvatar() {
   if(overlay?.subtitle_position==="below") caption.y=rect.y+rect.height+12;
   if(overlay?.subtitle_position==="left") {caption.x=rect.x-captionWidth-12; caption.y=rect.y+rect.height*0.3;}
   if(overlay?.subtitle_position==="right") {caption.x=rect.x+rect.width+12; caption.y=rect.y+rect.height*0.3;}
-  if(caption.y+caption.height>work.height-12) caption.y=rect.y-76;
-  if(caption.y<12) {caption.y=12; caption.x=rect.x-captionWidth-12;}
-  caption.x=Math.max(12,Math.min(caption.x,work.width-captionWidth-12));
-  caption.y=Math.max(12,Math.min(caption.y,work.height-caption.height-12));
+  if(caption.y+caption.height>work.y+work.height-12) caption.y=rect.y-76;
+  if(caption.y<work.y+12) {caption.y=work.y+12; caption.x=rect.x-captionWidth-12;}
+  caption.x=Math.max(work.x+12,Math.min(caption.x,work.x+work.width-captionWidth-12));
+  caption.y=Math.max(work.y+12,Math.min(caption.y,work.y+work.height-caption.height-12));
   const style=(r:DesktopRect) => ({left:r.x,top:r.y,width:r.width});
   const previewPanel = (kind: PanelKind) => {
     clearTimeout(panelTimer.current);
@@ -353,15 +440,26 @@ export function DesktopAvatar() {
   if(!geometry || !overlay) return null;
   return <main className="desktop-avatar-surface" aria-label="Iris на рабочем столе"
     style={{"--avatar-control-size": `${controls.size}px`, "--avatar-control-gap": `${controls.gap}px`} as CSSProperties}
+    onPointerMove={event => setCursorX(event.clientX)}
     onKeyDown={event => {
     if(event.key==="Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing && (textOpen || toolsOpen)) {event.preventDefault();closePanel();}
   }} onFocusCapture={event => setFocused((event.target as HTMLElement).matches(":focus-visible") || Boolean(panel.current?.contains(event.target as Node)))} onBlurCapture={event => {
     if(!event.currentTarget.contains(event.relatedTarget as Node)) setFocused(false);
   }}>
-    <div data-avatar-interactive={overlay.locked?undefined:true} className={`desktop-avatar-hit${overlay.locked?" is-locked":""}`}
-      style={{...style(rect),height:rect.height}}
-      onPointerDown={event => {if(event.button===0) startTransform("move");}} aria-label="Переместить Iris" />
-    {visible && !overlay.locked && <button data-avatar-interactive type="button" className="desktop-avatar-resize"
+    {!unity && <IrisSprite visible={renderVisible && overlay.visible} chest={geometry.desktop_mode === "waist"}
+      pose={geometry.desktop_mode === "waist" ? "idle" : poseState.pose} facing={poseState.facing}
+      grounded={poseState.debugPose === "auto" && (
+        physicsPose === "standing" || (physicsPose === "settling" && poseState.autoPose === "idle") ||
+        ((physicsPose === "sitting" || physicsPose === "lying") && (physics?.ground_offset ? "window" : true)))}
+      angle={poseState.debugPose === "auto" ? physics?.angle : undefined} pixelSnap
+      expression={expression} mouth={conversation.mouth} style={style(rect)} />}
+    <div data-avatar-interactive={overlay.locked || geometry.physics ? undefined : true} className={`desktop-avatar-hit${overlay.locked?" is-locked":""}`}
+      style={{...style(visualRect),
+        top: visualRect.y + (physicsPose === "lying" ? visualRect.height / 2 : 0),
+        height: physicsPose === "lying" ? visualRect.height / 2 : visualRect.height,
+        transform: physics?.angle ? `rotate(${physics.angle}rad)` : undefined}}
+      onPointerDown={event => {if(event.button===0) startTransform("move", event);}} aria-label="Переместить Iris" />
+    {unity && visible && !overlay.locked && <button data-avatar-interactive type="button" className="desktop-avatar-resize"
       style={{left:rect.x+rect.width-16,top:rect.y+4}} aria-label="Изменить размер Iris"
       onPointerDown={event => {event.preventDefault(); if(event.button===0) startTransform("resize");}}><IconInterfaceArrowUpRight size={18} aria-hidden="true"/></button>}
     {captions && <div ref={captionElement} className="desktop-avatar-captions desktop-avatar-glass" style={style(caption)} role="region" aria-label="Субтитры Iris" data-i18n-skip>
@@ -431,15 +529,68 @@ export function DesktopAvatar() {
             <MaterialButton materialKey="desktop.send" type="submit" disabled={!ready || busy || fileBusy || !draft.trim()} aria-label="Отправить сообщение"><IconInterfaceArrowUp size={18}/></MaterialButton>
           </form>
           <div hidden={displayChat} className="desktop-tools">
-            {editor?.enabled &&
-              <QuickTextActions key={editor.revision} skill={editor} voiceSession={voiceEditor} />}
+            {editor && <QuickTextActions skill={editor} voiceSession={voiceEditor} />}
             <DocumentAttachment variant="desktop" sessionId={conversation.session_id} disabled={!ready || conversation.loading} onBusyChange={onFileBusy} onInteractionChange={onPickerInteraction}/>
+            {!unity && geometry.desktop_mode === "full_body" && (
+              <Disclosure materialKey="desktop.pose-debug" label="Позы 2D (отладка)" className="desktop-pose-debug">
+                <div className="desktop-pose-debug-body">
+                  <div className="desktop-pose-debug-row" role="group" aria-label="Выбор позы 2D">
+                    {([
+                      ["auto", "Авто"],
+                      ["idle", "Стойка"],
+                      ["hold", "Удержание"],
+                      ["flight", "Полёт"],
+                      ["landing", "Посадка"],
+                      ["sit", "Сидит"],
+                      ["lie", "Лежит"],
+                    ] as Array<[IrisPose | "auto", string]>).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`desktop-pose-chip${poseState.debugPose === value ? " is-active" : ""}`}
+                        aria-pressed={poseState.debugPose === value}
+                        onClick={() => poseState.setDebugPose(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="desktop-pose-debug-row" role="group" aria-label="Направление и превью">
+                    {([
+                      ["auto", "Взгляд: авто"],
+                      ["left", "Влево"],
+                      ["right", "Вправо"],
+                    ] as Array<[IrisFacing | "auto", string]>).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        className={`desktop-pose-chip${poseState.debugFacing === value ? " is-active" : ""}`}
+                        aria-pressed={poseState.debugFacing === value}
+                        onClick={() => poseState.setDebugFacing(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      className="desktop-pose-chip"
+                      onClick={() => poseState.playLandingPreview()}
+                    >
+                      Полёт → посадка (превью)
+                    </button>
+                  </div>
+                  <p className="desktop-pose-debug-note">
+                    Для посадки дотащите Ирис до опоры и потяните курсор ещё немного вниз.
+                  </p>
+                </div>
+              </Disclosure>
+            )}
           </div>
         </div>
         <ConfirmationRim cardRef={popover.ref} seed={buttonSeed("desktop.panel")} active={textOpen || toolsOpen} />
       </div>
     </div>
-    {visible && (!ready || error || conversation.error) && <div data-avatar-interactive className="desktop-avatar-error desktop-avatar-glass" style={{...style(position),top:(textOpen || toolsOpen)?Math.min(position.y+panelHeight+8,work.height-80):position.y}} role="status">{error || conversation.error || "Подключаюсь к Iris…"}
+    {visible && (!ready || error || conversation.error) && <div data-avatar-interactive className="desktop-avatar-error desktop-avatar-glass" style={{...style(position),top:(textOpen || toolsOpen)?Math.min(position.y+panelHeight+8,work.y+work.height-80):position.y}} role="status">{error || conversation.error || "Подключаюсь к Iris…"}
         {error && <button type="button" aria-label="Закрыть сообщение" onClick={()=>setError("")}><IconInterfaceCross size={12}/></button>}</div>}
   </main>;
 }
