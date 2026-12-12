@@ -15,12 +15,12 @@
     {
       "id": "readme-graphics",
       "component": "README posters, mascots, footer portraits and interface screenshots",
-      "status": "redistribution_scope_pending",
+      "status": "owner_authorship_confirmed",
       "delivery": "Documentation media in Git for README.md and README.en.md.",
-      "license": "Publication and adaptation terms pending for the identified artwork.",
+      "license": "Owner-authored README artwork. Third-party assets visible in screenshots retain their own terms.",
       "source": "Docs/media/readme/README.md",
-      "evidence": "The documentation identifies the project landing page as the source of the posters and mascots, describes screenshots including the previous 3D app, and records the footer credits bad1and, Gogowski and Claude.",
-      "required": "Record publication and adaptation terms for the posters, mascots and portraits. Confirm that the avatar permission covers publication of the README screenshots showing the 3D avatar."
+      "evidence": "On 2026-12-12 the Iris owner confirmed authorship of the README graphics. The documentation identifies the project landing page as the source of the posters and mascots, describes screenshots including the previous 3D app, and records the footer credits bad1and, Gogowski and Claude.",
+      "required": "Confirm that the avatar permission covers publication of the README screenshots showing the 3D avatar."
     },
     {
       "id": "geologica",
@@ -193,7 +193,7 @@
         "models/text_encoder.onnx",
         "models/vocoder.onnx"
       ],
-      "owner_reported_confirmation": "On 2026-12-12 the Iris owner reported that the TeraTTSv2 developer confirmed the ru_f1 reference (styles/ru_f1/style_dp.npy and styles/ru_f1/style_ttl.npy). The original wording and recording provenance were unavailable for inspection.",
+      "owner_reported_confirmation": "On 2026-12-12 the Iris owner reported that the TeraTTSv2 developer granted permission to use TeraTTSv2 in Iris and confirmed the ru_f1 reference (styles/ru_f1/style_dp.npy and styles/ru_f1/style_ttl.npy). The original wording and recording provenance were unavailable for inspection.",
       "license_scope_pending": [
         "TeraTTSv2 inference code and data: configuration_teratts.py, modeling_teratts.py, teratts.py, config.json and unicode_indexer.json. Public file identity is confirmed. Open RAIL-M defines Complementary Material, but the TeraSpace model license does not identify these exact files as licensed source or complementary material. The separate RUAccent MIT notice and source header identify teratts_ruaccent.py as the local RUAccent adaptation.",
         "Voice style arrays under styles/ other than the owner-reported ru_f1 confirmation. The ru_f1 arrays match the catalog and the public revisions, including the clean-25s style_flacs replacement commit f2fe7cdb1fe0422ba3e45cab9826d299421c16ea. The model card credits a training dataset without linking it to those arrays.",
