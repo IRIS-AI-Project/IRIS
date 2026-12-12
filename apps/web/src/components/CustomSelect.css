@@ -1,0 +1,256 @@
+/* Custom Select Styles */
+.custom-select-container {
+  position: relative;
+  width: 100%;
+  font: inherit;
+}
+
+.custom-select-container.open { z-index: 1000; }
+.custom-select-trigger { position: relative; z-index: 2; }
+
+/* One shell surrounds the header and list; the header's hit area stays put. */
+#root .custom-select-container.open > .custom-select-trigger {
+  --field-surface: linear-gradient(transparent, transparent) !important;
+  --field-edge: linear-gradient(transparent, transparent) !important;
+  --field-depth: 0 0 0 transparent !important;
+  --rim-halo: 0 0 0 transparent !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+  outline: none;
+}
+.custom-select-popup {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 1;
+  isolation: isolate;
+  height: 0;
+  --select-shell-top: calc(1px - var(--select-header-height, 38px));
+  --select-shell-bottom: -1px;
+}
+.custom-select-popup.placement-bottom { top: calc(100% - 1px); }
+.custom-select-popup.placement-top {
+  bottom: calc(100% - 1px);
+  --select-shell-top: -1px;
+  --select-shell-bottom: calc(1px - var(--select-header-height, 38px));
+}
+.custom-select-popup::before {
+  content: "";
+  position: absolute;
+  inset: var(--select-shell-top) 0 var(--select-shell-bottom);
+  border-radius: var(--select-shell-radius, var(--radius-control));
+  corner-shape: var(--corner-shape);
+  pointer-events: none;
+}
+.custom-select-popup::before {
+  z-index: -1;
+  background: var(--surface-select-menu);
+  box-shadow: var(--depth-select-menu);
+}
+
+/* Clip the growing list without clipping the stationary shell under the field. */
+.custom-select-reveal {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--select-shell-radius, var(--radius-control));
+  corner-shape: var(--corner-shape);
+}
+.placement-bottom .custom-select-reveal { border-top-left-radius: 0; border-top-right-radius: 0; }
+.placement-top .custom-select-reveal { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.custom-select-reveal > .custom-select-dropdown { border-radius: 0 !important; }
+
+/* Preserve the field geometry; depth comes from the shared graphite material. */
+.custom-select-trigger {
+  --field-surface: var(--surface-select-field);
+  /* Use one continuous face; move the old border space into padding. */
+  --field-border-width: 0px;
+  --field-padding: calc(6px + var(--rim-width)) calc(10px + var(--rim-width));
+  --field-edge: linear-gradient(transparent, transparent) !important;
+  --rim-halo: 0 0 0 transparent !important;
+  --field-depth: var(--depth-select-field);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius-control, 24px);
+  corner-shape: squircle;
+  background: var(--surface-select-field);
+  box-shadow: var(--depth-select-field);
+  color: var(--color-text, #f0f0f0);
+  cursor: pointer;
+  text-align: left;
+  gap: 10px;
+  font: inherit;
+  font-size: 13.5px;
+  transition: none;
+  transform: none;
+  box-sizing: border-box;
+}
+
+/* Keep the joined header stationary instead of inheriting the global button press. */
+.custom-select-container > .custom-select-trigger:active:not(:disabled) {
+  transform: none;
+}
+
+.custom-select-trigger:focus-visible {
+  outline: none;
+}
+
+.custom-select-container.disabled .custom-select-trigger {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.custom-select-prefix {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  color: var(--color-text-soft, #a0a0a0);
+}
+
+.custom-select-value {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-select-icon {
+  color: var(--color-text-soft, #a0a0a0);
+  flex-shrink: 0;
+  transition: none;
+}
+
+/* Only the inner list scrolls; the shell stays continuous around the header. */
+.custom-select-dropdown {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  width: 100%;
+  max-height: var(--select-menu-max-height, 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: transparent;
+  border: none !important;
+  border-radius: var(--select-shell-radius, var(--radius-control));
+  corner-shape: squircle;
+  box-shadow: none;
+  animation: none;
+  padding: 7px 5px 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  box-sizing: border-box;
+}
+
+.placement-bottom .custom-select-dropdown { border-top-left-radius: 0; border-top-right-radius: 0; }
+.placement-top .custom-select-dropdown { top: auto; bottom: 0; padding: 5px 5px 7px; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+
+
+
+
+
+/* Slim Styled Scrollbar */
+.custom-select-dropdown::-webkit-scrollbar {
+  width: 5px;
+}
+.custom-select-dropdown::-webkit-scrollbar-track {
+  background: transparent;
+}
+.custom-select-dropdown::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 4px;
+}
+.custom-select-dropdown::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+/* Selection has a dark inset bevel; hover gently reveals the menu surface. */
+.custom-select-option.dp-lens {
+  position: relative;
+  --dp-tone: var(--color-graphite-upper);
+  --dp-intensity: .55;
+  --dp-effect-scale: .55;
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  cursor: pointer;
+  color: var(--color-text);
+  border-radius: var(--radius-control-sm);
+  corner-shape: squircle;
+  transition: none;
+  flex-shrink: 0;
+  font-size: 13.5px;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.custom-select-option-label {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.custom-select-option:hover:not(.disabled),
+.custom-select-option.highlighted:not(.disabled) {
+  background: transparent;
+  color: var(--color-text, #ffffff);
+}
+
+.custom-select-option.selected {
+  background: var(--surface-select-selected);
+  box-shadow: var(--depth-select-selected);
+  color: var(--color-accent-ink);
+  font-weight: 500;
+}
+
+.custom-select-option.dp-lens.selected { --dp-tone: var(--color-accent); }
+
+.custom-select-option.selected.highlighted:not(.disabled),
+.custom-select-option.selected:hover:not(.disabled) {
+  background: var(--surface-select-selected);
+  color: var(--color-accent-ink);
+}
+
+.custom-select-option.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Shared button layers are dimmed for compact rows in a near-black menu. */
+.custom-select-option > .dp-hover-surface { opacity: 0; pointer-events: none; }
+.custom-select-option.selected > .dp-hover-surface { opacity: 1; }
+.custom-select-option.highlighted:not(.disabled) > .dp-hover-surface { opacity: 1; }
+.custom-select-option .dp-depth { box-shadow: 0 2px 3px rgb(0 0 0 / .2); }
+.custom-select-option .dp-bloom { opacity: .07; }
+.custom-select-option > .dp-rim { display: none; }
+.custom-select-option.disabled > .dp-hover-surface { display: none; }
+.custom-select-option .dp-hover-light { opacity: 0; }
+.custom-select-option .dp-hover-surface, .custom-select-option .dp-material,
+.custom-select-option .dp-depth, .custom-select-option .dp-inner-top,
+.custom-select-option .dp-inner-bottom, .custom-select-option .dp-inner-edge,
+.custom-select-option .dp-bevel, .custom-select-option .dp-noise,
+.custom-select-option .dp-hover-light, .custom-select-option .dp-hover-spot,
+.custom-select-option .dp-bloom { margin: 0; padding: 0; }
+
+@media (forced-colors: active) {
+  .custom-select-dropdown { border: 1px solid CanvasText !important; }
+  .custom-select-container > .custom-select-trigger:focus-visible { outline: var(--rim-width) solid Highlight !important; outline-offset: 2px; }
+  .custom-select-popup::before { background: Canvas; border: 1px solid CanvasText; }
+  .custom-select-option > .dp-hover-surface { display: none; }
+  .custom-select-option.highlighted { outline: 1px solid Highlight; outline-offset: -1px; }
+  .custom-select-option.selected { outline: 1px solid Highlight; outline-offset: -1px; }
+}
+

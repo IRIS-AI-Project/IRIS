@@ -1,24 +1,5 @@
-from pydantic import BaseModel
-
-
-class VoiceProviderStats(BaseModel):
-    provider: str
-    model: str | None = None
-    language: str | None = None
-    voice: str | None = None
-    duration_ms: int
-
-
-class VoiceChatResponse(BaseModel):
-    voice_request_id: str
-    transcript: str
-    reply: str
-    emotion: str = "neutral"
-    intent: str = "casual_chat"
-    reply_audio_url: str | None = None
-    tts_status: str = "queued"
-    stt: VoiceProviderStats
-    tts: VoiceProviderStats
+from pydantic import BaseModel, Field
+from apps.backend.app.schemas.chat import EditorHandoff
 
 
 class VoiceTTSStatusResponse(BaseModel):
@@ -33,3 +14,23 @@ class VoiceTTSStatusResponse(BaseModel):
     error_type: str | None = None
     recoverable: bool | None = None
     fallback: str | None = None
+
+
+class VoiceLiveResponse(EditorHandoff):
+    session_id: str
+    utterance_id: str
+    voice_request_id: str
+    transcript: str
+    raw_transcript: str | None = None
+    corrections: list[dict[str, object]] = Field(default_factory=list)
+    message_id: str | None = None
+    turn_id: str | None = None
+    status: str = "streaming"
+    assistant_message_id: str | None = None
+    reply: str | None = None
+    replayed: bool = False
+
+
+class VoiceInterruptRequest(BaseModel):
+    session_id: str = Field(default="default", min_length=1, max_length=200)
+    utterance_id: str | None = Field(default=None, max_length=200)

@@ -1,0 +1,18 @@
+{
+  "name": "neuroasist-desktop",
+  "version": "0.9.1",
+  "private": true,
+  "engines": {
+    "node": "24.x",
+    "npm": "11.x"
+  },
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:avatar": "powershell -ExecutionPolicy Bypass -File ../avatar-unity/scripts/build-windows.ps1",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.11.4"
+  }
+}

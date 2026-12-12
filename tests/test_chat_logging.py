@@ -26,6 +26,36 @@ class UnexpectedFailingProvider:
         raise RuntimeError("surprise failure")
 
 
+class SuccessfulLLMProvider:
+    def __init__(self, settings, model=None):
+        self.model = model
+
+    async def generate(self, messages):
+        from apps.backend.app.llm.base import LLMResponse
+        return LLMResponse(content='{"reply":"Готово","emotion":"neutral","intent":"casual_chat"}', model="test")
+
+
+class TTSRecorder:
+    def bind_runtime(self, voice_service, settings) -> None:
+        self.voice_service = voice_service
+        self.settings = settings
+
+    def enqueue(self, **kwargs) -> str:
+        self.kwargs = kwargs
+        return "text-tts-job"
+
+
+class LiveManagerRecorder:
+    def __init__(self) -> None:
+        self.kwargs = None
+
+    def connected(self, _session_id: str) -> bool:
+        return True
+
+    async def start(self, **kwargs) -> None:
+        self.kwargs = kwargs
+
+
 @pytest.fixture
 def client() -> TestClient:
     with TestClient(app) as test_client:
@@ -71,3 +101,50 @@ def test_chat_logs_unexpected_error_and_returns_safe_500(
     assert "Unexpected /chat failure" in caplog.text
     assert "message_length=49" in caplog.text
     assert secret_user_text not in caplog.text
+
+
+@pytest.mark.parametrize("voice_ready", [False, True])
+def test_text_chat_only_queues_tts_when_voice_is_ready(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    voice_ready: bool,
+) -> None:
+    recorder = TTSRecorder()
+    monkeypatch.setattr(chat_route, "DeepSeekProvider", SuccessfulLLMProvider)
+    monkeypatch.setattr(app.state, "speech_orchestrator", recorder)
+    monkeypatch.setattr(app.state, "voice_reply_ready", lambda _voice: voice_ready)
+    monkeypatch.setattr(app.state, "settings", app.state.settings.model_copy(update={"voice_tts_enabled": True, "avatar_enabled": False}))
+
+    response = client.post("/chat", json={"session_id": "text-tts", "message": "Привет"})
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == "Готово"
+    if voice_ready:
+        assert response.json()["tts_status"] == "queued"
+        assert response.json()["voice_request_id"] == "text-tts-job"
+        assert recorder.kwargs["reply"] == "Готово"
+    else:
+        assert response.json()["tts_status"] is None
+        assert response.json()["voice_request_id"] is None
+        assert not hasattr(recorder, "kwargs")
+
+
+@pytest.mark.parametrize("voice_ready", [False, True])
+def test_live_text_chat_streams_with_or_without_tts(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    voice_ready: bool,
+) -> None:
+    manager = LiveManagerRecorder()
+    monkeypatch.setattr(app.state, "voice_session_manager", manager)
+    monkeypatch.setattr(app.state, "voice_reply_ready", lambda _voice: voice_ready)
+    monkeypatch.setattr(app.state, "settings", app.state.settings.model_copy(update={"voice_tts_enabled": True}))
+
+    response = client.post("/chat/live", json={"session_id": "typed-live", "message": "Привет текстом"})
+
+    assert response.status_code == 200
+    assert response.json()["transcript"] == "Привет текстом"
+    assert manager.kwargs is not None
+    assert manager.kwargs["transcript"] == "Привет текстом"
+    assert manager.kwargs["input_mode"] == "text"
+    assert manager.kwargs["speak"] is voice_ready

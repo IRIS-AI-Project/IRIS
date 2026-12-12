@@ -7,12 +7,8 @@ on:
         description: Reviewed 40-character application source commit
         required: true
         type: string
-      avatar_run_id:
-        description: Successful run ID in Gogowski/NeuroAsist-avatar-private
-        required: true
-        type: string
-      avatar_sha256:
-        description: Independently reviewed SHA-256 of iris-avatar-windows.zip
+      pyav_wheel_url:
+        description: HTTPS download URL for the Windows x64 PyAV wheel pinned in the selected commit
         required: true
         type: string
 
@@ -25,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    # Public runner receives only the compiled, hash-pinned Unity Player.
+    # The public 2D profile builds from sprites and does not receive Unity files.
     # Foundation stage produces an application directory, not an installer.
     runs-on: windows-latest
     environment:
@@ -43,6 +39,14 @@ jobs:
           ref: ${{ inputs.public_commit }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Confirm the checked-out source revision
+        shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ inputs.public_commit }}
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve checked-out source revision.' }
+          if ($head -cne $env:SOURCE_COMMIT) { throw 'Checked-out source revision does not match the requested commit.' }
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version-file: .python-version
@@ -50,44 +54,42 @@ jobs:
         with:
           node-version-file: .nvmrc
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - name: Verify source boundary, metadata and artifact access
+      - name: Verify source boundary and metadata
         shell: pwsh
-        env:
-          AVATAR_RUN_ID: ${{ inputs.avatar_run_id }}
-          AVATAR_SHA256: ${{ inputs.avatar_sha256 }}
-          AVATAR_ACCESS: ${{ secrets.IRIS_AVATAR_ARTIFACT_READ_TOKEN }}
         run: |
-          if ($env:AVATAR_RUN_ID -notmatch '^[0-9]+$' -or $env:AVATAR_SHA256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid artifact run ID or SHA-256.' }
-          if (-not $env:AVATAR_ACCESS) { throw 'Configure IRIS_AVATAR_ARTIFACT_READ_TOKEN: private repository Actions read only.' }
           python scripts/avatar_assets.py check-public
           if ($LASTEXITCODE -ne 0) { throw 'Private inputs are tracked in public sources.' }
           python scripts/check_docs.py
           if ($LASTEXITCODE -ne 0) { throw 'Documentation checks failed.' }
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          repository: Gogowski/NeuroAsist-avatar-private
-          run-id: ${{ inputs.avatar_run_id }}
-          name: iris-avatar-windows
-          github-token: ${{ secrets.IRIS_AVATAR_ARTIFACT_READ_TOKEN }}
-          path: build/private-avatar-delivery
       - name: Create isolated build environment
         shell: pwsh
         run: |
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
-      - name: Build application without installer
+      - name: Download the pinned PyAV wheel
         shell: pwsh
         env:
-          AVATAR_SHA256: ${{ inputs.avatar_sha256 }}
+          PYAV_WHEEL_URL: ${{ inputs.pyav_wheel_url }}
+        run: |
+          $url = [uri]::new($env:PYAV_WHEEL_URL)
+          if ($url.Scheme -ne 'https' -or $url.UserInfo) { throw 'Supply an HTTPS wheel URL without credentials.' }
+          $lock = Get-Content -Raw third-party/ffmpeg/windows-x64-wheel.json | ConvertFrom-Json
+          $directory = New-Item -ItemType Directory -Force build/release-wheels
+          $wheel = Join-Path $directory.FullName $lock.filename
+          Invoke-WebRequest -Uri $url -OutFile $wheel -TimeoutSec 120
+          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $lock.sha256) { throw 'PyAV wheel checksum mismatch.' }
+      - name: Build application without installer
+        shell: pwsh
         run: |
           & ./scripts/build-preinstaller-app.ps1 -RequireCleanWorktree `
-            -AvatarPackage "$env:GITHUB_WORKSPACE/build/private-avatar-delivery/iris-avatar-windows.zip" `
-            -AvatarPackageSha256 $env:AVATAR_SHA256 -ArtifactDirectory artifacts
+            -AvatarProfile 2D -ArtifactDirectory artifacts
           if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
       - name: Upload release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: iris-${{ github.ref_name }}-windows-application
-          path: artifacts/
+          path: |
+            artifacts/iris-*-app/**
+            artifacts/iris-*-app-manifest.json
           if-no-files-found: error
           retention-days: 30

@@ -9,13 +9,17 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+artifacts/
 node_modules/
 develop-eggs/
 dist/
+apps/desktop/src-tauri/binaries/
 downloads/
 eggs/
 .eggs/
 lib/
+!apps/web/src/lib/
+!apps/web/src/lib/**
 lib64/
 parts/
 sdist/
@@ -46,6 +50,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+/output/
 *.cover
 *.py,cover
 .hypothesis/
@@ -65,6 +70,19 @@ db.sqlite3-journal
 *.sqlite3-journal
 data/
 logs/
+!tests/fixtures/
+!tests/fixtures/*.sqlite3
+
+# Local recordings and generated media must never enter the repository.
+*.db
+*.db-journal
+*.wav
+*.pcm
+*.mp3
+*.flac
+*.ogg
+!tests/fixtures/live_audio/
+!tests/fixtures/live_audio/*.wav
 
 # Flask stuff:
 instance/
@@ -178,9 +196,58 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
-# Cursor  
-#  Cursor is an AI-powered code editor.`.cursorignore` specifies files/directories to 
-#  exclude from AI features like autocomplete and code analysis. Recommended for sensitive data
-#  refer to https://docs.cursor.com/context/ignore-files
-.cursorignore
-.cursorindexingignore
+# Unity generated files (Unity source/assets remain tracked when colocated)
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+!apps/avatar-unity/Builds/
+!apps/avatar-unity/Builds/NeuroAsistAvatar/
+apps/avatar-unity/Builds/NeuroAsistAvatar/*
+!apps/avatar-unity/Builds/NeuroAsistAvatar/.gitkeep
+[Ll]ogs/
+UserSettings/
+MemoryCaptures/
+data/diagnostics/stt-audio/
+data/stt-private-corpus/
+data/stt-*.json
+
+# Repository-local tools, exports, and experiment scratch space
+/Audio/
+/from iris/
+/lottie-player/
+/lottie-skottie/
+/tests/**/output/
+/apps/web/public/upload*.png
+
+# Unity IDE-generated project files
+# Temporary bootstrap scenes created by Unity Test Runner
+apps/avatar-unity/Assets/InitTestScene*.unity
+apps/avatar-unity/Assets/InitTestScene*.unity.meta
+apps/avatar-unity/*.csproj
+apps/avatar-unity/*.sln
+apps/avatar-unity/.vsconfig
+
+# Promotional materials and renders
+promo/
+/promo-materials/
+
+from iris/
+output/
+
+# Local source materials; production brand assets live in apps/web/public/brand.
+/Для мусора (не удалять)/
+
+# Private avatar inputs are imported only on the trusted Unity build machine.
+# Keep the UniVRM package directories and IRIS.vrm.meta (stable scene GUID).
+/apps/avatar-unity/Assets/*.vrm
+/apps/avatar-unity/Assets/**/*.vrm
+/apps/avatar-unity/Assets/*.glb
+/apps/avatar-unity/Assets/*.gltf
+/apps/avatar-unity/Assets/NeuroAsistAvatar/Animations/
+/apps/avatar-unity/Assets/NeuroAsistAvatar/Animations.meta
+/apps/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated/
+/apps/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated.meta
+/apps/web/public/avatar/*.vrm
+/apps/web/public/avatar/animations/

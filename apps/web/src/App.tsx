@@ -1,46 +1,109 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { SettingsSection, SettingsNavigationRequest } from "./settings/registry";
+import { MaterialButton } from "./components/MaterialButton";
+import { CorpusSurface } from "./components/CorpusSurface";
+import { DOCUMENT_CHANGED } from "./desktop-avatar-bridge";
+import { REMINDERS_CHANGED } from "./reminder-events";
+import { IconInterfaceHome2, IconMailChatBubbleTextSquare, IconInterfaceTimeStopWatchCircle, IconComputerRobotCyborg1, IconInterfacePageControllerSettings, IconProgrammingModulePuzzle2, IconInterfaceCursorArrow2 } from "./CustomIcons";
+import { lazy, memo, startTransition, Suspense, use, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
+import { FigmaSettingsIcon } from "./FigmaIcons";
+import { getAvatarStatus, getAvatarOverlay, getEvents, getConversationSession, getModels, getSettings, getStatus, getReadiness, isDesktopManaged, resetConversationSession, WS_EVENTS_URL, type ConversationBoundaryReason } from "./api";
+import { getSkills, type BuiltinPluginStatus } from "./skills/api";
+import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, ManagedModel, PublicSettings, ReadinessResponse, StatusResponse, TimelineJournalItem, InterfaceLocale } from "./types";
+import { LoadingRing } from "./components/LoadingRing";
+import { WorkspaceView } from "./components/WorkspaceView";
+import { OverviewPage } from "./overview";
+import { acknowledgeChangelog, CHANGELOG_NOTICE_ID, watchChangelogNotice } from "./changelog/notice";
+import { useShortcutCommands } from "./shortcuts";
+import type { SearchFocus } from "./search-navigation";
+import { ReminderDelivery } from "./components/ReminderDelivery";
+import { configureAvatarPlacement, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, isUnityAvatarBuild, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { StartupScreen } from "./components/StartupScreen";
+import { getStartupProgress, getStartupStage } from "./startup";
+import { useIndicatorAnimations } from "./animations/indicators";
+import { WindowChrome } from "./components/WindowChrome";
+import { AppDialog } from "./components/AppDialog";
+import { RetrievalNotifications } from "./retrievalNotifications";
+import { NotificationHost } from "./components/NotificationHost";
+import { notify, notifyBackendEvent } from "./notifications";
+import { useVoicePreparation } from "./voice-preparation";
+import { useGameModeStatus } from "./game-mode";
+import { initialInterfaceLocale, INTERFACE_LOCALE_CHANGED_EVENT, setInterfaceLocalePreference, useInterfaceLocale } from "./i18n";
+import { animateButtonPress, animateTabSwitch, useInterfaceMotion, useDrawerMotion, usePresence } from "./animations";
 
-import {
-  getEvents,
-  getSettings,
-  getStatus,
-  getVoiceTtsStatus,
-  resolveApiUrl,
-  sendChatMessage,
-  sendVoiceMessage,
-  updateRuntimeSettings,
-  WS_EVENTS_URL,
-} from "./api";
-import type {
-  BackendEvent,
-  ChatMessage,
-  EventLevel,
-  PublicSettings,
-  StatusResponse,
-  VoiceTtsStatusResponse,
-} from "./types";
 
-type Tab = "chat" | "events" | "settings";
-type WsState = "connected" | "disconnected" | "reconnecting";
-type LevelFilter = "all" | EventLevel;
-type VoiceState = "idle" | "recording" | "transcribing" | "thinking";
+const AvatarDevStudioStandalonePage = lazy(() => import("./components/AvatarDevPanel").then(module => ({ default: module.AvatarDevStudioStandalonePage })));
+const Avatar2DPreviewPage = lazy(() => import("./components/Avatar2DPreview").then(module => ({ default: module.Avatar2DPreview })));
+const DesktopAvatarPage = lazy(() => import("./components/DesktopAvatar").then(module => ({ default: module.DesktopAvatar })));
+const TextEditorPage = lazy(() => import("./skills/TextEditorWindow").then(module => ({ default: module.TextEditorWindow })));
 
-const SESSION_ID = "default";
-const RECORDING_MIME_TYPES = [
-  "audio/webm;codecs=opus",
-  "audio/webm",
-  "audio/ogg;codecs=opus",
-  "audio/ogg",
-  "audio/mp4",
-];
-
-function getRecordingMimeType(): string | undefined {
-  if (typeof MediaRecorder === "undefined") {
-    return undefined;
+function workspaceRoute<Props extends object>(load: () => Promise<ComponentType<Props>>) {
+  let page: ComponentType<Props> | undefined;
+  let pending: Promise<ComponentType<Props>> | undefined;
+  const preload = () => {
+    if (page) return undefined;
+    return pending ??= load().then(component => {
+      page = memo(component);
+      return page;
+    });
+  };
+  function Route(props: Props) {
+    const Page = page ?? use(preload()!);
+    return <Page {...props} />;
   }
-  return RECORDING_MIME_TYPES.find((mimeType) => MediaRecorder.isTypeSupported(mimeType));
+  return { Route, preload };
 }
 
+const routes = {
+  chat: workspaceRoute(() => import("./pages/chat").then(module => module.ChatPage)),
+  journal: workspaceRoute<NonNullable<ComponentProps<typeof import("./journal").JournalPage>>>(() => import("./journal").then(module => module.JournalPage)),
+  memory: workspaceRoute(() => import("./memory").then(module => module.MemoryPage)),
+  state: workspaceRoute(() => import("./state").then(module => module.StatePage)),
+  skills: workspaceRoute(() => import("./skills/SkillsPage").then(module => module.SkillsPage)),
+  coding: workspaceRoute(() => import("./coding").then(module => module.CodingAgentPage)),
+  settings: workspaceRoute(() => import("./settings/SettingsPage").then(module => module.SettingsPage)),
+};
+type AppView = "overview" | keyof typeof routes;
+const { chat: { Route: ChatPage }, journal: { Route: JournalPage }, memory: { Route: MemoryPage },
+  state: { Route: StatePage }, skills: { Route: SkillsPage }, coding: { Route: CodingAgentPage },
+  settings: { Route: SettingsPage } } = routes;
+const LazyInstallerPreview = lazy(() => import("./installer/InstallerPreviewApp").then(module => ({ default: module.InstallerPreviewApp })));
+const GlobalSearch = lazy(() => import("./components/GlobalSearch").then(({ GlobalSearch }) => ({ default: GlobalSearch })));
+const ChangelogDialog = lazy(() => import("./components/Changelog").then(({ ChangelogDialog }) => ({ default: ChangelogDialog })));
+const FirstConversationSetup = lazy(() => import("./components/FirstConversationSetup").then(({ FirstConversationSetup }) => ({ default: FirstConversationSetup })));
+
+function preloadView(view: AppView) {
+  if (view !== "overview") return routes[view].preload();
+}
+
+const WORKSPACE_PRELOAD_ORDER = ["journal", "memory", "state", "chat", "skills", "settings"] as const;
+
+function preloadWorkspace() {
+  const views = WORKSPACE_PRELOAD_ORDER.values();
+  let stopped = false;
+  let cancelIdle = () => {};
+  const schedule = () => {
+    if (stopped || document.hidden) return;
+    const { value, done } = views.next();
+    if (done) return;
+    const load = () => {
+      const request = preloadView(value);
+      if (request) void request.then(schedule, schedule);
+      else schedule();
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(load);
+      cancelIdle = () => window.cancelIdleCallback(id);
+    } else {
+      const id = window.setTimeout(load, 60);
+      cancelIdle = () => window.clearTimeout(id);
+    }
+  };
+  const timer = window.setTimeout(schedule, 250);
+  return () => { stopped = true; window.clearTimeout(timer); cancelIdle(); };
+}
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "iris.sidebar.collapsed";
 function dedupeEvents(events: BackendEvent[]): BackendEvent[] {
   const map = new Map<string, BackendEvent>();
   for (const event of events) {
@@ -49,84 +112,755 @@ function dedupeEvents(events: BackendEvent[]): BackendEvent[] {
   return Array.from(map.values()).slice(-300);
 }
 
-function formatTime(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) {
-    return value;
-  }
-  return date.toLocaleTimeString();
+function reuseSnapshot<T>(current: T, next: T): T {
+  return JSON.stringify(current) === JSON.stringify(next) ? current : next;
 }
 
-function boolLabel(value: boolean): string {
-  return value ? "yes" : "no";
+function isQaStudioWindow(): boolean {
+  if (typeof window === "undefined") return false;
+  if ((window as unknown as { __IRIS_VIEW__?: string }).__IRIS_VIEW__ === "qa-studio") {
+    return true;
+  }
+  if (isDesktopApp()) {
+    try {
+      if (getCurrentWindow().label === "qa_studio") {
+        return true;
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  try {
+    if (window.location) {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("view") === "qa-studio" || window.location.hash === "#qa-studio") {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return false;
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<Tab>("chat");
-  const [status, setStatus] = useState<StatusResponse | null>(null);
-  const [settings, setSettings] = useState<PublicSettings | null>(null);
-  const [events, setEvents] = useState<BackendEvent[]>([]);
-  const [wsState, setWsState] = useState<WsState>("disconnected");
-  const [statusError, setStatusError] = useState<string | null>(null);
+  useIndicatorAnimations();
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("view") === "installer" || params.get("installer") === "1") {
+      return (
+        <Suspense fallback={<p role="status">Загрузка установщика…</p>}>
+          <LazyInstallerPreview />
+        </Suspense>
+      );
+    }
+    if (params.get("view") === "avatar-2d-preview") {
+      return (
+        <Suspense fallback={<p role="status">Загрузка превью 2D-аватара…</p>}>
+          <Avatar2DPreviewPage />
+        </Suspense>
+      );
+    }
+  }
+  if ((window as unknown as { __IRIS_VIEW__?: string }).__IRIS_VIEW__ === "desktop-avatar") {
+    return <Suspense fallback={null}><DesktopAvatarPage /></Suspense>;
+  }
+  if ((window as unknown as { __IRIS_VIEW__?: string }).__IRIS_VIEW__ === "text-editor") {
+    return <Suspense fallback={<p role="status">Открываю редактор…</p>}><TextEditorPage /></Suspense>;
+  }
+  if (isQaStudioWindow()) {
+    return <Suspense fallback={<p role="status">Загрузка студии…</p>}><AvatarDevStudioStandalonePage /></Suspense>;
+  }
+  return <MainApp />;
+}
 
-  const refreshEvents = useCallback(async () => {
-    const payload = await getEvents(100);
-    setEvents((current) => dedupeEvents([...current, ...payload.events]));
+function MainApp() {
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    const listener = import("@tauri-apps/api/event").then(({ listen }) =>
+      listen("desktop-avatar-open-chat", () => switchView("chat")));
+    return () => { void listener.then(stop => stop()); };
+  }, []);
+  const [recoveryBackup, setRecoveryBackup] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const desktopManaged = isDesktopManaged();
+  const gameMode = useGameModeStatus();
+  const [coreStatus, setCoreStatus] = useState<CoreStatus>(initialCoreStatus);
+  const [coreError, setCoreError] = useState<string | null>(window.__NEUROASIST_DESKTOP_CONFIG__?.coreError ?? null);
+  const [showStartup, setShowStartup] = useState(desktopManaged);
+  const [startupRevealRequested, setStartupRevealRequested] = useState(false);
+  const [avatarHostStatus, setAvatarHostStatus] = useState<AvatarHostStatus | null>(null);
+  const avatarHostRevision = useRef(0);
+  const [isClosing, setIsClosing] = useState(false);
+  const [retryingCore, setRetryingCore] = useState(false);
+  const [startupAttempt, setStartupAttempt] = useState(0);
+  const appShellRef = useRef<HTMLDivElement>(null);
+  const readinessEpoch = useRef(0);
+  const readinessRequest = useRef(0);
+  const appliedReadinessRequest = useRef(0);
+  const [activeView, setActiveView] = useState<AppView>("overview");
+  const [navigationView, setNavigationView] = useState<AppView>("overview");
+  const navigationRevision = useRef(0);
+  const codingAgentEnabledRef = useRef(false);
+  const [codingAgentAccessible, setCodingAgentAccessible] = useState(false);
+  const [codingAgentDisabling, setCodingAgentDisabling] = useState(false);
+  const rememberCodingAgentStatus = useCallback((status: BuiltinPluginStatus | null) => {
+    const accessible = Boolean(status?.enabled || status?.disabling);
+    codingAgentEnabledRef.current = accessible;
+    setCodingAgentAccessible(accessible);
+    setCodingAgentDisabling(Boolean(status?.disabling));
+  }, []);
+  useEffect(() => {
+    let current = true;
+    void getSkills().then(catalog => {
+      if (current) rememberCodingAgentStatus(catalog.plugins?.["coding-agent"] ?? null);
+    }).catch(() => {
+      if (current) rememberCodingAgentStatus(null);
+    });
+    return () => { current = false; };
+  }, [rememberCodingAgentStatus]);
+  useEffect(() => {
+    if (!codingAgentDisabling || activeView === "skills") return;
+    let cancelled = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const catalog = await getSkills();
+        if (cancelled) return;
+        const status = catalog.plugins?.["coding-agent"] ?? null;
+        rememberCodingAgentStatus(status);
+        if (status?.disabling) timer = window.setTimeout(() => void poll(), 1200);
+      } catch {
+        if (!cancelled) timer = window.setTimeout(() => void poll(), 2500);
+      }
+    };
+    timer = window.setTimeout(() => void poll(), 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeView, codingAgentDisabling, rememberCodingAgentStatus]);
+  useInterfaceMotion(appShellRef, activeView, !showStartup);
+  useEffect(() => {
+    if (!showStartup) return preloadWorkspace();
+  }, [showStartup]);
+  const [searchDialog, setSearchDialog] = useState<"open" | "closed">();
+  const [changelogDialog, setChangelogDialog] = useState<"open" | "closed">();
+  const handleOpenSearch = useCallback(() => setSearchDialog("open"), []);
+  const handleOpenChangelog = useCallback(() => {
+    setSearchDialog(current => current === "open" ? "closed" : current);
+    setChangelogDialog("open");
+  }, []);
+  const globalSearchOpen = searchDialog === "open";
+  const changelogOpen = changelogDialog === "open";
+  const [historyFocus, setHistoryFocus] = useState<SearchFocus>();
+  const [historyEpisodeRequest, setHistoryEpisodeRequest] = useState<{ episode: TimelineJournalItem; requestId: string }>();
+  const [memoryFocus, setMemoryFocus] = useState<SearchFocus>();
+  const [visitedViews, setVisitedViews] = useState<Set<AppView>>(() => new Set<AppView>());
+  const [settingsNavigationRequest, setSettingsNavigationRequest] = useState<SettingsNavigationRequest>();
+  const [navigationOpen, setNavigationOpen] = useState(false);
+  const navigationOpenRef = useRef(navigationOpen);
+  navigationOpenRef.current = navigationOpen;
+  const closeNavigation = useCallback(() => {
+    if (!navigationOpenRef.current) return;
+    setNavigationOpen(false);
+    window.setTimeout(() => menuToggleRef.current?.focus(), 0);
+  }, []);
+  const switchView = useCallback((view: AppView) => {
+    const targetView = view === "coding" && !codingAgentEnabledRef.current ? "skills" : view;
+    const revision = ++navigationRevision.current;
+    setNavigationView(targetView);
+    closeNavigation();
+    const activate = () => {
+      if (revision !== navigationRevision.current) return;
+      startTransition(() => {
+        setVisitedViews(previous => previous.has(targetView) ? previous : new Set([...previous, targetView]));
+        setActiveView(targetView);
+      });
+    };
+    const loading = preloadView(targetView);
+    if (loading) void loading.then(activate, activate);
+    else activate();
+  }, [closeNavigation]);
+  useEffect(() => {
+    if (!codingAgentAccessible && (activeView === "coding" || navigationView === "coding")) {
+      switchView("skills");
+    }
+  }, [activeView, codingAgentAccessible, navigationView, switchView]);
+  const openChat = useCallback(() => switchView("chat"), [switchView]);
+  const openMemory = useCallback(() => switchView("memory"), [switchView]);
+  const openSettings = useCallback(() => switchView("settings"), [switchView]);
+  const openHistory = useCallback((episode?: TimelineJournalItem) => {
+    if (episode) {
+      setHistoryFocus(undefined);
+      setHistoryEpisodeRequest({ episode, requestId: crypto.randomUUID() });
+    }
+    switchView("journal");
+  }, [switchView]);
+  const openHistorySource = useCallback((id: string) => {
+    setHistoryFocus({ id, query: "", requestId: crypto.randomUUID() });
+    switchView("journal");
+  }, [switchView]);
+  const openSettingsSection = useCallback((section: SettingsSection, focusId?: string) => {
+    setSettingsNavigationRequest({ section, focusId: focusId ?? `settings-${section}`, id: Date.now() });
+    switchView("settings");
+  }, [switchView]);
+  const openPlans = useCallback(() => {
+    setMemoryFocus({ id: "", section: "commitments", query: "", requestId: crypto.randomUUID() });
+    switchView("memory");
+  }, [switchView]);
+  const toggleSidebar = useCallback(() => setSidebarCollapsed(value => !value), []);
+  const navigationScrim = usePresence<HTMLButtonElement>(navigationOpen, 0);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const menuToggleRef = useRef<HTMLButtonElement>(null);
+  const backgroundConversationRef = useRef<HTMLDivElement>(null);
+  const settingsDraftRef = useRef(false);
+  const [hasSettingsDraft, setHasSettingsDraft] = useState(false);
+  const [confirmDiscardSettings, setConfirmDiscardSettings] = useState(false);
+  const handleSettingsDraft = useCallback((dirty: boolean) => {
+    settingsDraftRef.current = dirty;
+    setHasSettingsDraft(dirty);
+  }, []);
+  useEffect(() => {
+    if (!hasSettingsDraft) return;
+    const preventLoss = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", preventLoss);
+    return () => window.removeEventListener("beforeunload", preventLoss);
+  }, [hasSettingsDraft]);
+
+  const handleAppClose = useCallback(() => {
+    if (settingsDraftRef.current) { setConfirmDiscardSettings(true); return; }
+    setIsClosing(true);
   }, []);
 
-  const refreshOverview = useCallback(async () => {
+  useEffect(() => {
+    if (isClosing) void startGracefulShutdown();
+  }, [isClosing]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listenForAppCloseRequest(() => {
+      handleAppClose();
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, [handleAppClose]);
+  const [status, setStatus] = useState<StatusResponse | null>(null);
+  const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
+  const [readinessUnavailable, setReadinessUnavailable] = useState(false);
+  const [avatarStatus, setAvatarStatus] = useState<AvatarStatusResponse | null>(null);
+  const [avatarOverlay, setAvatarOverlay] = useState<AvatarOverlaySettings | null>(null);
+  const [settings, setSettings] = useState<PublicSettings | null>(null);
+  const [setupDialog, setSetupDialog] = useState<"open" | "closed">();
+  const setupOpen = setupDialog === "open";
+  useEffect(() => {
+    if (!showStartup && !setupOpen) return watchChangelogNotice();
+  }, [showStartup, setupOpen]);
+  useEffect(() => {
+    window.addEventListener("iris-open-changelog", handleOpenChangelog);
+    return () => window.removeEventListener("iris-open-changelog", handleOpenChangelog);
+  }, [handleOpenChangelog]);
+  useEffect(() => {
+    if (!changelogOpen) return;
+    acknowledgeChangelog();
+    notify.dismiss(CHANGELOG_NOTICE_ID);
+  }, [changelogOpen]);
+  const retrievalNotifications = useRef(new RetrievalNotifications());
+  useEffect(() => {
+    retrievalNotifications.current.setEnabled(settings?.web_search_notifications_enabled ?? false);
+  }, [settings?.web_search_notifications_enabled]);
+  useEffect(() => () => retrievalNotifications.current.disconnect(), []);
+  const [qaStudioOpen, setQaStudioOpen] = useState(false);
+
+  useEffect(() => {
+    void isQaStudioWindowOpen().then((open) => {
+      setQaStudioOpen(open);
+    });
+    let stop: (() => void) | undefined;
+    void listenForQaStudioState((open) => {
+      setQaStudioOpen(open);
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, []);
+
+  const handleToggleQaStudio = useCallback(async (open: boolean) => {
+    setQaStudioOpen(open);
     try {
-      const [nextStatus, nextSettings] = await Promise.all([
-        getStatus(),
-        getSettings(),
-      ]);
-      setStatus(nextStatus);
-      setSettings(nextSettings);
-      setStatusError(null);
-    } catch (error) {
-      setStatusError(error instanceof Error ? error.message : "Backend unavailable");
+      if (open) {
+        await openQaStudioWindow();
+      } else {
+        await closeQaStudioWindow();
+      }
+    } catch (err) {
+      console.error("Failed to toggle QA Studio window:", err);
+      const actualOpen = await isQaStudioWindowOpen();
+      setQaStudioOpen(actualOpen);
+    }
+  }, []);
+  const [interfaceLocale, setInterfaceLocale] = useState<InterfaceLocale>(initialInterfaceLocale);
+  const [events, setEvents] = useState<BackendEvent[]>([]);
+  // A settings mutation is authoritative.  Do not allow an older polling
+  // request to overwrite it after the user has switched avatar placement.
+  const overviewRevision = useRef(0);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [startingSession, setStartingSession] = useState(false);
+  const servicesReady = !isClosing && (!desktopManaged || coreStatus === "ready");
+  const sessionSettingsAvailable = settings !== null;
+  const setupRequired = Boolean(settings && !settings.api_key_configured && isDesktopManaged());
+
+  useEffect(() => {
+    if (!setupRequired) return;
+    setSettingsNavigationRequest(current => ({ section: "api-keys", target: "deepseek", id: (current?.id ?? 0) + 1 }));
+    openSettings();
+  }, [setupRequired, openSettings]);
+
+  useInterfaceLocale(interfaceLocale);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      performance.mark("iris:first-ui-paint");
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, []);
+
+  useEffect(() => {
+    if (!showStartup && appShellRef.current && !performance.getEntriesByName("iris:first-interactive").length) {
+      performance.mark("iris:first-interactive");
+    }
+  }, [showStartup]);
+
+  useEffect(() => {
+    const handleLocaleChange = (event: Event) => {
+      const locale = (event as CustomEvent<InterfaceLocale>).detail;
+      if (locale === "ru" || locale === "en") setInterfaceLocale(locale);
+    };
+    window.addEventListener(INTERFACE_LOCALE_CHANGED_EVENT, handleLocaleChange);
+    return () => window.removeEventListener(INTERFACE_LOCALE_CHANGED_EVENT, handleLocaleChange);
+  }, []);
+
+  useEffect(() => {
+    if (!settings || !["ru", "en"].includes(settings.interface_locale)) return;
+    setInterfaceLocale(settings.interface_locale);
+    setInterfaceLocalePreference(settings.interface_locale);
+  }, [settings?.interface_locale]);
+
+  useEffect(() => {
+    void setDesktopInterfaceLocale(interfaceLocale).catch(() => {
+      // The browser build has no tray, and an older desktop shell can still
+      // show the app safely even if it does not expose this optional command.
+    });
+  }, [interfaceLocale]);
+
+  useEffect(() => {
+    if (!desktopManaged) return;
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    const refresh = async () => {
+      if (disposed) return;
+      const revision = avatarHostRevision.current;
+      const status = await getAvatarHostStatus().catch(() => null);
+      if (!disposed && status && revision === avatarHostRevision.current) {
+        setAvatarHostStatus(current => reuseSnapshot(current, status));
+      }
+    };
+    void listenForAvatarStatus(status => {
+      if (disposed) return;
+      avatarHostRevision.current++;
+      setAvatarHostStatus(current => reuseSnapshot(current, status));
+    }).then(unlisten => {
+      if (disposed) { unlisten(); return; }
+      stop = unlisten;
+    }).then(refresh, refresh);
+    return () => { disposed = true; stop?.(); };
+  }, [desktopManaged]);
+
+  const avatarPlacement = settings?.avatar_placement;
+  const avatarInChat = avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true)
+    && !window.__NEUROASIST_DESKTOP_CONFIG__?.safeMode && avatarHostStatus?.phase !== "disabled";
+  const avatarStarting = !avatarHostStatus || avatarHostStatus.phase === "starting" || avatarHostStatus.phase === "warming";
+  const shouldCheckAvatar = !isClosing && desktopManaged && avatarStarting && (showStartup || (activeView === "chat" && avatarInChat));
+  useEffect(() => {
+    if (!shouldCheckAvatar) return;
+    let disposed = false;
+    let timer: number;
+    const refresh = async () => {
+      const revision = avatarHostRevision.current;
+      const status = await getAvatarHostStatus().catch(() => null);
+      if (disposed) return;
+      if (status && revision === avatarHostRevision.current) {
+        setAvatarHostStatus(current => reuseSnapshot(current, status));
+      }
+      timer = window.setTimeout(refresh, 1_000);
+    };
+    timer = window.setTimeout(refresh, 1_000);
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [shouldCheckAvatar]);
+
+  const isWaitingForAvatar = shouldWaitForInAppAvatar(desktopManaged && isUnityAvatarBuild(), avatarHostStatus);
+  const [managedModels, setManagedModels] = useState<ManagedModel[]>([]);
+  const refreshManagedModels = useCallback(async () => {
+    const epoch = readinessEpoch.current;
+    try {
+      const { models } = await getModels();
+      if (epoch === readinessEpoch.current) setManagedModels(current => reuseSnapshot(current, models));
+    } catch { /* The voice preparation notice still reports initialization failures. */ }
+  }, []);
+  useEffect(() => {
+    if (!desktopManaged || !servicesReady || showStartup) return;
+    const timer = window.setTimeout(() => { void refreshManagedModels(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [desktopManaged, servicesReady, showStartup, refreshManagedModels, startupAttempt]);
+
+  const modelNoticeShown = useRef(false);
+  useEffect(() => {
+    const models = managedModels.length ? managedModels : readiness?.models;
+    if (!desktopManaged || !models?.length) return;
+    if (models.every(model => model.installed)) {
+      notify.dismiss("models.readiness");
+      modelNoticeShown.current = false;
+    } else if (!modelNoticeShown.current && coreStatus === "ready" && !showStartup) {
+      modelNoticeShown.current = true;
+      notify.warning("Голос пока недоступен", "Скачайте недостающие модели в настройках, чтобы включить голос.", {
+        id: "models.readiness", duration: "persistent", accent: "danger",
+        actions: [{ label: "Открыть модели", onClick: () => {
+          setSettingsNavigationRequest(current => ({ section: "models", id: (current?.id ?? 0) + 1 }));
+          switchView("settings");
+          notify.dismiss("models.readiness");
+        } }],
+      });
+    }
+  }, [desktopManaged, managedModels, readiness?.models, coreStatus, showStartup]);
+
+  const startupStage = getStartupStage(coreStatus, readiness, isWaitingForAvatar, readinessUnavailable);
+  const startupReady = coreStatus === "ready" && startupStage === 3;
+
+  const startupProgress = useMemo(() => getStartupProgress(coreStatus, readiness, isWaitingForAvatar,
+    avatarHostStatus, readinessUnavailable), [coreStatus, readiness, isWaitingForAvatar, avatarHostStatus, readinessUnavailable]);
+  const startupNoticeAttempt = useRef(-1);
+  useEffect(() => {
+    if (!desktopManaged || showStartup || !startupReady || startupNoticeAttempt.current === startupAttempt) return;
+    startupNoticeAttempt.current = startupAttempt;
+    const missingModels = readiness?.models?.some(model => !model.installed);
+    // Missing model downloads already have their own actionable notification.
+    const issues = startupProgress.components.filter(component => component.state === "failed"
+      && !((missingModels || readiness?.voice_preparation) && ["stt", "tts", "vad"].includes(component.id)));
+    if (issues.length) notify.warning("Iris запущена с ограничениями", "Некоторые функции пока недоступны. Подробности — в диагностике.", {
+      id: "startup.readiness", duration: "persistent", details: issues.map(component => component.label).join(", "),
+      actions: [{ label: "Открыть диагностику", onClick: () => {
+        setSettingsNavigationRequest(current => ({ section: "system-overview", id: (current?.id ?? 0) + 1 }));
+        switchView("settings"); notify.dismiss("startup.readiness");
+      } }],
+    });
+  }, [desktopManaged, showStartup, startupReady, startupAttempt, readiness, startupProgress]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    let revision = 0;
+    const syncRuntime = () => {
+      const request = ++revision;
+      void getDesktopRuntime().then(runtime => {
+        if (disposed || request !== revision) return;
+        setCoreError(runtime.coreError ?? null);
+        setCoreStatus(runtime.coreStatus);
+        if (runtime.coreStatus !== "ready") setShowStartup(true);
+      }).catch(() => { /* Preserve the status delivered by the shell. */ });
+    };
+    void listenForCoreStatus((nextStatus) => {
+      revision++;
+      setCoreStatus(nextStatus);
+      setRetryingCore(false);
+      if (nextStatus !== "ready") setShowStartup(true);
+      if (nextStatus === "starting") {
+        setCoreError(null);
+        setStartupRevealRequested(false);
+        readinessEpoch.current += 1;
+        setReadiness(null);
+        setManagedModels([]);
+        setReadinessUnavailable(false);
+        setStartupAttempt((value) => value + 1);
+      }
+      if (nextStatus === "failed" && desktopManaged) syncRuntime();
+    }).then((unlisten) => {
+      if (disposed) { unlisten(); return; }
+      stop = unlisten;
+      if (desktopManaged) {
+        syncRuntime();
+      }
+    });
+    return () => { disposed = true; revision++; stop?.(); };
+  }, [desktopManaged]);
+
+  const retryCore = async () => {
+    setCoreError(null);
+    setRetryingCore(true);
+    setCoreStatus("starting");
+    setShowStartup(true);
+    setStartupRevealRequested(false);
+    avatarHostRevision.current++;
+    setAvatarHostStatus(null);
+    readinessEpoch.current += 1;
+    setReadiness(null);
+    setManagedModels([]);
+    setReadinessUnavailable(false);
+    setStartupAttempt((value) => value + 1);
+    try {
+      const runtime = await restartDesktopCore();
+      setCoreStatus(runtime.coreStatus);
+      const revision = avatarHostRevision.current;
+      const nextAvatarStatus = await restartAvatar();
+      if (nextAvatarStatus && revision === avatarHostRevision.current) setAvatarHostStatus(nextAvatarStatus);
+    } catch (cause) {
+      setCoreError(cause instanceof Error ? cause.message : String(cause));
+      setCoreStatus("failed");
+      setRetryingCore(false);
+    }
+  };
+
+  const refreshEvents = useCallback(async () => {
+    try {
+      const payload = await getEvents(100);
+      setEvents((current) => dedupeEvents([...current, ...payload.events]));
+    } catch {
+      // The connection indicator already communicates backend availability.
     }
   }, []);
 
-  useEffect(() => {
-    void refreshOverview();
-    void refreshEvents();
-    const timer = window.setInterval(() => {
-      void refreshOverview();
-    }, 10000);
-    return () => window.clearInterval(timer);
-  }, [refreshEvents, refreshOverview]);
+  const refreshReadiness = useCallback(async () => {
+    const epoch = readinessEpoch.current;
+    const revision = ++readinessRequest.current;
+    try {
+      const next = await getReadiness(false);
+      if (epoch !== readinessEpoch.current || revision < appliedReadinessRequest.current) return null;
+      appliedReadinessRequest.current = revision;
+      setReadinessUnavailable(false);
+      setReadiness(current => reuseSnapshot(current, next));
+      return next;
+    } catch {
+      if (epoch !== readinessEpoch.current || revision < appliedReadinessRequest.current) return null;
+      // The core status indicator remains authoritative while the readiness
+      // endpoint is unavailable during an older or restarting backend.
+      setReadinessUnavailable(true);
+      return null;
+    }
+  }, []);
+  const voicePreparation = useVoicePreparation(
+    readiness, servicesReady && !showStartup, activeView === "chat", startupAttempt, refreshReadiness,
+  );
+  const preparation = readiness?.voice_preparation;
+
+  const refreshOverview = useCallback(async () => {
+    const revision = ++overviewRevision.current;
+    await Promise.allSettled([
+      getStatus().then(next => {
+        if (revision === overviewRevision.current) setStatus(current => reuseSnapshot(current, next));
+      }),
+      getSettings().then(next => {
+        if (revision === overviewRevision.current) setSettings(current => reuseSnapshot(current, next));
+      }),
+    ]);
+    // Keep diagnostics off the critical path for settings and the native host.
+    window.requestAnimationFrame(() => {
+      if (revision !== overviewRevision.current) return;
+      void Promise.all([
+        getAvatarStatus().catch(() => null),
+        getAvatarOverlay().catch(() => null),
+      ]).then(([nextAvatarStatus, nextAvatarOverlay]) => {
+        if (revision !== overviewRevision.current) return;
+        setAvatarStatus(current => reuseSnapshot(current, nextAvatarStatus));
+        setAvatarOverlay(current => reuseSnapshot(current, nextAvatarOverlay));
+      });
+    });
+  }, []);
+
+  const applyReminderAvailability = useCallback((enabled: boolean) => {
+    setSettings(current => current ? { ...current, reminders_enabled: enabled } : current);
+  }, []);
 
   useEffect(() => {
+    if (!servicesReady) return;
+    let disposed = false;
+    let overviewTimer: number;
+    let readinessTimer: number;
+    const pollOverview = async () => {
+      if (!document.hidden) await refreshOverview();
+      if (!disposed) overviewTimer = window.setTimeout(pollOverview, 10_000);
+    };
+    const pollReadiness = async () => {
+      const result = await refreshReadiness();
+      if (!disposed) {
+        const busy = !result || result.game_mode_transitioning === true
+          || ["loading", "stopping", "unloading", "suspending"].includes(result.voice_preparation?.phase ?? "")
+          || [result.text_chat, result.stt, result.tts, result.vad].includes("loading");
+        readinessTimer = window.setTimeout(pollReadiness, busy ? 700 : 10_000);
+      }
+    };
+    void pollOverview();
+    void pollReadiness();
+    return () => {
+      disposed = true;
+      overviewRevision.current += 1;
+      readinessEpoch.current += 1;
+      window.clearTimeout(overviewTimer);
+      window.clearTimeout(readinessTimer);
+    };
+  }, [refreshOverview, refreshReadiness, servicesReady]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(sidebarCollapsed));
+    } catch {
+      // The sidebar remains usable when storage is unavailable.
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!navigationOpen) return;
+    const focusMenuButton = window.setTimeout(() => menuToggleRef.current?.focus(), 0);
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      setNavigationOpen(false);
+      window.setTimeout(() => menuToggleRef.current?.focus(), 0);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.clearTimeout(focusMenuButton);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [navigationOpen]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listenForAvatarVisibility(() => {
+      void refreshOverview();
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, [refreshOverview]);
+
+  useEffect(() => {
+    if (!servicesReady || !avatarPlacement) return;
+    let disposed = false;
+    const revision = avatarHostRevision.current;
+    void configureAvatarPlacement(avatarPlacement)
+      .then((status) => {
+        if (!disposed && status && revision === avatarHostRevision.current) {
+          setAvatarHostStatus(current => reuseSnapshot(current, status));
+        }
+      })
+      .catch(() => {
+        // Settings remain usable in a browser or when an optional avatar build
+        // is unavailable. Avatar diagnostics show the connection state.
+      });
+    return () => { disposed = true; };
+  }, [servicesReady, avatarPlacement]);
+
+  const retryAvatar = useCallback(async () => {
+    const revision = avatarHostRevision.current;
+    const status = await restartAvatar();
+    if (status && revision === avatarHostRevision.current) setAvatarHostStatus(status);
+  }, []);
+
+  const startFreshSession = useCallback(async (
+    boundaryReason: ConversationBoundaryReason = "new_dialog",
+  ) => {
+    setStartingSession(true);
+    try {
+      const session = await resetConversationSession(boundaryReason);
+      setSessionId(session.session_id);
+    } finally {
+      setStartingSession(false);
+    }
+  }, []);
+
+  const checkSession = useCallback(async () => {
+    const session = await getConversationSession();
+    // A late idle check must not replace a session started manually meanwhile.
+    setSessionId(current => current === sessionId ? session.session_id : current);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!servicesReady || !sessionSettingsAvailable || setupRequired || sessionId) return;
+    let disposed = false;
+    let timer: number;
+    const resume = async () => {
+      setStartingSession(true);
+      try {
+        const session = await getConversationSession();
+        if (!disposed) setSessionId(current => current ?? session.session_id);
+      } catch {
+        if (!disposed) timer = window.setTimeout(resume, 2_000);
+      } finally {
+        if (!disposed) setStartingSession(false);
+      }
+    };
+    const frame = window.requestAnimationFrame(() => { void resume(); });
+    return () => {
+      disposed = true;
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [servicesReady, sessionSettingsAvailable, setupRequired, sessionId]);
+
+  useEffect(() => {
+    if (!servicesReady) return;
     let socket: WebSocket | null = null;
     let reconnectTimer = 0;
     let closed = false;
+    // The socket only streams new events. Keep the initial backlog available
+    // in environments where it takes longer to connect or cannot open.
+    const backlogTimer = window.setTimeout(() => { void refreshEvents(); }, 250);
 
     const connect = () => {
-      setWsState((current) =>
-        current === "disconnected" ? "reconnecting" : current,
-      );
       socket = new WebSocket(WS_EVENTS_URL);
 
       socket.onopen = () => {
-        setWsState("connected");
+        window.clearTimeout(backlogTimer);
         void refreshEvents();
       };
 
       socket.onmessage = (message) => {
         try {
           const event = JSON.parse(message.data) as BackendEvent;
+          if (event.type === "documents.changed") window.dispatchEvent(new Event(DOCUMENT_CHANGED));
+          if (event.type === "reminder.created" || event.type === "reminder.due") window.dispatchEvent(new Event(REMINDERS_CHANGED));
+          if (event.type === "skills.reminders_changed" && typeof event.metadata.enabled === "boolean") {
+            applyReminderAvailability(event.metadata.enabled);
+          }
+          if (event.type === "skills.text_editor_changed" && desktopManaged) {
+            void Promise.all([import("./skills/api"), import("@tauri-apps/api/event")]).then(async ([editor, { emit }]) => {
+              const { text_editor } = await editor.getSkills();
+              if (!closed) await Promise.all([editor.syncEditor(), emit(editor.EDITOR_SETTING_EVENT, text_editor)]);
+            }).catch(() => undefined);
+          }
+          if (desktopManaged && ["models.installed", "models.removed"].includes(event.type)) void refreshManagedModels();
           setEvents((current) => dedupeEvents([...current, event]));
+          if (["voice.preparation_changed", "game_mode.changed"].includes(event.type)) void refreshReadiness();
+          else if (!["voice.stt_preload_failed", "voice.tts_preload_failed", "voice.vad_fallback", "voice.smart_turn_fallback"].includes(event.type)) {
+            notifyBackendEvent(event, () => { setSettingsNavigationRequest(current => ({ section: "models", id: (current?.id ?? 0) + 1 })); switchView("settings"); });
+          }
+          retrievalNotifications.current.consume(event);
         } catch {
           // Ignore malformed event frames.
         }
       };
 
       socket.onclose = () => {
+        retrievalNotifications.current.disconnect();
         if (closed) {
           return;
         }
-        setWsState("reconnecting");
         reconnectTimer = window.setTimeout(connect, 2000);
       };
 
@@ -135,873 +869,361 @@ export default function App() {
       };
     };
 
-    connect();
+    const firstFrame = window.requestAnimationFrame(connect);
 
     return () => {
       closed = true;
+      window.cancelAnimationFrame(firstFrame);
       window.clearTimeout(reconnectTimer);
+      window.clearTimeout(backlogTimer);
       socket?.close();
-      setWsState("disconnected");
     };
-  }, [refreshEvents]);
+  }, [applyReminderAvailability, desktopManaged, refreshEvents, refreshManagedModels, refreshReadiness, servicesReady, switchView]);
 
-  return (
-    <div className="app-shell">
-      <Header
-        status={status}
-        settings={settings}
-        wsState={wsState}
-        statusError={statusError}
-      />
-
-      <main className="workspace">
-        <nav className="tabs" aria-label="Primary">
-          <button
-            className={activeTab === "chat" ? "active" : ""}
-            onClick={() => setActiveTab("chat")}
-          >
-            Chat
-          </button>
-          <button
-            className={activeTab === "events" ? "active" : ""}
-            onClick={() => setActiveTab("events")}
-          >
-            Events
-          </button>
-          <button
-            className={activeTab === "settings" ? "active" : ""}
-            onClick={() => setActiveTab("settings")}
-          >
-            Settings
-          </button>
-        </nav>
-
-        {activeTab === "chat" && (
-          <ChatPage
-            events={events}
-            settings={settings}
-            onRefreshEvents={refreshEvents}
-          />
-        )}
-        {activeTab === "events" && (
-          <EventsPage events={events} onRefreshEvents={refreshEvents} />
-        )}
-        {activeTab === "settings" && (
-          <SettingsPage
-            settings={settings}
-            onSettingsChanged={(nextSettings) => {
-              setSettings(nextSettings);
-              void refreshOverview();
-              void refreshEvents();
-            }}
-          />
-        )}
-      </main>
-    </div>
-  );
-}
-
-function Header({
-  status,
-  settings,
-  wsState,
-  statusError,
-}: {
-  status: StatusResponse | null;
-  settings: PublicSettings | null;
-  wsState: WsState;
-  statusError: string | null;
-}) {
-  const backendOk = status?.backend === "ok" && !statusError;
-
-  return (
-    <header className="topbar">
-      <div>
-        <h1>NeuroAsist</h1>
-        <p>{status?.version ?? "v0.2.0"} local control panel</p>
-      </div>
-
-      <div className="status-grid">
-        <StatusPill label="backend" state={backendOk ? "ok" : "bad"} />
-        <StatusPill label={`ws ${wsState}`} state={wsState === "connected" ? "ok" : "warn"} />
-        <StatusPill
-          label={`key ${boolLabel(status?.api_key_configured ?? false)}`}
-          state={status?.api_key_configured ? "ok" : "warn"}
-        />
-        <div className="model-chip">
-          {settings?.provider ?? "deepseek"} / {settings?.model ?? status?.llm_model ?? "unknown"}
-        </div>
-      </div>
-    </header>
-  );
-}
-
-function StatusPill({
-  label,
-  state,
-}: {
-  label: string;
-  state: "ok" | "warn" | "bad";
-}) {
-  return (
-    <span className={`status-pill ${state}`}>
-      <span aria-hidden="true" />
-      {label}
-    </span>
-  );
-}
-
-function ChatPage({
-  events,
-  settings,
-  onRefreshEvents,
-}: {
-  events: BackendEvent[];
-  settings: PublicSettings | null;
-  onRefreshEvents: () => Promise<void>;
-}) {
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [draft, setDraft] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [voiceState, setVoiceState] = useState<VoiceState>("idle");
-  const [error, setError] = useState<string | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const recordTimeoutRef = useRef<number | null>(null);
-  const handledVoiceEventIdsRef = useRef<Set<string>>(new Set());
-  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
-
-  const voiceSupported =
-    typeof navigator !== "undefined" &&
-    Boolean(navigator.mediaDevices?.getUserMedia) &&
-    typeof MediaRecorder !== "undefined";
-  const browserSpeechSupported =
-    typeof window !== "undefined" &&
-    "speechSynthesis" in window &&
-    "SpeechSynthesisUtterance" in window;
-
-  const stopVoicePlayback = useCallback((except?: HTMLAudioElement) => {
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-
-    const activeAudio = activeAudioRef.current;
-    if (activeAudio && activeAudio !== except) {
-      activeAudio.pause();
-      activeAudio.currentTime = 0;
-    }
-    activeAudioRef.current = except ?? null;
-  }, []);
-
-  const playAudioUrl = useCallback(
-    async (audioUrl: string): Promise<boolean> => {
-      stopVoicePlayback();
-      const audio = new Audio(audioUrl);
-      activeAudioRef.current = audio;
-      audio.onended = () => {
-        if (activeAudioRef.current === audio) {
-          activeAudioRef.current = null;
-        }
-      };
-      audio.onerror = () => {
-        if (activeAudioRef.current === audio) {
-          activeAudioRef.current = null;
-        }
-      };
-
-      try {
-        await audio.play();
-        return true;
-      } catch {
-        if (activeAudioRef.current === audio) {
-          activeAudioRef.current = null;
-        }
-        return false;
-      }
-    },
-    [stopVoicePlayback],
-  );
-
-  const playMessageAudioTrack = useCallback(
-    async (messageId: string, fallbackAudioUrl: string): Promise<boolean> => {
-      const audio =
-        document.querySelector<HTMLAudioElement>(
-          `audio[data-message-id="${CSS.escape(messageId)}"]`,
-        ) ?? new Audio(fallbackAudioUrl);
-
-      stopVoicePlayback(audio);
-      activeAudioRef.current = audio;
-      audio.onended = () => {
-        if (activeAudioRef.current === audio) {
-          activeAudioRef.current = null;
-        }
-      };
-
-      try {
-        audio.currentTime = 0;
-        await audio.play();
-        return true;
-      } catch {
-        if (activeAudioRef.current === audio) {
-          activeAudioRef.current = null;
-        }
-        return false;
-      }
-    },
-    [stopVoicePlayback],
-  );
-
-  const speakTextInBrowser = useCallback(
-    (text: string): boolean => {
-      if (!browserSpeechSupported) {
-        return false;
-      }
-      stopVoicePlayback();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = settings?.voice_language === "en" ? "en-US" : "ru-RU";
-      window.speechSynthesis.speak(utterance);
-      return true;
-    },
-    [browserSpeechSupported, settings?.voice_language, stopVoicePlayback],
-  );
-
-  useEffect(() => () => stopVoicePlayback(), [stopVoicePlayback]);
-
-  const applyTtsStatus = useCallback((status: VoiceTtsStatusResponse) => {
-    setMessages((current) =>
-      current.map((message) => {
-        if (message.voiceRequestId !== status.voice_request_id) {
-          return message;
-        }
-
-        if (status.status === "ready" && status.audio_url) {
-          return {
-            ...message,
-            audioUrl: resolveApiUrl(status.audio_url),
-            ttsStatus: "ready",
-            ttsError: undefined,
-          };
-        }
-
-        if (status.status === "failed") {
-          return {
-            ...message,
-            ttsStatus: "failed",
-            ttsError: browserSpeechSupported
-              ? undefined
-              : "TTS failed; no browser speech support",
-          };
-        }
-
-        return {
-          ...message,
-          ttsStatus: status.status,
-          ttsError:
-            status.status === "queued" ? "Audio is still generating" : message.ttsError,
-        };
-      }),
-    );
-  }, [browserSpeechSupported]);
-
-  const syncVoiceTtsStatus = useCallback(
-    async (voiceRequestId: string): Promise<VoiceTtsStatusResponse | null> => {
-      try {
-        const status = await getVoiceTtsStatus(voiceRequestId);
-        applyTtsStatus(status);
-        return status;
-      } catch (statusError) {
-        setMessages((current) =>
-          current.map((message) =>
-            message.voiceRequestId === voiceRequestId
-              ? {
-                  ...message,
-                  ttsError:
-                    statusError instanceof Error
-                      ? statusError.message
-                      : "Could not check audio status",
-                }
-              : message,
-          ),
-        );
-        return null;
-      }
-    },
-    [applyTtsStatus],
-  );
-
-  const pollVoiceTtsStatus = useCallback(
-    async (voiceRequestId: string) => {
-      const started = Date.now();
-      while (Date.now() - started < 30000) {
-        const status = await syncVoiceTtsStatus(voiceRequestId);
-        if (status?.status === "ready" || status?.status === "failed") {
-          return;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
-      }
-    },
-    [syncVoiceTtsStatus],
-  );
-
-  useEffect(() => {
-    listRef.current?.scrollTo({
-      top: listRef.current.scrollHeight,
-      behavior: "smooth",
+  const toggleNavigation = () => {
+    setNavigationOpen((current) => {
+      const next = !current;
+      if (!next) window.setTimeout(() => menuToggleRef.current?.focus(), 0);
+      return next;
     });
-  }, [messages]);
-
-  useEffect(() => {
-    for (const event of events) {
-      if (handledVoiceEventIdsRef.current.has(event.id)) {
-        continue;
-      }
-      if (event.type !== "voice.tts_ready" && event.type !== "voice.tts_failed") {
-        continue;
-      }
-      handledVoiceEventIdsRef.current.add(event.id);
-
-      const voiceRequestId = getStringMetadata(event, "voice_request_id");
-      if (!voiceRequestId) {
-        continue;
-      }
-
-      if (event.type === "voice.tts_ready") {
-        const audioUrl = getStringMetadata(event, "audio_url");
-        if (!audioUrl) {
-          continue;
-        }
-        const resolvedAudioUrl = resolveApiUrl(audioUrl);
-        setMessages((current) =>
-          current.map((message) =>
-            message.voiceRequestId === voiceRequestId
-              ? {
-                  ...message,
-                  audioUrl: resolvedAudioUrl,
-                  ttsStatus: "ready",
-                  ttsError: undefined,
-                }
-              : message,
-          ),
-        );
-        void playAudioUrl(resolvedAudioUrl);
-      } else {
-        const fallbackMessage = messages.find(
-          (message) => message.voiceRequestId === voiceRequestId,
-        );
-        const fallbackAlreadyStarted = fallbackMessage?.ttsStatus === "browser_fallback";
-        const fallbackStarted = browserSpeechSupported && fallbackAlreadyStarted
-          ? true
-          : browserSpeechSupported && fallbackMessage
-            ? speakTextInBrowser(fallbackMessage.content)
-            : false;
-        setMessages((current) =>
-          current.map((message) =>
-            message.voiceRequestId === voiceRequestId
-              ? {
-                  ...message,
-                  ttsStatus: fallbackStarted ? "browser_fallback" : "failed",
-                  ttsError: fallbackStarted
-                    ? undefined
-                    : "Voice synthesis failed",
-                }
-              : message,
-          ),
-        );
-      }
-    }
-  }, [browserSpeechSupported, events, messages, playAudioUrl, speakTextInBrowser]);
-
-  const onSubmit = async (event: FormEvent) => {
-    event.preventDefault();
-    const text = draft.trim();
-    if (!text || loading) {
-      return;
-    }
-
-    const userMessage: ChatMessage = {
-      id: crypto.randomUUID(),
-      role: "user",
-      content: text,
-    };
-    setMessages((current) => [...current, userMessage]);
-    setDraft("");
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await sendChatMessage(SESSION_ID, text);
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: response.reply,
-          emotion: response.emotion,
-          intent: response.intent,
-        },
-      ]);
-      await onRefreshEvents();
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Chat failed");
-    } finally {
-      setLoading(false);
-    }
   };
 
-  const startRecording = async () => {
-    if (!voiceSupported || loading || voiceState !== "idle") {
-      return;
-    }
-
-    setError(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = getRecordingMimeType();
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
-      chunksRef.current = [];
-
-      recorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          chunksRef.current.push(event.data);
-        }
-      };
-
-      recorder.onstop = () => {
-        if (recordTimeoutRef.current !== null) {
-          window.clearTimeout(recordTimeoutRef.current);
-          recordTimeoutRef.current = null;
-        }
-        stream.getTracks().forEach((track) => track.stop());
-        const audio = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        chunksRef.current = [];
-        void submitVoice(audio);
-      };
-
-      recorderRef.current = recorder;
-      recorder.start();
-      recordTimeoutRef.current = window.setTimeout(() => {
-        stopRecording();
-      }, 60000);
-      setVoiceState("recording");
-    } catch (recordError) {
-      setError(
-        recordError instanceof Error ? recordError.message : "Microphone is unavailable",
-      );
-      setVoiceState("idle");
-    }
-  };
-
-  const stopRecording = () => {
-    if (recorderRef.current?.state === "recording") {
-      recorderRef.current.stop();
-      setVoiceState("transcribing");
-    }
-  };
-
-  const toggleRecording = async () => {
-    if (voiceState === "recording") {
-      stopRecording();
-      return;
-    }
-    await startRecording();
-  };
-
-  const submitVoice = async (audio: Blob) => {
-    if (audio.size === 0) {
-      setError("Recording is empty");
-      setVoiceState("idle");
-      return;
-    }
-    if (audio.size < 800) {
-      setError("Recording is too short");
-      setVoiceState("idle");
-      return;
-    }
-
-    setLoading(true);
-    setVoiceState("transcribing");
-    setError(null);
-    const thinkingTimer = window.setTimeout(() => {
-      setVoiceState("thinking");
-    }, 500);
-    try {
-      const response = await sendVoiceMessage(
-        SESSION_ID,
-        audio,
-        settings?.voice_language ?? "ru",
-      );
-      setMessages((current) => [
-        ...current,
-        {
-          id: crypto.randomUUID(),
-          role: "user",
-          content: response.transcript,
-        },
-        {
-          id: crypto.randomUUID(),
-          role: "assistant",
-          content: response.reply,
-          emotion: response.emotion,
-          intent: response.intent,
-          voiceRequestId: response.voice_request_id,
-          ttsStatus: response.tts_status,
-          audioUrl: response.reply_audio_url
-            ? resolveApiUrl(response.reply_audio_url)
-            : undefined,
-        },
-      ]);
-      if (response.tts_status === "queued") {
-        void pollVoiceTtsStatus(response.voice_request_id);
-      }
-      await onRefreshEvents();
-    } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Voice chat failed");
-    } finally {
-      window.clearTimeout(thinkingTimer);
-      setLoading(false);
-      setVoiceState("idle");
-    }
-  };
+  useShortcutCommands({
+    search: handleOpenSearch,
+    settings: () => switchView("settings"),
+    chat: () => switchView("chat"),
+    history: () => switchView("journal"),
+    memory: () => switchView("memory"),
+    plans: openPlans,
+    sidebar: () => setSidebarCollapsed(current => !current),
+  }, !isClosing && !showStartup && !setupOpen);
+  if (isClosing) {
+    return <StartupScreen key="closing" status="closing" onClose={handleAppClose} />;
+  }
 
   return (
-    <section className="panel chat-panel">
-      <div className="panel-header">
-        <h2>Chat</h2>
-        <span>session: {SESSION_ID}</span>
-      </div>
-
-      <div className="message-list" ref={listRef}>
-        {messages.length === 0 && (
-          <div className="empty-state">Send a message to start the local session.</div>
-        )}
-        {messages.map((message) => (
-          <article className={`message ${message.role}`} key={message.id}>
-            <div className="message-role">{message.role}</div>
-            <p>{message.content}</p>
-            {message.role === "assistant" && (
-              <div className="message-meta">
-                <span>{message.emotion}</span>
-                <span>{message.intent}</span>
-                {message.ttsStatus && <span>tts {message.ttsStatus}</span>}
-              </div>
-            )}
-            {message.ttsError && <div className="message-error">{message.ttsError}</div>}
-            {message.audioUrl && (
-              <audio
-                className="reply-audio"
-                controls
-                data-message-id={message.id}
-                onPlay={(event) => {
-                  stopVoicePlayback(event.currentTarget);
-                }}
-                src={message.audioUrl}
+    <>
+    {(!showStartup || (startupReady && startupRevealRequested)) && (
+    <div ref={appShellRef} className={`app-shell${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`}
+      inert={showStartup || undefined} aria-hidden={showStartup || undefined}
+      style={showStartup ? { opacity: 0 } : undefined}>
+      <CorpusSurface />
+      <Sidebar
+        activeView={activeView}
+        navigationView={navigationView}
+        isOpen={navigationOpen}
+        isCollapsed={sidebarCollapsed}
+        onNavigate={switchView}
+        onToggleCollapsed={toggleSidebar}
+      />
+      {navigationScrim.present && <button ref={navigationScrim.ref} className="navigation-scrim" type="button" aria-label="Закрыть меню" inert={!navigationOpen || undefined} aria-hidden={!navigationOpen || undefined} onClick={closeNavigation} />}
+      <WindowChrome
+        onOpenSearch={handleOpenSearch}
+        title=""
+        navigationOpen={navigationOpen}
+        navigationButtonRef={menuToggleRef}
+        onOpenNavigation={toggleNavigation}
+        onClose={handleAppClose}
+      />
+      <section className="app-content">
+        <main className={`workspace workspace-${activeView}`}>
+          <WorkspaceView active={activeView === "overview"}>
+            <OverviewPage
+              isActive={activeView === "overview"}
+              onOpenChat={openChat}
+              onOpenHistory={openHistory}
+              onOpenMemory={openMemory}
+              onOpenSettings={openSettingsSection}
+              onOpenPlans={openPlans}
               />
-            )}
-            {message.role === "assistant" && (
-              <button
-                className="speak-button"
-                disabled={!message.audioUrl && !message.voiceRequestId && !browserSpeechSupported}
-                onClick={async () => {
-                  if (message.audioUrl) {
-                    const played = await playMessageAudioTrack(message.id, message.audioUrl);
-                    if (!played) {
-                      setMessages((current) =>
-                        current.map((currentMessage) =>
-                          currentMessage.id === message.id
-                            ? {
-                                ...currentMessage,
-                                ttsError: "Could not start audio playback",
-                              }
-                            : currentMessage,
-                        ),
-                      );
-                    }
-                    return;
-                  }
-                  if (message.voiceRequestId) {
-                    const status = await syncVoiceTtsStatus(message.voiceRequestId);
-                    if (status?.status === "ready" && status.audio_url) {
-                      const resolvedAudioUrl = resolveApiUrl(status.audio_url);
-                      window.setTimeout(() => {
-                        void playMessageAudioTrack(message.id, resolvedAudioUrl);
-                      }, 50);
-                    }
-                    return;
-                  }
-                  if (!speakTextInBrowser(message.content)) {
-                    setMessages((current) =>
-                      current.map((currentMessage) =>
-                        currentMessage.id === message.id
-                          ? {
-                              ...currentMessage,
-                              ttsError: "Audio is not ready yet",
-                            }
-                          : currentMessage,
-                      ),
-                    );
-                  }
-                }}
-                type="button"
-              >
-                {message.audioUrl || message.voiceRequestId || browserSpeechSupported
-                  ? "Speak"
-                  : "Audio pending"}
-              </button>
-            )}
-          </article>
-        ))}
-      </div>
+          </WorkspaceView>
+          {(visitedViews.has("chat") || sessionId !== null) && <div className="chat-view" hidden={activeView !== "chat"}>
+            <Suspense fallback={<LoadingRing className="page-loading" />}>
+              <ChatPage
+                sessionId={sessionId}
+                sessionStarting={startingSession}
+                isActive={activeView === "chat"}
+                backgroundConversationHost={backgroundConversationRef}
+                events={events}
+                settings={settings}
+                readiness={readiness}
+                gameModeVoicePaused={gameMode.profile === "voice" || gameMode.profile === "all"}
+                gameModeTtsPaused={gameMode.profile !== null || gameMode.phase === "restoring"}
+                avatarStatus={avatarStatus}
+                avatarHostStatus={avatarHostStatus}
+                showInAppAvatar={avatarInChat}
+                avatarSuspended={globalSearchOpen || changelogOpen}
+                onRefreshEvents={refreshEvents}
+                onOpenMemory={openMemory}
+                onOpenChat={openChat}
+                onOpenSettings={openSettings}
+                onStartNewDialog={startFreshSession}
+                onCheckSession={checkSession}
+                onRetryAvatar={retryAvatar}
+              />
+            </Suspense>
+          </div>}
+          {visitedViews.has("journal") && (
+            <WorkspaceView active={activeView === "journal"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <JournalPage focusRequest={historyFocus} episodeRequest={historyEpisodeRequest} developerMode={settings?.developer_mode_enabled ?? false} currentSessionId={sessionId} onOpenChat={openChat} isActive={activeView === "journal"} />
+              </Suspense>
+            </WorkspaceView>
+          )}
+          {visitedViews.has("memory") && (
+            <WorkspaceView active={activeView === "memory"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <MemoryPage focusRequest={memoryFocus} developerMode={settings?.developer_mode_enabled ?? false}
+                  remindersEnabled={settings?.reminders_enabled !== false} onOpenSource={openHistorySource} />
+              </Suspense>
+            </WorkspaceView>
+          )}
+          {visitedViews.has("state") && (
+            <WorkspaceView active={activeView === "state"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <StatePage events={events} />
+              </Suspense>
+            </WorkspaceView>
+          )}
+          {visitedViews.has("coding") && codingAgentAccessible && (
+            <WorkspaceView active={activeView === "coding"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <CodingAgentPage
+                  settings={settings}
+                  events={events}
+                  sessionId={sessionId}
+                  pluginDisabling={codingAgentDisabling}
+                  onOpenApiSettings={() => {
+                    setSettingsNavigationRequest(current => ({ section: "api-keys", target: "coding", id: (current?.id ?? 0) + 1 }));
+                    switchView("settings");
+                  }}
+                  onSettingsChanged={(nextSettings) => {
+                    overviewRevision.current += 1;
+                    setSettings(nextSettings);
+                  }}
+                />
+              </Suspense>
+            </WorkspaceView>
+          )}
+          {visitedViews.has("skills") && (
+            <WorkspaceView active={activeView === "skills"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <SkillsPage active={activeView === "skills"} onOpenCoding={() => switchView("coding")}
+                  onCodingAgentStatusChanged={rememberCodingAgentStatus} onRemindersChanged={applyReminderAvailability} onOpenInternet={() => {
+                  setSettingsNavigationRequest({ section: "internet", id: Date.now() });
+                  switchView("settings");
+                }} onOpenDeepSeek={() => {
+                  setSettingsNavigationRequest({ section: "api-keys", target: "deepseek", id: Date.now() });
+                  switchView("settings");
+                }} onOpenCodingApi={() => {
+                  setSettingsNavigationRequest({ section: "api-keys", target: "coding", id: Date.now() });
+                  switchView("settings");
+                }} onOpenTavily={() => {
+                  setSettingsNavigationRequest({ section: "api-keys", target: "tavily", id: Date.now() });
+                  switchView("settings");
+                }} />
+              </Suspense>
+            </WorkspaceView>
+          )}
+          {visitedViews.has("settings") && (
+            <WorkspaceView active={activeView === "settings"}>
+              <Suspense fallback={<LoadingRing className="page-loading" />}>
+                <SettingsPage
+                  settings={settings}
+                  onOpenSetup={() => setSetupDialog("open")}
+                  onDraftChange={handleSettingsDraft}
+                  navigationRequest={settingsNavigationRequest}
+                  avatarStatus={avatarStatus}
+                  avatarOverlay={avatarOverlay}
+                  events={events}
+                  onRefreshEvents={refreshEvents}
+                  onRefreshAvatar={refreshOverview}
+                  onAvatarOverlayChanged={(nextOverlay) => {
+                    overviewRevision.current += 1;
+                    setAvatarOverlay(nextOverlay);
+                  }}
+                  onInterfaceLocaleChange={(locale) => {
+                    setInterfaceLocale(locale);
+                    setInterfaceLocalePreference(locale);
+                  }}
+                  onSettingsChanged={(nextSettings) => {
+                    overviewRevision.current += 1;
+                    setSettings(nextSettings);
+                    void refreshOverview();
+                    void refreshEvents();
+                    void refreshReadiness();
+                  }}
+                  onShowVoicePreparation={voicePreparation.canShowNotice ? voicePreparation.showNotice : undefined}
+                  readiness={readiness}
+                  onVoicePreparationAction={voicePreparation.run}
+                  onRefreshReadiness={refreshReadiness}
+                  qaStudioEnabled={qaStudioOpen}
+                  onToggleQaStudioEnabled={handleToggleQaStudio}
+                  onOpenQaStudio={() => void handleToggleQaStudio(true)}
+                />
+              </Suspense>
+            </WorkspaceView>
+          )}
+        </main>
+        <Suspense fallback={null}>
+          {searchDialog && <GlobalSearch open={globalSearchOpen} developerMode={settings?.developer_mode_enabled ?? false} onClose={() => setSearchDialog("closed")} onSelect={destination => {
+            if (destination.kind === "history") { setHistoryFocus(destination.focus); switchView("journal"); }
+            else if (destination.kind === "memory") { setMemoryFocus(destination.focus); switchView("memory"); }
+            else if (destination.section === "changelog") handleOpenChangelog();
+            else { setSettingsNavigationRequest({ section: destination.section as SettingsSection, focusId: destination.focusId || `settings-${destination.section}`, id: Date.now() }); switchView("settings"); }
+          }} />}
+          {changelogDialog && <ChangelogDialog open={changelogOpen} onClose={() => setChangelogDialog("closed")} />}
+          {setupDialog && <FirstConversationSetup open={setupOpen} settings={settings} onSettingsChanged={setSettings} onClose={() => setSetupDialog("closed")} onStart={openChat} />}
+        </Suspense>
+        <ReminderDelivery enabled={status?.backend === "ok" && settings !== null && settings.reminders_enabled !== false} systemNotifications={settings?.reminder_system_notifications_enabled}
+          snoozeMinutes={settings?.reminder_snooze_minutes} />
+        <AppDialog open={confirmDiscardSettings} title="Есть несохранённые настройки" description="Город, словарь или новый API-ключ ещё не сохранены. Можно вернуться к настройкам или закрыть Iris без сохранения черновиков." onClose={() => setConfirmDiscardSettings(false)} variant="warning">
+          <MaterialButton materialKey="settings.close.keep-drafts" className="secondary" onClick={() => { setConfirmDiscardSettings(false); switchView("settings"); }}>Вернуться к настройкам</MaterialButton>
+          <MaterialButton materialKey="settings.close.discard-drafts" className="danger-button" onClick={() => { handleSettingsDraft(false); setConfirmDiscardSettings(false); handleAppClose(); }}>Закрыть без сохранения</MaterialButton>
+        </AppDialog>
+        <NotificationHost pinnedContentRef={backgroundConversationRef} onNavigate={(view) => { if (view === "changelog") handleOpenChangelog(); else if (view === "reminders") { setMemoryFocus({ id: "", section: "commitments", query: "", requestId: crypto.randomUUID() }); switchView("memory"); } else switchView(view as AppView); }} />
+      </section>
+    </div>
+    )}
+    {showStartup && (
+      <StartupScreen key={startupAttempt} status={startupReady ? "ready" : coreStatus}
+        stage={startupStage} progress={startupProgress} subdetail={recoveryError || coreError || startupProgress.detail} retrying={retryingCore || recoveryBusy}
+        fastStartup={readiness?.fast_startup_enabled}
+        voiceAction={preparation?.phase === "waiting" && preparation.mode === "ask"
+          ? { label: "Загрузить голосовые модели", onClick: () => voicePreparation.run("start") }
+          : startupStage === 2 && preparation?.phase === "loading" && readiness?.fast_startup_enabled === false
+            ? { label: "Остановить загрузку моделей", onClick: () => voicePreparation.run("stop") }
+            : undefined}
+        onRestoreBackup={desktopManaged ? () => { void (async () => {
+          setRecoveryBusy(true); setRecoveryError(null);
+          try { const backup = await importDesktopBackup(); if (backup) setRecoveryBackup(backup.name); }
+          catch (error) { setRecoveryError(String(error)); }
+          finally { setRecoveryBusy(false); }
+        })(); } : undefined}
+        onRetry={() => void retryCore()} onClose={handleAppClose} revealTarget={appShellRef}
+        onReveal={() => setStartupRevealRequested(true)}
+        onComplete={() => setShowStartup(false)} />
+    )}
+    <AppDialog open={recoveryBackup !== null} title="Восстановить данные?" description="Iris сохранит текущие данные перед заменой. После восстановления приложение перезапустится." onClose={() => { if (!recoveryBusy) setRecoveryBackup(null); }} variant="danger">
+      {recoveryError && <p role="alert">{recoveryError}</p>}
+      <MaterialButton materialKey="startup.recovery.cancel" className="secondary" disabled={recoveryBusy} onClick={() => setRecoveryBackup(null)}>Отмена</MaterialButton>
+      <MaterialButton materialKey="startup.recovery.confirm" className="primary-button" disabled={recoveryBusy} onClick={() => { if (!recoveryBackup) return; void (async () => {
+        setRecoveryBusy(true); setRecoveryError(null);
+        try { await restoreDesktopBackup(recoveryBackup); window.location.reload(); }
+        catch (error) { setRecoveryError(String(error)); }
+        finally { setRecoveryBusy(false); }
+      })(); }}>{recoveryBusy ? "Выполняем операцию…" : "Восстановить"}</MaterialButton>
+    </AppDialog>
+    </>
+  );
+}
 
-      {error && <div className="error-banner">{error}</div>}
+const MAIN_NAVIGATION: Array<{ id: Exclude<AppView, "settings">; label: string; icon: any }> = [
+  { id: "overview", label: "Обзор", icon: IconInterfaceHome2 },
+  { id: "chat", label: "Диалог", icon: IconMailChatBubbleTextSquare },
+  { id: "journal", label: "История", icon: IconInterfaceTimeStopWatchCircle },
+  { id: "memory", label: "Память", icon: IconComputerRobotCyborg1 },
+  { id: "state", label: "Состояние", icon: IconInterfacePageControllerSettings },
+  { id: "skills", label: "Навыки", icon: IconProgrammingModulePuzzle2 },
+];
 
-      <form className="chat-form" onSubmit={onSubmit}>
-        <textarea
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          placeholder="Message NeuroAsist"
-          rows={3}
-        />
-        <button type="submit" disabled={loading || draft.trim().length === 0}>
-          {loading ? "Sending" : "Send"}
-        </button>
-      </form>
+const Sidebar = memo(function Sidebar({
+  activeView,
+  navigationView,
+  isOpen,
+  isCollapsed,
+  onNavigate,
+  onToggleCollapsed,
+}: {
+  activeView: AppView;
+  navigationView: AppView;
+  isOpen: boolean;
+  isCollapsed: boolean;
+  onNavigate: (view: AppView) => void;
+  onToggleCollapsed: () => void;
+}) {
+  const sidebarRef = useRef<HTMLElement>(null);
+  useDrawerMotion(sidebarRef, isOpen);
 
-      <div className="voice-controls">
-        <button
-          className={voiceState === "recording" ? "recording" : ""}
-          disabled={!voiceSupported || loading || voiceState === "transcribing" || voiceState === "thinking"}
-          onClick={() => void toggleRecording()}
-          type="button"
-        >
-          {voiceButtonLabel(voiceState)}
-        </button>
-        <span>
-          {voiceSupported
-            ? `voice: ${settings?.voice_language ?? "ru"}`
-            : "voice unavailable"}
+  return (
+    <aside id="main-sidebar" ref={sidebarRef} className={`sidebar${isOpen ? " is-open" : ""}`} aria-label="Основная навигация">
+      <div className="sidebar-brand" data-tauri-drag-region>
+        <span className="brand-lockup brand-lockup-wordmark">
+          <img className="brand-logo brand-logo-wordmark" src="/brand/iris-wordmark-light.svg" alt="Iris" />
+        </span>
+        <span className="brand-lockup brand-lockup-mark" aria-hidden="true">
+          <img className="brand-logo brand-logo-mark" src="/brand/iris-mark-light.svg" alt="" aria-hidden="true" />
         </span>
       </div>
-    </section>
+      <nav className="sidebar-nav" aria-label="Разделы приложения">
+        {MAIN_NAVIGATION.map(({ id, label, icon: Icon }) => (
+          <NavigationButton key={id} view={id} icon={Icon} label={label} active={activeView === id} selected={navigationView === id} compact={isCollapsed} onClick={() => onNavigate(id)} />
+        ))}
+      </nav>
+      <div className="sidebar-footer">
+        <div className="sidebar-footer-row">
+          <NavigationButton view="settings" icon={FigmaSettingsIcon} label="Настройки" active={activeView === "settings"} selected={navigationView === "settings"} compact={isCollapsed} iconSize={20} onClick={() => onNavigate("settings")} />
+          <MaterialButton materialKey={"App.button-2"}
+            appearance="quiet"
+            className="icon-button sidebar-collapse-toggle"
+            type="button"
+            aria-label={isCollapsed ? "Развернуть меню" : "Свернуть меню"}
+            aria-pressed={isCollapsed}
+            title={isCollapsed ? "Развернуть меню" : "Свернуть меню"}
+            onClick={(e) => {
+              animateButtonPress(e.currentTarget);
+              onToggleCollapsed();
+            }}
+          >
+            {isCollapsed ? <IconInterfaceCursorArrow2 size={19} aria-hidden="true" /> : <IconInterfaceCursorArrow2 size={19} aria-hidden="true" />}
+          </MaterialButton>
+        </div>
+      </div>
+    </aside>
   );
-}
+});
 
-function voiceButtonLabel(voiceState: VoiceState): string {
-  if (voiceState === "recording") {
-    return "Stop and send";
-  }
-  if (voiceState === "transcribing") {
-    return "Transcribing";
-  }
-  if (voiceState === "thinking") {
-    return "Thinking";
-  }
-  return "Start recording";
-}
-
-function getStringMetadata(event: BackendEvent, key: string): string | null {
-  const value = event.metadata[key];
-  return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function EventsPage({
-  events,
-  onRefreshEvents,
+function NavigationButton({
+  view,
+  icon: Icon,
+  label,
+  active,
+  selected,
+  compact = false,
+  iconSize = 21,
+  onClick,
 }: {
-  events: BackendEvent[];
-  onRefreshEvents: () => Promise<void>;
+  view: AppView;
+  icon: any;
+  label: string;
+  active: boolean;
+  selected: boolean;
+  compact?: boolean;
+  iconSize?: number;
+  onClick: () => void;
 }) {
-  const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
-  const filteredEvents = useMemo(
-    () =>
-      levelFilter === "all"
-        ? events
-        : events.filter((event) => event.level === levelFilter),
-    [events, levelFilter],
-  );
-
+  const hoverTimer = useRef<number>(0);
+  const preload = () => { void preloadView(view)?.catch(() => { /* The route owns loading errors. */ }); };
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
   return (
-    <section className="panel events-panel">
-      <div className="panel-header">
-        <h2>Events</h2>
-        <button className="secondary" onClick={() => void onRefreshEvents()}>
-          Refresh
-        </button>
-      </div>
-
-      <div className="filters">
-        {(["all", "info", "warning", "error", "critical"] as LevelFilter[]).map(
-          (level) => (
-            <button
-              key={level}
-              className={levelFilter === level ? "active" : ""}
-              onClick={() => setLevelFilter(level)}
-            >
-              {level}
-            </button>
-          ),
-        )}
-      </div>
-
-      <div className="event-list">
-        {filteredEvents.length === 0 && (
-          <div className="empty-state">No events for this filter.</div>
-        )}
-        {filteredEvents
-          .slice()
-          .reverse()
-          .map((event) => (
-            <article className={`event-row ${event.level}`} key={event.id}>
-              <div className="event-main">
-                <span className="event-time">{formatTime(event.created_at)}</span>
-                <span className="event-level">{event.level}</span>
-                <span className="event-type">{event.type}</span>
-                <strong>{event.message}</strong>
-              </div>
-              <pre>{JSON.stringify(event.metadata, null, 2)}</pre>
-            </article>
-          ))}
-      </div>
-    </section>
-  );
-}
-
-function SettingsPage({
-  settings,
-  onSettingsChanged,
-}: {
-  settings: PublicSettings | null;
-  onSettingsChanged: (settings: PublicSettings) => void;
-}) {
-  const [model, setModel] = useState("");
-  const [personality, setPersonality] = useState("");
-  const [voiceLanguage, setVoiceLanguage] = useState("ru");
-  const [voiceTtsVoice, setVoiceTtsVoice] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (settings) {
-      setModel(settings.model);
-      setPersonality(settings.personality);
-      setVoiceLanguage(settings.voice_language);
-      setVoiceTtsVoice(settings.voice_tts_voice);
-    }
-  }, [settings]);
-
-  const saveSettings = async () => {
-    setSaving(true);
-    setMessage(null);
-    try {
-      const nextSettings = await updateRuntimeSettings({
-        model,
-        personality,
-        voice_language: voiceLanguage,
-        voice_tts_voice: voiceTtsVoice,
-      });
-      onSettingsChanged(nextSettings);
-      setMessage("Runtime settings saved.");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Failed to save settings.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  if (!settings) {
-    return (
-      <section className="panel">
-        <div className="empty-state">Settings unavailable.</div>
-      </section>
-    );
-  }
-
-  return (
-    <section className="panel settings-panel">
-      <div className="panel-header">
-        <h2>Settings</h2>
-        <span>provider: {settings.provider}</span>
-      </div>
-
-      <div className="settings-grid">
-        <InfoRow label="API key configured" value={boolLabel(settings.api_key_configured)} />
-        <InfoRow label="Chat history limit" value={String(settings.chat_history_limit)} />
-        <InfoRow label="Log level" value={settings.log_level} />
-        <InfoRow
-          label="Voice"
-          value={`${settings.voice_language} / STT ${settings.voice_stt_model} / TTS ${settings.voice_tts_enabled ? "on" : "off"}`}
-        />
-      </div>
-
-      <div className="form-grid">
-        <label>
-          Model
-          <select value={model} onChange={(event) => setModel(event.target.value)}>
-            {settings.available_models.map((availableModel) => (
-              <option key={availableModel} value={availableModel}>
-                {availableModel}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label>
-          Personality
-          <select
-            value={personality}
-            onChange={(event) => setPersonality(event.target.value)}
-          >
-            {settings.available_personalities.map((availablePersonality) => (
-              <option key={availablePersonality} value={availablePersonality}>
-                {availablePersonality}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label>
-          Voice language
-          <select
-            value={voiceLanguage}
-            onChange={(event) => setVoiceLanguage(event.target.value)}
-          >
-            {settings.available_voice_languages.map((availableLanguage) => (
-              <option key={availableLanguage} value={availableLanguage}>
-                {availableLanguage}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label>
-          TTS voice
-          <select
-            value={voiceTtsVoice}
-            onChange={(event) => setVoiceTtsVoice(event.target.value)}
-          >
-            {settings.available_tts_voices.map((availableVoice) => (
-              <option key={availableVoice} value={availableVoice}>
-                {availableVoice}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <button onClick={saveSettings} disabled={saving}>
-          {saving ? "Saving" : "Save runtime settings"}
-        </button>
-      </div>
-
-      {message && <div className="notice">{message}</div>}
-    </section>
-  );
-}
-
-function InfoRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="info-row">
+    <MaterialButton materialKey={`navigation.${view}`}
+      className={`navigation-button${selected ? " is-active" : ""}`}
+      aria-label={label}
+      aria-current={active ? "page" : undefined}
+      data-tooltip={compact ? label : undefined}
+      title={compact ? label : undefined}
+      onPointerEnter={event => {
+        if (event.pointerType === "mouse") hoverTimer.current = window.setTimeout(preload, 70);
+      }}
+      onPointerLeave={() => window.clearTimeout(hoverTimer.current)}
+      onFocus={preload}
+      onClick={(e) => {
+        animateTabSwitch(e.currentTarget);
+        onClick();
+      }}
+    >
+      <Icon size={iconSize} aria-hidden="true" />
       <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
+    </MaterialButton>
   );
 }

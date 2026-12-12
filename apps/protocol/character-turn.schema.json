@@ -1,0 +1,619 @@
+{
+  "$defs": {
+    "AffectCue": {
+      "additionalProperties": false,
+      "properties": {
+        "emotion": {
+          "$ref": "#/$defs/Emotion",
+          "default": "neutral"
+        },
+        "intensity": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Intensity",
+          "type": "number"
+        },
+        "valence": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": -1.0,
+          "title": "Valence",
+          "type": "number"
+        },
+        "arousal": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Arousal",
+          "type": "number"
+        }
+      },
+      "title": "AffectCue",
+      "type": "object"
+    },
+    "CodingDelegationCue": {
+      "description": "Untrusted, optional routing hint from the *same* Character response.\n\nIt is deliberately tolerant of unknown model fields.  The CodingBridge\nvalidates the confidence and the original user request before it can create\na durable task; this cue is never visible to the user or sent to tools.",
+      "properties": {
+        "confidence": {
+          "anyOf": [
+            {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Confidence"
+        }
+      },
+      "title": "CodingDelegationCue",
+      "type": "object"
+    },
+    "CognitiveStateAppraisal": {
+      "description": "Authoritative AI-evaluated emotional and boundary status of Iris.",
+      "properties": {
+        "patience": {
+          "default": 1.0,
+          "description": "Уровень терпения: 1.0 (полное) до 0.0 (исчерпано)",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Patience",
+          "type": "number"
+        },
+        "boundary_violation": {
+          "default": "none",
+          "description": "none|mild|severe",
+          "title": "Boundary Violation",
+          "type": "string"
+        },
+        "offended": {
+          "default": false,
+          "description": "Задета ли/обижена ли Ирис репликой пользователя",
+          "title": "Offended",
+          "type": "boolean"
+        },
+        "grievance_cause": {
+          "anyOf": [
+            {
+              "maxLength": 250,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Причина обиды/недовольства, если есть",
+          "title": "Grievance Cause"
+        },
+        "internal_thought": {
+          "default": "",
+          "description": "Искренняя внутренняя мысль Ирис о диалоге",
+          "maxLength": 300,
+          "title": "Internal Thought",
+          "type": "string"
+        }
+      },
+      "title": "CognitiveStateAppraisal",
+      "type": "object"
+    },
+    "ContinuityCue": {
+      "additionalProperties": false,
+      "properties": {
+        "referenced_memory_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "title": "Referenced Memory Ids",
+          "type": "array"
+        },
+        "referenced_episode_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "title": "Referenced Episode Ids",
+          "type": "array"
+        },
+        "closes_open_loop_ids": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12,
+          "title": "Closes Open Loop Ids",
+          "type": "array"
+        }
+      },
+      "title": "ContinuityCue",
+      "type": "object"
+    },
+    "DeliveryCue": {
+      "additionalProperties": false,
+      "properties": {
+        "pace": {
+          "default": "normal",
+          "pattern": "^(slow|normal|fast)$",
+          "title": "Pace",
+          "type": "string"
+        },
+        "emphasis": {
+          "default": 0.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Emphasis",
+          "type": "number"
+        },
+        "overrides": {
+          "items": {
+            "$ref": "#/$defs/DeliveryOverride"
+          },
+          "maxItems": 3,
+          "title": "Overrides",
+          "type": "array"
+        }
+      },
+      "title": "DeliveryCue",
+      "type": "object"
+    },
+    "DeliveryOverride": {
+      "additionalProperties": false,
+      "description": "Restrained delivery change for one 1-based spoken sentence.",
+      "properties": {
+        "segment": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Segment",
+          "type": "integer"
+        },
+        "pace": {
+          "default": "normal",
+          "pattern": "^(slow|normal|fast)$",
+          "title": "Pace",
+          "type": "string"
+        },
+        "speed": {
+          "anyOf": [
+            {
+              "maximum": 1.3,
+              "minimum": 0.7,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional pitch-preserving speed multiplier for this sentence (0.70–1.30).",
+          "title": "Speed"
+        },
+        "emphasis": {
+          "default": "none",
+          "pattern": "^(none|light|strong)$",
+          "title": "Emphasis",
+          "type": "string"
+        },
+        "pause_before_ms": {
+          "anyOf": [
+            {
+              "maximum": 1200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional silence before this sentence.",
+          "title": "Pause Before Ms"
+        },
+        "pause_after_ms": {
+          "anyOf": [
+            {
+              "maximum": 1200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional silence after this sentence.",
+          "title": "Pause After Ms"
+        }
+      },
+      "required": [
+        "segment"
+      ],
+      "title": "DeliveryOverride",
+      "type": "object"
+    },
+    "DialogueStyleCue": {
+      "additionalProperties": false,
+      "description": "Hidden, episode-scoped request to change Iris's own use of profanity.",
+      "properties": {
+        "mode": {
+          "pattern": "^(street|restrained|clean)$",
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "DialogueStyleCue",
+      "type": "object"
+    },
+    "DiaryProposal": {
+      "description": "Personal diary entry generated by Iris when a moment is meaningful.",
+      "properties": {
+        "should_record": {
+          "default": false,
+          "description": "Создать ли заметку в дневник",
+          "title": "Should Record",
+          "type": "boolean"
+        },
+        "text": {
+          "default": "",
+          "description": "2-4 предложения от первого лица (я, мне, меня)",
+          "maxLength": 600,
+          "title": "Text",
+          "type": "string"
+        },
+        "significance": {
+          "default": 0.5,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Significance",
+          "type": "number"
+        },
+        "primary_emotion": {
+          "default": "neutral",
+          "maxLength": 32,
+          "title": "Primary Emotion",
+          "type": "string"
+        }
+      },
+      "title": "DiaryProposal",
+      "type": "object"
+    },
+    "Emotion": {
+      "enum": [
+        "neutral",
+        "happy",
+        "sad",
+        "angry",
+        "annoyed",
+        "smirk",
+        "thinking",
+        "surprised",
+        "embarrassed",
+        "concerned",
+        "playful",
+        "pouting",
+        "wink",
+        "wink_left",
+        "skeptical",
+        "proud",
+        "sleepy",
+        "excited",
+        "shocked",
+        "touched",
+        "teasing",
+        "relaxed",
+        "curious",
+        "confused",
+        "hurt",
+        "affection",
+        "grateful",
+        "bored",
+        "fatigued",
+        "indignant",
+        "disappointed",
+        "fear"
+      ],
+      "title": "Emotion",
+      "type": "string"
+    },
+    "Gesture": {
+      "enum": [
+        "none",
+        "auto",
+        "talk",
+        "talk_right",
+        "talk_left",
+        "greeting",
+        "greeting_right",
+        "greeting_left",
+        "greeting_casual",
+        "agreement",
+        "disagreement",
+        "question",
+        "question_right",
+        "question_left",
+        "explanation",
+        "explanation_right",
+        "explanation_left",
+        "thinking",
+        "thinking_right",
+        "thinking_left",
+        "surprise",
+        "frustration",
+        "farewell",
+        "farewell_right",
+        "farewell_left",
+        "farewell_casual",
+        "shrug",
+        "nod",
+        "head_scratch",
+        "clapping",
+        "laughing",
+        "thumbs_up",
+        "facepalm",
+        "pointing",
+        "bow",
+        "head_scratch_left",
+        "head_scratch_right",
+        "thumbs_up_left",
+        "thumbs_up_right",
+        "pointing_left",
+        "pointing_right",
+        "facepalm_left",
+        "facepalm_right"
+      ],
+      "title": "Gesture",
+      "type": "string"
+    },
+    "GestureCue": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/Gesture",
+          "default": "auto"
+        },
+        "intensity": {
+          "default": 1.0,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Intensity",
+          "type": "number"
+        },
+        "interrupt": {
+          "default": true,
+          "title": "Interrupt",
+          "type": "boolean"
+        }
+      },
+      "title": "GestureCue",
+      "type": "object"
+    },
+    "Intent": {
+      "enum": [
+        "casual_chat",
+        "question",
+        "task_request",
+        "unknown"
+      ],
+      "title": "Intent",
+      "type": "string"
+    },
+    "MemoryCandidate": {
+      "additionalProperties": false,
+      "description": "A proposed memory, never a direct command to mutate storage.",
+      "properties": {
+        "kind": {
+          "maxLength": 40,
+          "minLength": 1,
+          "title": "Kind",
+          "type": "string"
+        },
+        "subject": {
+          "default": "user",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Subject",
+          "type": "string"
+        },
+        "predicate": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Predicate",
+          "type": "string"
+        },
+        "value_text": {
+          "maxLength": 1000,
+          "minLength": 1,
+          "title": "Value Text",
+          "type": "string"
+        },
+        "importance": {
+          "default": 0.6,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Importance",
+          "type": "number"
+        },
+        "confidence": {
+          "default": 0.7,
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Confidence",
+          "type": "number"
+        },
+        "sensitivity": {
+          "default": "normal",
+          "pattern": "^(normal|sensitive)$",
+          "title": "Sensitivity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "predicate",
+        "value_text"
+      ],
+      "title": "MemoryCandidate",
+      "type": "object"
+    },
+    "MemoryDecisionCue": {
+      "additionalProperties": false,
+      "description": "Optional model assessment; MemoryService remains the authority.",
+      "properties": {
+        "action": {
+          "pattern": "^(accept|reject|clarify)$",
+          "title": "Action",
+          "type": "string"
+        },
+        "reason": {
+          "maxLength": 120,
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "predicate": {
+          "anyOf": [
+            {
+              "maxLength": 200,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Predicate"
+        },
+        "clarification_id": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Clarification Id"
+        }
+      },
+      "required": [
+        "action",
+        "reason"
+      ],
+      "title": "MemoryDecisionCue",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Canonical visible reply plus non-visible character metadata.",
+  "properties": {
+    "protocol_version": {
+      "default": 3,
+      "title": "Protocol Version",
+      "type": "integer"
+    },
+    "reply": {
+      "maxLength": 8000,
+      "minLength": 1,
+      "title": "Reply",
+      "type": "string"
+    },
+    "intent": {
+      "$ref": "#/$defs/Intent",
+      "default": "unknown"
+    },
+    "affect": {
+      "$ref": "#/$defs/AffectCue"
+    },
+    "gesture": {
+      "$ref": "#/$defs/GestureCue"
+    },
+    "delivery": {
+      "$ref": "#/$defs/DeliveryCue"
+    },
+    "continuity": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ContinuityCue"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "memory_candidates": {
+      "items": {
+        "$ref": "#/$defs/MemoryCandidate"
+      },
+      "maxItems": 3,
+      "title": "Memory Candidates",
+      "type": "array"
+    },
+    "memory_decisions": {
+      "items": {
+        "$ref": "#/$defs/MemoryDecisionCue"
+      },
+      "maxItems": 3,
+      "title": "Memory Decisions",
+      "type": "array"
+    },
+    "coding_delegation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CodingDelegationCue"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "dialogue_style": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DialogueStyleCue"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "cognitive_appraisal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CognitiveStateAppraisal"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "diary_note": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DiaryProposal"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "reply"
+  ],
+  "title": "Character Protocol v3",
+  "type": "object",
+  "$id": "https://neuroasist.local/schemas/character-turn-v3.json"
+}

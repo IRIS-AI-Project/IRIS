@@ -1,13 +1,29 @@
 import asyncio
-import contextlib
-import json
+import array
+import gc
+import io
+import logging
+import math
 import re
-import shutil
-import subprocess
+import tempfile
+import threading
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
+
+from apps.backend.app.voice.audio import Pcm16Audio, write_pcm16_wav
+from apps.backend.app.voice.delivery import (
+    MAX_SPEECH_TEMPO,
+    MIN_SPEECH_TEMPO,
+    SpeechEmphasis,
+    SpeechPace,
+)
+from apps.backend.app.voice.style import VoiceStyle
+from apps.backend.app.voice.runtime import NativeVoiceWork
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -17,6 +33,11 @@ class STTResult:
     duration_ms: int
     provider: str
     model: str | None = None
+    raw_text: str | None = None
+    corrections: tuple[dict[str, object], ...] = ()
+    confidence: float | None = None
+    fallback: bool = False
+    fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +50,31 @@ class TTSResult:
     audio_duration_seconds: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class TTSRequest:
+    text: str
+    language: str
+    voice: str
+    style: VoiceStyle | str = VoiceStyle.AUTO
+    pace: SpeechPace | str = SpeechPace.NORMAL
+    tempo: float = 1.0
+    emphasis: SpeechEmphasis | str = SpeechEmphasis.NONE
+    pause_before_ms: int = 0
+    pause_after_ms: int = 100
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+    volume: str = "+0%"
+
+
+@dataclass(frozen=True, slots=True)
+class AudioChunk:
+    data: bytes
+    format: str
+    sequence: int
+    is_final: bool = False
+    metadata: dict | None = None
+
+
 class STTProvider:
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         raise NotImplementedError
@@ -36,10 +82,61 @@ class STTProvider:
     async def preload(self) -> None:
         return None
 
+    async def unload(self) -> None:
+        """Release any resident model while keeping the provider reusable."""
+        return None
+
+    async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
+        with tempfile.TemporaryDirectory(prefix="neuroasist-stt-") as directory:
+            path = Path(directory) / "input.wav"
+            write_pcm16_wav(path, audio)
+            return await self.transcribe(path, language)
+
 
 class TTSProvider:
-    async def synthesize(self, text: str, voice: str, output_path: Path) -> TTSResult:
+    @property
+    def name(self) -> str:
+        return self.__class__.__name__.removesuffix("Provider").lower()
+
+    @property
+    def output_format(self) -> str:
+        return "wav"
+
+    @property
+    def file_extension(self) -> str:
+        return ".wav"
+
+    async def preload(self) -> None:
+        return None
+
+    async def unload(self) -> None:
+        """Release any resident model while keeping the provider reusable."""
+        return None
+
+    def resolve_voice(self, language: str, requested_voice: str | None = None) -> str:
+        return requested_voice or language
+
+    async def synthesize(
+        self, text: str, voice: str, output_path: Path, style: VoiceStyle | str = VoiceStyle.AUTO
+    ) -> TTSResult:
         raise NotImplementedError
+
+    async def stream(self, request: TTSRequest):
+        raise NotImplementedError
+
+
+    def supports_native_streaming(self, voice: str | None = None) -> bool:
+        return False
+
+    def live_streaming_profile(self, voice: str | None = None) -> dict[str, Any] | None:
+        return None
+
+    def sample_rate_for_voice(self, voice: str | None = None) -> int:
+        return int(getattr(self, "sample_rate", 24000))
+
+    async def stream_live(self, request: TTSRequest):
+        async for chunk in self.stream(request):
+            yield chunk
 
 
 class MockSTTProvider(STTProvider):
@@ -50,11 +147,27 @@ class MockSTTProvider(STTProvider):
             duration_ms=0,
             provider="mock",
             model="mock",
+            confidence=1.0,
         )
 
 
 class MockTTSProvider(TTSProvider):
-    async def synthesize(self, text: str, voice: str, output_path: Path) -> TTSResult:
+    @property
+    def name(self) -> str:
+        return "mock"
+
+    async def stream(self, request: TTSRequest):
+        output = io.BytesIO()
+        with wave.open(output, "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(16000)
+            audio.writeframes(b"\x00\x00" * 1600)
+        yield AudioChunk(output.getvalue(), "wav", 0, is_final=True)
+
+    async def synthesize(
+        self, text: str, voice: str, output_path: Path, style: VoiceStyle | str = VoiceStyle.AUTO
+    ) -> TTSResult:
         started = time.perf_counter()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with wave.open(str(output_path), "wb") as audio:
@@ -82,13 +195,34 @@ class FasterWhisperSTTProvider(STTProvider):
         self._device = device
         self._compute_type = compute_type
         self._model = None
+        self._selected_device: str | None = None
+        self._selected_compute_type: str | None = None
+        self._model_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
 
     async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         started = time.perf_counter()
-        return await asyncio.to_thread(self._transcribe_sync, audio_path, language, started)
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
 
     async def preload(self) -> None:
-        await asyncio.to_thread(self._ensure_model)
+        await self._native_work.run(self._preload_sync)
+
+    def _preload_sync(self) -> None:
+        with self._model_lock:
+            self._ensure_model()
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._model_lock:
+            model = self._model
+            self._model = None
+            self._selected_device = None
+            self._selected_compute_type = None
+        del model
+        gc.collect()
 
     def _ensure_model(self):
         try:
@@ -97,14 +231,58 @@ class FasterWhisperSTTProvider(STTProvider):
             raise RuntimeError("faster-whisper is not installed") from exc
 
         if self._model is None:
-            self._model = WhisperModel(
-                self._model_name,
-                device=self._device,
-                compute_type=self._compute_type,
-            )
+            candidates = [(self._device, self._compute_type)]
+            if self._device == "auto":
+                candidates = [("cuda", "int8_float16"), ("cpu", "int8")]
+            last_error: Exception | None = None
+            for device, compute_type in candidates:
+                try:
+                    self._model = WhisperModel(
+                        self._model_name,
+                        device=device,
+                        compute_type=compute_type,
+                    )
+                    self._selected_device = device
+                    self._selected_compute_type = compute_type
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    logger.warning(
+                        "FasterWhisper model load failed: model=%s device=%s compute_type=%s error_type=%s",
+                        self._model_name,
+                        device,
+                        compute_type,
+                        type(exc).__name__,
+                    )
+            if self._model is None:
+                raise RuntimeError("faster-whisper model could not be loaded") from last_error
         return self._model
 
     def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
+        with self._model_lock:
+            try:
+                return self._transcribe_with_current_model(audio_path, language, started)
+            except Exception as exc:
+                if not self._should_retry_stt_on_cpu(exc):
+                    raise
+                logger.info(
+                    "FasterWhisper CUDA runtime failed, retrying on CPU: model=%s "
+                    "device=%s compute_type=%s error_type=%s",
+                    self._model_name,
+                    self._selected_device,
+                    self._selected_compute_type,
+                    type(exc).__name__,
+                )
+                model = self._model
+                self._model = None
+                self._device = "cpu"
+                self._compute_type = "int8"
+                self._selected_device = None
+                self._selected_compute_type = None
+                del model
+                return self._transcribe_with_current_model(audio_path, language, started)
+
+    def _transcribe_with_current_model(self, audio_path: Path, language: str, started: float) -> STTResult:
         model = self._ensure_model()
         selected_language = None if language == "auto" else language
         segments, info = model.transcribe(
@@ -124,7 +302,18 @@ class FasterWhisperSTTProvider(STTProvider):
             compression_ratio_threshold=2.4,
             log_prob_threshold=-1.0,
         )
-        text = " ".join(segment.text.strip() for segment in segments).strip()
+        segment_list = list(segments)
+        text = " ".join(segment.text.strip() for segment in segment_list).strip()
+        confidence_values: list[float] = []
+        for segment in segment_list:
+            avg_logprob = getattr(segment, "avg_logprob", None)
+            no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
+            if avg_logprob is None:
+                continue
+            confidence_values.append(
+                max(0.0, min(1.0, math.exp(max(-10.0, min(0.0, float(avg_logprob))))))
+                * max(0.0, min(1.0, 1.0 - float(no_speech_prob)))
+            )
         detected_language = getattr(info, "language", None) or selected_language or "auto"
         return STTResult(
             text=text,
@@ -132,6 +321,7 @@ class FasterWhisperSTTProvider(STTProvider):
             duration_ms=int((time.perf_counter() - started) * 1000),
             provider="faster_whisper",
             model=self._model_name,
+            confidence=(sum(confidence_values) / len(confidence_values)) if confidence_values else None,
         )
 
     def _initial_prompt(self, language: str | None) -> str | None:
@@ -139,342 +329,754 @@ class FasterWhisperSTTProvider(STTProvider):
             return self._RUSSIAN_PROMPT
         return None
 
+    def _should_retry_stt_on_cpu(self, exc: Exception) -> bool:
+        if self._device != "auto" or self._selected_device != "cuda":
+            return False
+        message = str(exc).lower()
+        cuda_markers = (
+            "cuda",
+            "cublas",
+            "cudnn",
+            "cufft",
+            "curand",
+            "cusolver",
+            "cusparse",
+            ".dll",
+            "library",
+        )
+        return any(marker in message for marker in cuda_markers)
 
-class EdgeTTSProvider(TTSProvider):
-    _STREAM_IDLE_TIMEOUT_SECONDS = 4
-    _POST_AUDIO_IDLE_TIMEOUT_SECONDS = 0.5
-    _MAX_CHUNK_CHARS = 90
-    _MAX_CHUNK_WORDS = 18
-    _CHUNK_RETRIES = 2
-    _CHUNK_PAUSE_SECONDS = 0.15
-    _RATE = "+20%"
-    _VOICE_FALLBACKS = {
-        "ru-RU-SvetlanaNeural": [
-            "en-US-EmmaMultilingualNeural",
-            "en-US-AvaMultilingualNeural",
-        ],
-        "ru-RU-DmitryNeural": [
-            "en-US-AndrewMultilingualNeural",
-            "en-US-BrianMultilingualNeural",
-        ],
-    }
 
-    async def synthesize(self, text: str, voice: str, output_path: Path) -> TTSResult:
+class Qwen3ASRProvider(STTProvider):
+    """Optional local Qwen3-ASR adapter used for Russian benchmark/fallback runs.
+
+    ``qwen-asr`` is intentionally imported lazily. The default installation
+    stays lightweight, while a machine with the optional package can select
+    ``qwen3_asr`` through ``VOICE_STT_PROVIDER`` or the fallback setting.
+    """
+
+    _LANGUAGES = {"ru": "Russian", "en": "English"}
+
+    def __init__(self, model_name: str, device: str) -> None:
+        if device not in {"cpu", "cuda", "auto"}:
+            raise ValueError("VOICE_STT_DEVICE must be one of: cpu, cuda, auto")
+        self._model_name = (
+            model_name
+            if model_name and model_name not in {"v3_rnnt", "v3_e2e_rnnt"}
+            else "Qwen/Qwen3-ASR-1.7B"
+        )
+        self._device = device
+        self._model = None
+        self._selected_device: str | None = None
+        self._model_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
+
+    async def transcribe(self, audio_path: Path, language: str) -> STTResult:
         started = time.perf_counter()
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
+
+    async def preload(self) -> None:
+        await self._native_work.run(self._preload_sync)
+
+    def _preload_sync(self) -> None:
+        with self._model_lock:
+            self._ensure_model()
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._model_lock:
+            model = self._model
+            selected_device = self._selected_device
+            self._model = None
+            self._selected_device = None
+        del model
+        gc.collect()
+        if selected_device and selected_device.startswith("cuda"):
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                logger.debug("Could not clear unused CUDA cache after Qwen unload", exc_info=True)
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        return {
+            "provider": "qwen3_asr",
+            "model": self._model_name,
+            "device": self._selected_device or self._device,
+        }
+
+    def _ensure_model(self):
         try:
-            import edge_tts
+            import torch
+            from qwen_asr import Qwen3ASRModel
         except ImportError as exc:
-            raise RuntimeError("edge-tts is not installed") from exc
+            raise RuntimeError(
+                "Qwen3-ASR is not installed; install the optional qwen-asr package"
+            ) from exc
 
-        chunks = self._prepare_chunks(text)
-        chunk_paths: list[Path] = []
-        chunk_durations: list[float | None] = []
-        final_temp_path = output_path.with_name(
-            f"{output_path.stem}.tmp{output_path.suffix}"
-        )
-        final_temp_path.unlink(missing_ok=True)
-        selected_voice = voice
-        try:
-            for index, chunk in enumerate(chunks):
-                chunk_path = output_path.with_name(
-                    f"{output_path.stem}.part{index:03d}{output_path.suffix}"
-                )
-                tts_chunk = _prepare_edge_tts_chunk(chunk)
-                chunk_duration, selected_voice = await self._synthesize_chunk(
-                    edge_tts,
-                    tts_chunk,
-                    voice,
-                    chunk_path,
-                )
-                chunk_paths.append(chunk_path)
-                chunk_durations.append(chunk_duration)
-
-            if len(chunk_paths) == 1:
-                chunk_paths[0].replace(final_temp_path)
-                chunk_paths = []
-            else:
-                await asyncio.to_thread(self._concat_mp3_chunks, chunk_paths, final_temp_path)
-
-            audio_duration_seconds = await asyncio.to_thread(
-                self._validate_audio_path,
-                final_temp_path,
-                "edge-tts returned invalid audio",
+        with self._model_lock:
+            if self._model is not None:
+                return self._model
+            selected_device = self._device
+            if selected_device == "auto":
+                selected_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+            elif selected_device == "cuda":
+                selected_device = "cuda:0"
+            dtype = torch.bfloat16 if selected_device.startswith("cuda") else torch.float32
+            self._model = Qwen3ASRModel.from_pretrained(
+                self._model_name,
+                dtype=dtype,
+                device_map=selected_device,
+                max_inference_batch_size=1,
+                max_new_tokens=256,
             )
-            self._validate_concatenated_duration(audio_duration_seconds, chunk_durations)
-            final_temp_path.replace(output_path)
-        finally:
-            for chunk_path in chunk_paths:
-                chunk_path.unlink(missing_ok=True)
-            final_temp_path.unlink(missing_ok=True)
+            self._selected_device = selected_device
+        return self._model
 
-        return TTSResult(
-            audio_path=output_path,
+    def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
+        with self._model_lock:
+            model = self._ensure_model()
+            selected_language = self._LANGUAGES.get(language)
+            results = model.transcribe(audio=str(audio_path), language=selected_language)
+        first = results[0] if isinstance(results, (list, tuple)) else results
+        text = str(getattr(first, "text", first)).strip()
+        detected_language = str(getattr(first, "language", None) or language or "auto")
+        return STTResult(
+            text=text,
+            language=detected_language,
             duration_ms=int((time.perf_counter() - started) * 1000),
-            provider="edge_tts",
-            voice=selected_voice,
-            chunks_count=len(chunks),
-            audio_duration_seconds=audio_duration_seconds,
+            provider="qwen3_asr",
+            model=self._model_name,
         )
 
-    def _prepare_chunks(self, text: str) -> list[str]:
-        chunks = split_tts_chunks(
-            text,
-            max_chars=self._MAX_CHUNK_CHARS,
-            max_words=self._MAX_CHUNK_WORDS,
-        )
-        if len(chunks) > 1 and shutil.which("ffmpeg") is None:
-            return [text]
-        return chunks
 
-    async def _synthesize_chunk(
+class FallbackSTTProvider(STTProvider):
+    """Run a configured secondary model only when the primary looks uncertain."""
+
+    def __init__(
         self,
-        edge_tts,
-        text: str,
-        voice: str,
-        output_path: Path,
-    ) -> tuple[float | None, str]:
-        last_error: Exception | None = None
-        for candidate_voice in self._candidate_voices(voice):
-            for _ in range(self._CHUNK_RETRIES + 1):
-                output_path.unlink(missing_ok=True)
+        primary: STTProvider,
+        fallback: STTProvider,
+        *,
+        confidence_threshold: float = 0.60,
+        min_rms: float = 0.008,
+    ) -> None:
+        self.primary = primary
+        self.fallback = fallback
+        self.confidence_threshold = confidence_threshold
+        self.min_rms = min_rms
+
+    async def preload(self) -> None:
+        # Keep the secondary model cold until it is actually needed. This is
+        # important for a live session's startup time and resident memory.
+        await self.primary.preload()
+
+    async def unload(self) -> None:
+        seen: set[int] = set()
+        for provider in (self.primary, self.fallback):
+            if id(provider) in seen:
+                continue
+            seen.add(id(provider))
+            await provider.unload()
+
+    async def transcribe(self, audio_path: Path, language: str) -> STTResult:
+        primary_result = await self.primary.transcribe(audio_path, language)
+        reason = self._fallback_reason(primary_result, None)
+        if reason is None:
+            return primary_result
+        return await self._run_fallback(primary_result, audio_path, language, reason)
+
+    async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
+        primary_result = await self.primary.transcribe_pcm16(audio, language)
+        reason = self._fallback_reason(primary_result, self._rms(audio))
+        if reason is None:
+            return primary_result
+        try:
+            fallback_result = await self.fallback.transcribe_pcm16(audio, language)
+        except Exception as exc:
+            logger.warning(
+                "STT fallback failed; keeping primary result: provider=%s error_type=%s",
+                getattr(self.fallback, "name", self.fallback.__class__.__name__),
+                type(exc).__name__,
+            )
+            return replace(primary_result, fallback_reason=f"{reason}:unavailable")
+        return replace(fallback_result, fallback=True, fallback_reason=reason)
+
+    async def _run_fallback(
+        self,
+        primary_result: STTResult,
+        audio_path: Path,
+        language: str,
+        reason: str,
+    ) -> STTResult:
+        try:
+            fallback_result = await self.fallback.transcribe(audio_path, language)
+        except Exception as exc:
+            logger.warning(
+                "STT fallback failed; keeping primary result: provider=%s error_type=%s",
+                self.fallback.__class__.__name__,
+                type(exc).__name__,
+            )
+            return replace(primary_result, fallback_reason=f"{reason}:unavailable")
+        return replace(fallback_result, fallback=True, fallback_reason=reason)
+
+    def _fallback_reason(self, result: STTResult, rms: float | None) -> str | None:
+        if not result.text.strip():
+            return "empty_result"
+        if result.confidence is not None and result.confidence < self.confidence_threshold:
+            return "low_confidence"
+        if rms is not None and rms < self.min_rms:
+            return "low_snr"
+        return None
+
+    @staticmethod
+    def _rms(audio: Pcm16Audio) -> float:
+        samples = array.array("h")
+        samples.frombytes(audio.data)
+        if not samples:
+            return 0.0
+        return math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768.0
+
+
+class GigaAMSTTProvider(STTProvider):
+    """Russian-first local ASR backed by GigaAM v3."""
+
+    _SAMPLE_RATE = 16000
+    _MAX_SHORT_SECONDS = 24
+
+    def __init__(self, model_name: str, device: str) -> None:
+        if device not in {"cpu", "cuda", "auto"}:
+            raise ValueError("VOICE_STT_DEVICE must be one of: cpu, cuda, auto")
+        self._model_name = model_name
+        self._device = device
+        self._model = None
+        self._selected_device: str | None = None
+        self._load_lock = threading.Lock()
+        self._inference_lock = threading.Lock()
+        self._warmup_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
+        self._native_work = NativeVoiceWork()
+        self._warmed_up = False
+        self._warmup_duration_ms: int | None = None
+
+    async def transcribe(self, audio_path: Path, language: str) -> STTResult:
+        started = time.perf_counter()
+        return await self._native_work.run(self._transcribe_sync, audio_path, language, started)
+
+    async def transcribe_pcm16(self, audio: Pcm16Audio, language: str) -> STTResult:
+        started = time.perf_counter()
+        return await self._native_work.run(self._transcribe_pcm_sync, audio, language, started)
+
+    async def preload(self) -> None:
+        await self._native_work.run(self._preload_sync)
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        return {
+            "provider": "gigaam",
+            "model": self._model_name,
+            "device": self._selected_device or self._device,
+            "warmed_up": self._warmed_up,
+            "warmup_duration_ms": self._warmup_duration_ms,
+        }
+
+    def _preload_sync(self) -> None:
+        with self._lifecycle_lock:
+            self._ensure_model()
+            if self._warmed_up:
+                return
+            with self._warmup_lock:
+                if self._warmed_up:
+                    return
+                started = time.perf_counter()
+                # A short silence exercises preprocessing, encoder and RNNT decode
+                # without persisting microphone audio or creating a temporary WAV.
+                model = self._ensure_model()
+                if all(hasattr(model, name) for name in ("_device", "_dtype", "_decode", "forward")):
+                    self._transcribe_pcm_sync(
+                        Pcm16Audio(b"\x00\x00" * 6_400),
+                        "ru",
+                        started,
+                    )
+                self._warmup_duration_ms = int((time.perf_counter() - started) * 1000)
+                self._warmed_up = True
+                logger.info(
+                    "GigaAM STT warmed up: model=%s device=%s duration_ms=%s",
+                    self._model_name,
+                    self._selected_device,
+                    self._warmup_duration_ms,
+                )
+
+    async def unload(self) -> None:
+        await self._native_work.drain()
+        await asyncio.to_thread(self._unload_sync)
+
+    def _unload_sync(self) -> None:
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                with self._load_lock:
+                    model = self._model
+                    selected_device = self._selected_device
+                    self._model = None
+                    self._selected_device = None
+                    self._warmed_up = False
+                    self._warmup_duration_ms = None
+        del model
+        gc.collect()
+        if selected_device == "cuda":
+            try:
+                import torch
+
+                torch.cuda.empty_cache()
+            except Exception:
+                logger.debug("Could not clear unused CUDA cache after GigaAM unload", exc_info=True)
+
+    def _ensure_model(self):
+        try:
+            import gigaam
+        except ImportError as exc:
+            raise RuntimeError("GigaAM is not installed") from exc
+
+        if self._model is not None:
+            return self._model
+        with self._load_lock:
+            if self._model is not None:
+                return self._model
+            candidates = [self._device]
+            if self._device == "auto":
+                candidates = ["cuda", "cpu"]
+            last_error: Exception | None = None
+            for device in candidates:
                 try:
-                    audio_bytes, _stream_completed = await self._write_stream_to_file(
-                        edge_tts,
-                        text,
-                        candidate_voice,
-                        output_path,
+                    self._model = gigaam.load_model(
+                        self._model_name,
+                        device=device,
+                        fp16_encoder=device == "cuda",
+                        use_flash=False,
                     )
-                    audio_duration_seconds = await asyncio.to_thread(
-                        self._validate_chunk_audio_path,
-                        output_path,
-                        text,
-                        "edge-tts returned invalid audio for chunk",
+                    self._selected_device = device
+                    logger.info(
+                        "GigaAM STT model loaded: model=%s device=%s",
+                        self._model_name,
+                        device,
                     )
+                    break
                 except Exception as exc:
                     last_error = exc
-                    output_path.unlink(missing_ok=True)
-                    continue
+                    logger.warning(
+                        "GigaAM model load failed: model=%s device=%s error_type=%s",
+                        self._model_name,
+                        device,
+                        type(exc).__name__,
+                    )
+            if self._model is None:
+                raise RuntimeError("GigaAM model could not be loaded") from last_error
+        return self._model
 
-                if audio_bytes > 0:
-                    return audio_duration_seconds, candidate_voice
-
-        output_path.unlink(missing_ok=True)
-        raise RuntimeError("edge-tts returned no audio for chunk") from last_error
-
-    def _candidate_voices(self, voice: str) -> list[str]:
-        return [voice, *self._VOICE_FALLBACKS.get(voice, [])]
-
-    async def _write_stream_to_file(
-        self,
-        edge_tts,
-        text: str,
-        voice: str,
-        output_path: Path,
-    ) -> tuple[int, bool]:
-        communicate = edge_tts.Communicate(text, voice, rate=self._RATE)
-        audio_bytes = 0
-        stream_completed = False
-        stream = communicate.stream()
-        try:
-            with output_path.open("wb") as output:
-                while True:
-                    try:
-                        message = await asyncio.wait_for(
-                            anext(stream),
-                            timeout=(
-                                self._POST_AUDIO_IDLE_TIMEOUT_SECONDS
-                                if audio_bytes > 0
-                                else self._STREAM_IDLE_TIMEOUT_SECONDS
-                            ),
-                        )
-                    except StopAsyncIteration:
-                        stream_completed = True
-                        break
-                    except TimeoutError:
-                        # Some Edge endpoints deliver a complete MP3 and then leave the
-                        # websocket open instead of ending the async iterator.  The
-                        # audio validator below is the reliable completeness check;
-                        # treating the missing EOF as a hard failure discarded valid
-                        # audio and multiplied the delay through every retry/fallback.
-                        if audio_bytes > 0:
-                            break
+    def _transcribe_sync(self, audio_path: Path, language: str, started: float) -> STTResult:
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                try:
+                    text = self._transcribe_with_current_model(audio_path)
+                except Exception as exc:
+                    if not self._should_retry_on_cpu(exc):
                         raise
+                    logger.info(
+                        "GigaAM CUDA runtime failed, retrying on CPU: model=%s error_type=%s",
+                        self._model_name,
+                        type(exc).__name__,
+                    )
+                    model = self._model
+                    self._model = None
+                    self._device = "cpu"
+                    self._selected_device = None
+                    del model
+                    text = self._transcribe_with_current_model(audio_path)
+        return STTResult(
+            text=text,
+            language="ru" if language == "auto" else language,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            provider="gigaam",
+            model=self._model_name,
+        )
 
-                    if message.get("type") != "audio":
-                        continue
-                    data = message.get("data", b"")
-                    if data:
-                        output.write(data)
-                        audio_bytes += len(data)
-        finally:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(stream.aclose(), timeout=1.0)
-
-        return audio_bytes, stream_completed
-
-    def _validate_audio_path(self, audio_path: Path, error_message: str) -> float | None:
-        if audio_path.stat().st_size <= 0:
-            raise RuntimeError(error_message)
-        audio_duration_seconds = self._probe_duration(audio_path)
-        if audio_duration_seconds is not None and audio_duration_seconds <= 0:
-            raise RuntimeError(error_message)
-        return audio_duration_seconds
-
-    def _validate_chunk_audio_path(
+    def _transcribe_pcm_sync(
         self,
-        audio_path: Path,
-        text: str,
-        error_message: str,
-    ) -> float | None:
-        audio_duration_seconds = self._validate_audio_path(audio_path, error_message)
-        if audio_duration_seconds is None:
-            return None
-        minimum_duration_seconds = _minimum_tts_duration_seconds(text)
-        if audio_duration_seconds < minimum_duration_seconds:
-            raise RuntimeError(
-                f"{error_message}: audio duration {audio_duration_seconds:.2f}s "
-                f"is shorter than expected {minimum_duration_seconds:.2f}s"
-            )
-        return audio_duration_seconds
+        audio: Pcm16Audio,
+        language: str,
+        started: float,
+    ) -> STTResult:
+        with self._lifecycle_lock:
+            with self._inference_lock:
+                try:
+                    text = self._transcribe_pcm_with_current_model(audio)
+                except Exception as exc:
+                    if not self._should_retry_on_cpu(exc):
+                        raise
+                    logger.info(
+                        "GigaAM CUDA runtime failed to retry PCM inference on CPU: model=%s error_type=%s",
+                        self._model_name,
+                        type(exc).__name__,
+                    )
+                    model = self._model
+                    self._model = None
+                    self._device = "cpu"
+                    self._selected_device = None
+                    del model
+                    text = self._transcribe_pcm_with_current_model(audio)
+        return STTResult(
+            text=text,
+            language="ru" if language == "auto" else language,
+            duration_ms=int((time.perf_counter() - started) * 1000),
+            provider="gigaam",
+            model=self._model_name,
+        )
 
-    def _validate_concatenated_duration(
-        self,
-        audio_duration_seconds: float | None,
-        chunk_durations: list[float | None],
-    ) -> None:
-        if audio_duration_seconds is None or any(duration is None for duration in chunk_durations):
-            return
-        expected_duration_seconds = sum(duration for duration in chunk_durations if duration is not None)
-        if expected_duration_seconds <= 0:
-            return
-        if audio_duration_seconds < expected_duration_seconds * 0.85:
-            raise RuntimeError(
-                "edge-tts returned incomplete concatenated audio: "
-                f"final duration {audio_duration_seconds:.2f}s, "
-                f"chunks duration {expected_duration_seconds:.2f}s"
-            )
-
-    def _concat_mp3_chunks(self, chunk_paths: list[Path], output_path: Path) -> None:
-        if shutil.which("ffmpeg") is None:
-            raise RuntimeError("ffmpeg is required to concatenate TTS chunks")
-
-        silence_path = output_path.with_suffix(".silence.mp3")
+    def _transcribe_with_current_model(self, audio_path: Path) -> str:
+        model = self._ensure_model()
         try:
-            self._write_silence_chunk(silence_path)
-            concat_paths: list[Path] = []
-            for index, chunk_path in enumerate(chunk_paths):
-                concat_paths.append(chunk_path)
-                if index < len(chunk_paths) - 1:
-                    concat_paths.append(silence_path)
+            return self._transcribe_short(model, audio_path)
+        except ValueError as exc:
+            if "too long wav" not in str(exc).lower():
+                raise
+        return self._transcribe_long(model, audio_path)
 
-            inputs: list[str] = []
-            filter_inputs: list[str] = []
-            for index, chunk_path in enumerate(concat_paths):
-                inputs.extend(["-i", str(chunk_path)])
-                filter_inputs.append(f"[{index}:a]")
-            filter_complex = (
-                "".join(filter_inputs)
-                + f"concat=n={len(concat_paths)}:v=0:a=1[a]"
-            )
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    *inputs,
-                    "-filter_complex",
-                    filter_complex,
-                    "-map",
-                    "[a]",
-                    "-vn",
-                    "-acodec",
-                    "libmp3lame",
-                    "-b:a",
-                    "48k",
-                    "-ar",
-                    "24000",
-                    "-ac",
-                    "1",
-                    str(output_path),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        finally:
-            silence_path.unlink(missing_ok=True)
+    def _transcribe_pcm_with_current_model(self, audio: Pcm16Audio) -> str:
+        model = self._ensure_model()
+        max_bytes = self._MAX_SHORT_SECONDS * self._SAMPLE_RATE * 2
+        if len(audio.data) <= max_bytes:
+            return self._transcribe_short_pcm(model, audio.data)
+        texts = [
+            self._transcribe_short_pcm(model, chunk)
+            for chunk in self._split_pcm16_on_quiet(audio.data, overlap_seconds=0.75)
+        ]
+        return self._merge_overlapped_texts(texts)
 
-    def _write_silence_chunk(self, output_path: Path) -> None:
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "anullsrc=r=24000:cl=mono",
-                "-t",
-                str(self._CHUNK_PAUSE_SECONDS),
-                "-acodec",
-                "libmp3lame",
-                "-b:a",
-                "48k",
-                "-ar",
-                "24000",
-                "-ac",
-                "1",
-                str(output_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
+    @staticmethod
+    def _transcribe_short_pcm(model: Any, pcm16: bytes) -> str:
+        import torch
+
+        samples = array.array("h")
+        samples.frombytes(pcm16)
+        waveform = torch.tensor(samples, dtype=torch.float32).div_(32768.0)
+        waveform = waveform.to(model._device).to(model._dtype).unsqueeze(0)
+        length = torch.tensor([waveform.shape[-1]], device=model._device)
+        with torch.inference_mode():
+            encoded, encoded_len = model.forward(waveform, length)
+            text, _words = model._decode(encoded, encoded_len, length, False)[0]
+        return str(text).strip()
+
+    @staticmethod
+    def _transcribe_short(model: Any, audio_path: Path) -> str:
+        result = model.transcribe(str(audio_path))
+        return str(getattr(result, "text", result)).strip()
+
+    def _transcribe_long(self, model: Any, audio_path: Path) -> str:
+        pcm16 = self._decode_pcm16(audio_path)
+        chunks = self._split_pcm16_on_quiet(pcm16, overlap_seconds=0.75)
+        texts: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="neuroasist-gigaam-") as temp_dir:
+            for index, chunk in enumerate(chunks):
+                chunk_path = Path(temp_dir) / f"chunk-{index:03d}.wav"
+                with wave.open(str(chunk_path), "wb") as audio:
+                    audio.setnchannels(1)
+                    audio.setsampwidth(2)
+                    audio.setframerate(self._SAMPLE_RATE)
+                    audio.writeframes(chunk)
+                text = self._transcribe_short(model, chunk_path)
+                if text:
+                    texts.append(text)
+        return self._merge_overlapped_texts(texts)
+
+    def _decode_pcm16(self, audio_path: Path) -> bytes:
+        from apps.backend.app.voice.audio import decode_audio_file
+        return decode_audio_file(audio_path).data
+
+    def _split_pcm16_on_quiet(self, pcm16: bytes, *, overlap_seconds: float = 0.0) -> list[bytes]:
+        samples = array.array("h")
+        samples.frombytes(pcm16)
+        max_samples = self._MAX_SHORT_SECONDS * self._SAMPLE_RATE
+        if len(samples) <= max_samples:
+            return [pcm16]
+
+        min_chunk = 16 * self._SAMPLE_RATE
+        max_chunk = 23 * self._SAMPLE_RATE
+        min_tail = 5 * self._SAMPLE_RATE
+        frame = self._SAMPLE_RATE // 10
+        overlap_samples = max(0, round(overlap_seconds * self._SAMPLE_RATE))
+        chunks: list[bytes] = []
+        start = 0
+        while len(samples) - start > max_samples:
+            search_start = start + min_chunk
+            search_end = min(start + max_chunk, len(samples) - min_tail)
+            if search_end <= search_start:
+                cut = min(start + max_chunk, len(samples))
+            else:
+                candidates = range(search_start, search_end - frame + 1, frame)
+                quiet_start = min(
+                    candidates,
+                    key=lambda offset: sum(value * value for value in samples[offset : offset + frame]),
+                )
+                cut = quiet_start + frame // 2
+            chunks.append(samples[max(0, start - overlap_samples):cut].tobytes())
+            start = cut
+        if start < len(samples):
+            chunks.append(samples[max(0, start - overlap_samples):].tobytes())
+        return chunks
+
+    @staticmethod
+    def _merge_overlapped_texts(texts: list[str]) -> str:
+        merged: list[str] = []
+        for text in texts:
+            tokens = text.split()
+            if not tokens:
+                continue
+            overlap = 0
+            max_overlap = min(8, len(merged), len(tokens))
+            for size in range(max_overlap, 0, -1):
+                if [item.casefold() for item in merged[-size:]] == [item.casefold() for item in tokens[:size]]:
+                    overlap = size
+                    break
+            merged.extend(tokens[overlap:])
+        return " ".join(merged).strip()
+
+    def _should_retry_on_cpu(self, exc: Exception) -> bool:
+        if self._device != "auto" or self._selected_device != "cuda":
+            return False
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in ("cuda", "cublas", "cudnn", "out of memory", "driver")
         )
 
-    def _probe_duration(self, audio_path: Path) -> float | None:
-        if shutil.which("ffprobe") is None:
-            return None
 
-        completed = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "json",
-                str(audio_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
+def one_pole_highpass(samples: Any, sample_rate: int, cutoff_hz: float):
+    """Closed-form equivalent of ``y[n] = a * (y[n-1] + x[n] - x[n-1])``.
+
+    The recurrence used to be evaluated in a Python loop over every sample on
+    the live TTS path, which costs tens of milliseconds per segment. Expanding
+    it gives ``y[i] = a^(i+1) * (carry + sum_j a^-j * d[j])``, which vectorises,
+    but ``a^-j`` overflows on long signals. Working in blocks keeps that factor
+    inside a narrow range, so the result matches the scalar loop to well below
+    the int16 quantisation step while numpy does the work.
+    """
+    import numpy as np
+
+    if cutoff_hz <= 0 or sample_rate <= 0 or len(samples) < 2:
+        return samples
+    source = np.asarray(samples)
+    signal = source.astype(np.float64, copy=False)
+    rc = 1.0 / (2.0 * np.pi * cutoff_hz)
+    alpha = rc / (rc + 1.0 / sample_rate)
+    decay = -float(np.log(alpha)) if 0.0 < alpha < 1.0 else 0.0
+    if decay <= 0.0:
+        return samples
+    # Cap the spread of a^-j at e^18 so float64 keeps ~8 significant digits.
+    block = int(min(8192.0, max(2.0, 1.0 + 18.0 / decay)))
+
+    deltas = np.empty_like(signal)
+    deltas[0] = 0.0
+    np.subtract(signal[1:], signal[:-1], out=deltas[1:])
+
+    output = np.empty_like(signal)
+    output[0] = signal[0]
+    carry = float(signal[0])
+    index = 1
+    total = len(signal)
+    while index < total:
+        span = min(block, total - index)
+        growth = alpha ** np.arange(span, dtype=np.float64)
+        chunk = (alpha * growth) * (
+            carry + np.cumsum(deltas[index : index + span] / growth)
         )
-        payload = json.loads(completed.stdout)
-        return float(payload["format"]["duration"])
+        output[index : index + span] = chunk
+        carry = float(chunk[-1])
+        index += span
+    if np.issubdtype(source.dtype, np.floating):
+        return output.astype(source.dtype, copy=False)
+    return output
 
 
-def split_tts_chunks(text: str, max_chars: int = 60, max_words: int = 12) -> list[str]:
+def waveform_to_wav_bytes(waveform: Any, sample_rate: int) -> bytes:
+    import numpy as np
+
+    value = waveform
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if hasattr(value, "cpu"):
+        value = value.cpu()
+    if hasattr(value, "numpy"):
+        samples = value.numpy()
+    else:
+        samples = np.asarray(value)
+    samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(sample_rate)
+        audio.writeframes(pcm.tobytes())
+    return output.getvalue()
+
+
+def wav_duration_seconds(wav_bytes: bytes) -> float:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as audio:
+        frames = audio.getnframes()
+        rate = audio.getframerate()
+        if frames <= 0 or rate <= 0:
+            raise RuntimeError("TTS provider returned zero-duration audio")
+        return frames / rate
+
+
+def suppress_isolated_edge_impulses(samples: Any, sample_rate: int):
+    """Mute a tiny boundary burst separated from speech by sustained silence.
+
+    Some Tera utterances end in a 5-8 ms vocoder pop after >100 ms of silence.
+    A fade at the file boundary alone leaves its peak intact. Require a short
+    burst, a quiet 80 ms guard and >30 dB contrast; consonant releases and
+    fricatives extending through that guard are kept. Duration never changes.
+    """
+    import numpy as np
+
+    burst = max(1, round(sample_rate * .012))
+    guard = max(1, round(sample_rate * .080))
+    ramp_size = max(1, round(sample_rate * .008))
+    if len(samples) < 2 * (burst + guard):
+        return samples
+    for edge in (samples, samples[::-1]):
+        candidate = edge[:burst]
+        quiet = edge[burst:burst + guard]
+        peak = float(np.max(np.abs(candidate)))
+        rms = float(np.sqrt(np.mean(candidate ** 2)))
+        quiet_peak = float(np.max(np.abs(quiet)))
+        quiet_rms = float(np.sqrt(np.mean(quiet ** 2)))
+        if (
+            peak >= .01 and rms >= .002
+            and quiet_peak <= min(.0032, max(3 / 32768, peak / 32))
+            and quiet_rms <= max(2 / 32768, rms / 32)
+        ):
+            edge[:burst] = 0
+            ramp = np.sin(np.linspace(0, np.pi / 2, ramp_size, dtype=np.float32)) ** 2
+            edge[burst:burst + ramp_size] *= ramp
+    return samples
+
+
+def apply_wav_delivery(
+    wav_bytes: bytes,
+    *,
+    tempo: float = 1.0,
+    pause_before_ms: int = 0,
+    pause_after_ms: int = 0,
+    postprocess: bool = False,
+    loudness_target_dbfs: float = -18.0,
+    peak_ceiling_dbfs: float = -1.0,
+    highpass_cutoff_hz: float = 60.0,
+) -> bytes:
+    """Apply pitch-preserving tempo and explicit silence to mono PCM16 WAV."""
+    import numpy as np
+
+    tempo = max(MIN_SPEECH_TEMPO, min(MAX_SPEECH_TEMPO, float(tempo)))
+    with wave.open(io.BytesIO(wav_bytes), "rb") as source:
+        channels = source.getnchannels()
+        sample_width = source.getsampwidth()
+        sample_rate = source.getframerate()
+        pcm = source.readframes(source.getnframes())
+    if channels != 1 or sample_width != 2 or not pcm:
+        return wav_bytes
+
+    samples = np.frombuffer(pcm, dtype="<i2").copy()
+    if abs(tempo - 1.0) >= 0.001:
+        try:
+            import av
+
+            frame = av.AudioFrame(format="s16", layout="mono", samples=len(samples))
+            frame.sample_rate = sample_rate
+            frame.planes[0].update(samples.tobytes())
+            graph = av.filter.Graph()
+            source_filter = graph.add(
+                "abuffer",
+                args=f"sample_rate={sample_rate}:sample_fmt=s16:channel_layout=mono",
+            )
+            tempo_filter = graph.add("atempo", f"{tempo:.6f}")
+            sink_filter = graph.add("abuffersink")
+            source_filter.link_to(tempo_filter)
+            tempo_filter.link_to(sink_filter)
+            graph.configure()
+            graph.push(frame)
+            graph.push(None)
+            rendered: list[Any] = []
+            while True:
+                try:
+                    rendered.append(graph.pull())
+                except (av.error.BlockingIOError, EOFError):
+                    break
+            if rendered:
+                samples = np.concatenate(
+                    [item.to_ndarray().reshape(-1).astype("<i2", copy=False) for item in rendered]
+                )
+        except Exception:
+            logger.warning(
+                "Could not apply pitch-preserving TTS tempo; using original audio: tempo=%s",
+                tempo,
+                exc_info=True,
+            )
+
+    if postprocess and len(samples):
+        rendered = samples.astype(np.float32) / 32768.0
+        rendered -= float(np.mean(rendered))
+        if highpass_cutoff_hz > 0 and len(rendered) > 1:
+            rendered = one_pole_highpass(rendered, sample_rate, highpass_cutoff_hz)
+        rendered = suppress_isolated_edge_impulses(rendered, sample_rate)
+        active = np.abs(rendered) >= 10 ** (-45 / 20)
+        if active.any():
+            rms = float(np.sqrt(np.mean(np.square(rendered[active]))))
+            peak = float(np.max(np.abs(rendered)))
+            if rms > 0 and peak > 0:
+                target = 10 ** (loudness_target_dbfs / 20)
+                ceiling = 10 ** (peak_ceiling_dbfs / 20)
+                rendered *= min(target / rms, ceiling / peak)
+        samples = (np.clip(rendered, -1.0, 1.0) * 32767).astype("<i2")
+
+    # Smooth joins are part of the WAV contract, including when optional tone /
+    # loudness processing is disabled. Work before adding requested pauses.
+    fade_samples = min(max(1, round(sample_rate * .016)), len(samples) // 2)
+    if fade_samples:
+        fade = np.sin(np.linspace(0, np.pi / 2, fade_samples, dtype=np.float32)) ** 2
+        samples[:fade_samples] = (samples[:fade_samples] * fade).astype("<i2")
+        samples[-fade_samples:] = (samples[-fade_samples:] * fade[::-1]).astype("<i2")
+
+    before = np.zeros(max(0, round(sample_rate * pause_before_ms / 1000)), dtype="<i2")
+    after = np.zeros(max(0, round(sample_rate * pause_after_ms / 1000)), dtype="<i2")
+    delivered = np.concatenate((before, samples, after))
+    output = io.BytesIO()
+    with wave.open(output, "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(sample_rate)
+        target.writeframes(delivered.tobytes())
+    return output.getvalue()
+
+
+
+def split_tts_chunks(text: str, max_chars: int = 90, max_words: int = 18) -> list[str]:
     normalized = " ".join(text.strip().split())
     if not normalized:
         return []
-
     sentences = [
         part.strip()
         for part in re.split(r"(?<=[.!?…。！？])\s+", normalized)
         if part.strip()
     ]
     chunks: list[str] = []
-
     for sentence in sentences or [normalized]:
         chunks.extend(_split_tts_sentence(sentence, max_chars, max_words))
-
-    return chunks or [normalized]
+    return _merge_short_tail(chunks, max_chars, max_words) or [normalized]
 
 
 def _tts_chunk_fits(text: str, max_chars: int, max_words: int) -> bool:
@@ -490,36 +1092,20 @@ def _minimum_tts_duration_seconds(text: str) -> float:
     return estimated_duration * 0.85
 
 
-def _prepare_edge_tts_chunk(text: str) -> str:
-    prepared = re.sub(r"[,;:]+\s*$", "", text).strip()
-    if prepared and _is_tiny_tts_chunk(prepared) and not re.search(r"[.!?…。！？]$", prepared):
-        return f"{prepared}."
-    return prepared or text
-
-
-def _is_tiny_tts_chunk(text: str) -> bool:
-    return len(text.split()) <= 2 and len(text) <= 16
-
-
 def _split_tts_sentence(text: str, max_chars: int, max_words: int) -> list[str]:
     if _tts_chunk_fits(text, max_chars, max_words):
         return [text]
-
-    clauses = [
-        part.strip()
-        for part in re.split(r"(?<=[,;:])\s+", text)
-        if part.strip()
-    ]
-    if len(clauses) <= 1:
-        return _split_long_tts_text(text, max_chars, max_words)
-
-    chunks: list[str] = []
-    for clause in clauses:
-        if not _tts_chunk_fits(clause, max_chars, max_words):
-            chunks.extend(_split_long_tts_text(clause, max_chars, max_words))
-            continue
-        chunks.append(clause)
-    return chunks
+    for pattern in (r"(?<=[;:])\s+", r"(?<=,)\s+"):
+        parts = [part.strip() for part in re.split(pattern, text) if part.strip()]
+        if len(parts) > 1:
+            chunks: list[str] = []
+            for part in parts:
+                if _tts_chunk_fits(part, max_chars, max_words):
+                    chunks.append(part)
+                else:
+                    chunks.extend(_split_long_tts_text(part, max_chars, max_words))
+            return _merge_short_tail(chunks, max_chars, max_words)
+    return _split_long_tts_text(text, max_chars, max_words)
 
 
 def _split_long_tts_text(text: str, max_chars: int, max_words: int) -> list[str]:
@@ -533,12 +1119,15 @@ def _split_long_tts_text(text: str, max_chars: int, max_words: int) -> list[str]
             current_words = [word]
         else:
             current_words = candidate_words
-
     if current_words:
         chunks.append(" ".join(current_words))
-    if len(chunks) >= 2 and len(chunks[-1].split()) <= 2:
+    return _merge_short_tail(chunks, max_chars, max_words)
+
+
+def _merge_short_tail(chunks: list[str], max_chars: int, max_words: int) -> list[str]:
+    if len(chunks) >= 2 and len(chunks[-1].split()) <= 3:
         candidate = f"{chunks[-2]} {chunks[-1]}"
-        if _tts_chunk_fits(candidate, int(max_chars * 1.25), max_words + 3):
+        if _tts_chunk_fits(candidate, int(max_chars * 1.25), max_words):
             chunks[-2] = candidate
             chunks.pop()
     return chunks

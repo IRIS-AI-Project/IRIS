@@ -1,0 +1,8 @@
+/* Motion ownership lives in Anime.js; surfaces and geometry remain in Iris tokens. */
+.app-shell > .sidebar { transition: none; }
+.settings-navigation { position: relative; }
+.settings-nav-disclosure { display: flow-root; min-height: 0; }
+.settings-nav-disclosure[hidden] { display: none !important; }
+.settings-nav-children[hidden] { display: none !important; }
+.settings-nav-group-button[aria-expanded] .settings-nav-chevron { transition: none; }
+.custom-select-popup[aria-hidden="true"] { pointer-events: none; }

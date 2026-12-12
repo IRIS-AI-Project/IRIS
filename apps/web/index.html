@@ -1,12 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>NeuroAsist</title>
+    <link rel="icon" type="image/svg+xml" href="/brand/iris-mark-backed-dark.svg" />
+    <title>Iris</title>
+    <script src="/context-menu.js"></script>
+    <link rel="stylesheet" href="/desktop-avatar-bootstrap.css" />
+    <script src="/desktop-avatar-bootstrap.js"></script>
+    <style>
+      html, body { margin: 0; min-height: 100%; background: oklch(22% 0.008 265); }
+      #root { min-height: 100vh; }
+      .iris-static-splash { min-height: 100dvh; display: grid; place-content: center; justify-items: center; padding: 64px 24px 44px; box-sizing: border-box; }
+      .iris-static-splash img { width: clamp(280px, 31vw, 390px); margin-bottom: 176px; }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div class="iris-static-splash" role="status" aria-label="Загрузка Iris"><img src="/brand/iris-startup-seed.svg" alt="" /></div></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

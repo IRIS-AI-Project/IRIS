@@ -1,0 +1,8 @@
+{
+  "filename": "av-18.0.0-1iris-cp311-abi3-win_amd64.whl",
+  "sha256": "4ee88e964d30d7d74373218a36bf7156bdfb7a87f41eaaa0c97f245da034a9a7",
+  "pyav_source": {
+    "url": "https://files.pythonhosted.org/packages/ae/a4/570a5a35c8638aba01e739925846c35fdd6b0756a15526766d0a4dd3b7df/av-18.0.0.tar.gz",
+    "sha256": "4ef7e72c3d3a872584a1215173b16e0226811037f40dcdbf75992631098df1ba"
+  }
+}

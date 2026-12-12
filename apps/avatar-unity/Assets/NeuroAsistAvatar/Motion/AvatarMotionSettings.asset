@@ -1,0 +1,108 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 61d964236dfe50e4e9554d449f463af4, type: 3}
+  m_Name: AvatarMotionSettings
+  m_EditorClassIdentifier:
+  MotionEnabled: 1
+  BehaviorRevision: 1
+  DefaultProfile: {fileID: 11400000, guid: 78c0df2bb02e28d448911bd8da1f63a4, type: 2}
+  EmotionProfiles:
+  - Emotion: 0
+    Profile: {fileID: 11400000, guid: 78c0df2bb02e28d448911bd8da1f63a4, type: 2}
+  - Emotion: 1
+    Profile: {fileID: 11400000, guid: a451b0c703c89bf46a0feaa7870b44bb, type: 2}
+  - Emotion: 2
+    Profile: {fileID: 11400000, guid: 74c930018be53854e9070da2bc1fdf5a, type: 2}
+  - Emotion: 3
+    Profile: {fileID: 11400000, guid: 083b7477ee0bb854181644f74b99d4a4, type: 2}
+  - Emotion: 4
+    Profile: {fileID: 11400000, guid: 003c62407b2f89848b10a1a6db7cc764, type: 2}
+  - Emotion: 5
+    Profile: {fileID: 11400000, guid: a71c3f46feee3cc4fa3ab68c8b351da5, type: 2}
+  - Emotion: 6
+    Profile: {fileID: 11400000, guid: c10455e07f05c3c438daa0df691e9577, type: 2}
+  - Emotion: 7
+    Profile: {fileID: 11400000, guid: 448eb82b964ceda4f8e52b5423595c0f, type: 2}
+  - Emotion: 8
+    Profile: {fileID: 11400000, guid: ced73ea342362b743839f6d012a19a59, type: 2}
+  - Emotion: 9
+    Profile: {fileID: 11400000, guid: 378d0fa3957f8b74da3d92fa77818d66, type: 2}
+  - Emotion: 10
+    Profile: {fileID: 11400000, guid: cf1b428d912cfbc4c90d5894bbe1a3f5, type: 2}
+  - Emotion: 11
+    Profile: {fileID: 11400000, guid: b548fda8dd9c88a4a905e11e8b9ee257, type: 2}
+  - Emotion: 12
+    Profile: {fileID: 11400000, guid: 73d4260ef96023b4fa5e97c69cc833bb, type: 2}
+  - Emotion: 13
+    Profile: {fileID: 11400000, guid: 6261314c861e2f449aadd8c4fb37f690, type: 2}
+  - Emotion: 14
+    Profile: {fileID: 11400000, guid: 81252ce8fef23c04b82cdccbfb369439, type: 2}
+  - Emotion: 15
+    Profile: {fileID: 11400000, guid: 03adc46e82970664cb4a3c18d66fc01b, type: 2}
+  - Emotion: 16
+    Profile: {fileID: 11400000, guid: 08aec171410c8c4469016f344032e12d, type: 2}
+  - Emotion: 17
+    Profile: {fileID: 11400000, guid: 8ffd14a34bc126b47bded230d645cd39, type: 2}
+  - Emotion: 18
+    Profile: {fileID: 11400000, guid: caf324b38ff05ca4cb53a97651744484, type: 2}
+  - Emotion: 19
+    Profile: {fileID: 11400000, guid: 801d5db58cb1f22479ce856641e4a849, type: 2}
+  - Emotion: 20
+    Profile: {fileID: 11400000, guid: fee0b5af18f7c334db7cf582e46564b6, type: 2}
+  - Emotion: 21
+    Profile: {fileID: 11400000, guid: c74eca2d0aba21a4bb916fcef931f731, type: 2}
+  - Emotion: 22
+    Profile: {fileID: 11400000, guid: 09e9e0d4b86d3d34fb4ab6c175e00a1c, type: 2}
+  - Emotion: 23
+    Profile: {fileID: 11400000, guid: 44b86e0b3096eb34f8dc88cdf2d6e484, type: 2}
+  GestureDefinitions:
+  - {fileID: 11400000, guid: 13b28e34c31a3984797d9ee1ca80cf56, type: 2}
+  - {fileID: 11400000, guid: ef4f565a528c9ba4e96a2509d0e6a919, type: 2}
+  - {fileID: 11400000, guid: 583f9a39406119d42aa995710ce05caf, type: 2}
+  - {fileID: 11400000, guid: f940cb8a0e6ee584192ff0e95566f13d, type: 2}
+  - {fileID: 11400000, guid: 65940d1cbee1fed4980e1c50f79b44eb, type: 2}
+  - {fileID: 11400000, guid: 55cebcf04f192f843b4f90095c2c4b99, type: 2}
+  - {fileID: 11400000, guid: 53dc5a50867980840abbd1a406acb2ef, type: 2}
+  - {fileID: 11400000, guid: 9e0646cecd1c1074e9cba7f1f646de57, type: 2}
+  - {fileID: 11400000, guid: c750d6948b2156c439c322c0ca0ad25e, type: 2}
+  - {fileID: 11400000, guid: cb6557a5b5a96fb40849804ab2c2a642, type: 2}
+  - {fileID: 11400000, guid: 323640518ae49ef4b8ed95871f27e2c1, type: 2}
+  - {fileID: 11400000, guid: eaa6a659e118fc640bbd56670918d586, type: 2}
+  - {fileID: 11400000, guid: 4b971da36c0f804409e6c5a949acdb0b, type: 2}
+  - {fileID: 11400000, guid: 9a21b443f8c55094d89435aa5ff73d9a, type: 2}
+  - {fileID: 11400000, guid: 345980db7df723944ad36ffe5a854d64, type: 2}
+  - {fileID: 11400000, guid: bd65578a8f970004b97bde2fd7c59910, type: 2}
+  - {fileID: 11400000, guid: 47e84dd541252c64495cac6cdb2b7e29, type: 2}
+  - {fileID: 11400000, guid: 0c670585ba329ac4d896fc01cc366846, type: 2}
+  - {fileID: 11400000, guid: eae0a73af2752774ebf7c7f8ca085b7c, type: 2}
+  - {fileID: 11400000, guid: ee97cbfcc6526e34ca241ad6e9f497ca, type: 2}
+  - {fileID: 11400000, guid: c58f8dc8b05dc2143a1a2caefca51fe3, type: 2}
+  - {fileID: 11400000, guid: 5fccc152596aa4644bde4c1a4faf60d0, type: 2}
+  - {fileID: 11400000, guid: 44d511aab6628be4e9974fb494e845d2, type: 2}
+  - {fileID: 11400000, guid: b6c3dc46590e4c1499c52ebf3a87adf0, type: 2}
+  - {fileID: 11400000, guid: c7d4cee43781c434b9f2f35b1f09a16c, type: 2}
+  - {fileID: 11400000, guid: 086c792284c731c45ae45723ba36fc54, type: 2}
+  - {fileID: 11400000, guid: a43a97d10c23ea648aac7fc6692ee849, type: 2}
+  - {fileID: 11400000, guid: d568a5085520aac4aa378b5349a61909, type: 2}
+  - {fileID: 11400000, guid: 57c046364c7f77645a5254de9fe37c65, type: 2}
+  - {fileID: 11400000, guid: 413c8ed9857208e489e33754004f48d7, type: 2}
+  - {fileID: 11400000, guid: 1ce9e5a5fe3165c4494c2945a99aa423, type: 2}
+  - {fileID: 11400000, guid: ec9fb2c8e0155b1488f016428b839539, type: 2}
+  - {fileID: 11400000, guid: da3f6121981fcfa4a981e9b0bf6adb62, type: 2}
+  IdleSchedulingEnabled: 1
+  AutoGestureIntervalMinSeconds: 4
+  AutoGestureIntervalMaxSeconds: 8
+  AutoGestureProbability: 0.85
+  DefaultMotionIntensity: 1
+  HeadLookEnabled: 1
+  HeadLookWeight: 1
+  DebugLogging: 0

@@ -1,228 +1,66 @@
-import asyncio
-import logging
-import time
-from uuid import uuid4
-
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse
 
-from apps.backend.app.agents.character.agent import CharacterAgent
-from apps.backend.app.llm.base import LLMProviderError
-from apps.backend.app.llm.providers.deepseek import DeepSeekProvider
-from apps.backend.app.schemas.voice import (
-    VoiceChatResponse,
-    VoiceProviderStats,
-    VoiceTTSStatusResponse,
-)
-from apps.backend.app.voice.providers import split_tts_chunks
+from apps.backend.app.api.routes.conversation import require_active_session_async
+from apps.backend.app.schemas.voice import VoiceInterruptRequest, VoiceTTSStatusResponse
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
 
 
-@router.post("/voice/chat", response_model=VoiceChatResponse)
-async def voice_chat(
-    request: Request,
-    audio: UploadFile = File(...),
-    session_id: str = Form(default="default"),
-    language: str = Form(default="auto"),
-) -> VoiceChatResponse:
-    request_started = time.perf_counter()
-    voice_request_id = uuid4().hex
-    settings = request.app.state.settings
-    history = request.app.state.history
-    event_bus = request.app.state.event_bus
-    runtime_settings = request.app.state.runtime_settings
-    voice_service = request.app.state.voice_service
+@router.get("/debug/voice/latency")
+def voice_latency(request: Request, limit: int = Query(default=30, ge=1, le=120)):
+    """Numeric timing only; subject to the desktop core's normal authentication."""
+    return request.app.state.voice_latency_journal.snapshot(limit)
 
-    selected_language = language if language != "auto" else runtime_settings.voice_language
-    if selected_language not in {"auto", "ru", "en"}:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Unsupported voice language",
-        )
 
-    upload_save_started = time.perf_counter()
-    upload_path = await voice_service.save_upload(audio)
-    upload_save_ms = int((time.perf_counter() - upload_save_started) * 1000)
-    event_bus.publish(
-        "voice.upload_received",
-        "info",
-        "Voice upload received",
-        {
-            "session_id": session_id,
-            "language": selected_language,
-            "duration_ms": upload_save_ms,
-        },
-    )
+@router.post("/voice/preview")
+async def preview_voice(request: Request):
+    """A fixed, local test phrase; never enters conversation or memory."""
+    import asyncio
+    from starlette.background import BackgroundTask
 
+    if not getattr(request.app.state, "tts_models_available", lambda: True)():
+        raise HTTPException(503, "Голосовые модели ещё не готовы")
+    lock = getattr(request.app.state, "voice_preview_lock", None)
+    if lock is None:
+        lock = request.app.state.voice_preview_lock = asyncio.Lock()
+    if lock.locked():
+        raise HTTPException(429, "Проба голоса уже готовится")
+    service = request.app.state.voice_service
+    require_tts = getattr(service, "require_tts", None)
+    if callable(require_tts):
+        require_tts()
+    runtime = request.app.state.runtime_settings
+    path = service.next_tts_path("preview")
     try:
-        event_bus.publish(
-            "voice.transcribing_started",
-            "info",
-            "Voice transcription started",
-            {"session_id": session_id},
-        )
-        stt_result = await asyncio.wait_for(
-            voice_service.stt_provider.transcribe(upload_path, selected_language),
-            timeout=settings.voice_stt_timeout_seconds,
-        )
-        if not stt_result.text:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Could not transcribe speech",
-            )
-        event_bus.publish(
-            "voice.transcribing_finished",
-            "info",
-            "Voice transcription finished",
-            {
-                "session_id": session_id,
-                "language": stt_result.language,
-                "duration_ms": stt_result.duration_ms,
-            },
-        )
-
-        provider = DeepSeekProvider(settings, model=runtime_settings.model)
-        agent = CharacterAgent(
-            llm_provider=provider,
-            history=history,
-            history_limit=settings.chat_history_limit,
-            event_publisher=event_bus.publish,
-        )
-        event_bus.publish(
-            "chat.started",
-            "info",
-            "Voice chat request started",
-            {"session_id": session_id, "message_length": len(stt_result.text)},
-        )
-        llm_started = time.perf_counter()
-        result = await asyncio.wait_for(
-            agent.handle_user_message(session_id, stt_result.text),
-            timeout=settings.voice_llm_timeout_seconds,
-        )
-        llm_duration_ms = int((time.perf_counter() - llm_started) * 1000)
-        voice = runtime_settings.voice_tts_voice or _default_voice(settings, stt_result.language)
-        tts_status = "disabled"
-        if settings.voice_tts_enabled and result["reply"].strip():
-            tts_status = "queued"
-            voice_service.set_tts_job(
-                voice_request_id,
-                {
-                    "status": "queued",
-                    "audio_url": None,
-                    "voice": voice,
-                },
-            )
-            asyncio.create_task(
-                _run_tts_background(
-                    voice_service=voice_service,
-                    event_bus=event_bus,
-                    settings=settings,
-                    session_id=session_id,
-                    voice_request_id=voice_request_id,
-                    reply=result["reply"],
-                    voice=voice,
-                )
-            )
-        elif not result["reply"].strip():
-            tts_status = "skipped"
-            voice_service.set_tts_job(
-                voice_request_id,
-                {
-                    "status": "skipped",
-                    "audio_url": None,
-                    "voice": voice if settings.voice_tts_enabled else None,
-                },
-            )
-        else:
-            voice_service.set_tts_job(
-                voice_request_id,
-                {
-                    "status": "disabled",
-                    "audio_url": None,
-                    "voice": None,
-                },
-            )
-
-        event_bus.publish(
-            "voice.completed",
-            "info",
-            "Voice chat request completed",
-            {
-                "session_id": session_id,
-                "voice_request_id": voice_request_id,
-                "upload_save_ms": upload_save_ms,
-                "stt_ms": stt_result.duration_ms,
-                "llm_ms": llm_duration_ms,
-                "tts_status": tts_status,
-                "total_ms": int((time.perf_counter() - request_started) * 1000),
-            },
-        )
-    except HTTPException:
-        event_bus.publish(
-            "voice.error",
-            "error",
-            "Voice request failed",
-            {"session_id": session_id},
-        )
+        async with lock:
+            voice = service.resolve_tts_voice(runtime.voice_language, runtime.voice_tts_voice)
+            result = await asyncio.wait_for(service.tts_provider.synthesize(
+                "Привет! Это проверка голоса Ирис. Если ты меня слышишь, звук настроен.",
+                voice, path, style=getattr(request.app.state, "voice_tts_style", "auto")), timeout=45)
+        return FileResponse(result.audio_path, media_type="audio/wav", background=BackgroundTask(result.audio_path.unlink, missing_ok=True))
+    except asyncio.TimeoutError as exc:
+        path.unlink(missing_ok=True)
+        raise HTTPException(504, "Голос не успел подготовиться. Проверьте локальную модель.") from exc
+    except asyncio.CancelledError:
+        path.unlink(missing_ok=True)
         raise
-    except LLMProviderError as exc:
-        logger.error("LLM provider failed during voice request", exc_info=True)
-        event_bus.publish(
-            "voice.error",
-            "error",
-            "LLM provider failed during voice request",
-            {"session_id": session_id, "error_type": type(exc).__name__},
-        )
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
-    except TimeoutError as exc:
-        logger.error("Voice request timed out", exc_info=True)
-        event_bus.publish(
-            "voice.error",
-            "error",
-            "Voice request timed out",
-            {"session_id": session_id, "error_type": type(exc).__name__},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Voice request timed out",
-        ) from exc
     except Exception as exc:
-        logger.exception("Unexpected voice request failure")
-        event_bus.publish(
-            "voice.error",
-            "error",
-            "Voice request failed",
-            {"session_id": session_id, "error_type": type(exc).__name__},
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal voice error",
-        ) from exc
-    finally:
-        voice_service.cleanup_upload(upload_path)
+        path.unlink(missing_ok=True)
+        raise HTTPException(503, "Проба голоса недоступна. Проверьте модель синтеза речи.") from exc
 
-    return VoiceChatResponse(
-        voice_request_id=voice_request_id,
-        transcript=stt_result.text,
-        reply=result["reply"],
-        emotion=result["emotion"],
-        intent=result["intent"],
-        reply_audio_url=None,
-        tts_status=tts_status,
-        stt=VoiceProviderStats(
-            provider=stt_result.provider,
-            model=stt_result.model,
-            language=stt_result.language,
-            duration_ms=stt_result.duration_ms,
-        ),
-        tts=VoiceProviderStats(
-            provider=settings.voice_tts_provider if settings.voice_tts_enabled else "disabled",
-            voice=voice if settings.voice_tts_enabled else None,
-            duration_ms=0,
-        ),
-    )
+
+@router.post("/voice/interrupt")
+async def interrupt_voice(payload: VoiceInterruptRequest, request: Request) -> dict[str, object]:
+    """Stop all current speech for a session as soon as user speech begins."""
+    await require_active_session_async(request, payload.session_id)
+    interrupt = getattr(request.app.state, "interrupt_voice_session", None)
+    if callable(interrupt):
+        cancelled = await interrupt(payload.session_id, payload.utterance_id)
+    else:
+        await request.app.state.voice_session_manager.cancel(payload.session_id, payload.utterance_id)
+        cancelled = {"live": 0, "batch": 0}
+    return {"status": "cancelled", "session_id": payload.session_id, "cancelled": cancelled}
 
 
 @router.get("/voice/audio/{audio_id}")
@@ -243,136 +81,3 @@ def get_voice_tts_status(voice_request_id: str, request: Request) -> VoiceTTSSta
             detail="Voice TTS job not found",
         )
     return VoiceTTSStatusResponse.model_validate(job)
-
-
-async def _run_tts_background(
-    *,
-    voice_service,
-    event_bus,
-    settings,
-    session_id: str,
-    voice_request_id: str,
-    reply: str,
-    voice: str,
-) -> None:
-    output_path = voice_service.next_tts_path(settings.voice_tts_provider)
-    text = reply.strip()[: settings.voice_tts_max_chars]
-    event_bus.publish(
-        "voice.tts_started",
-        "info",
-        "Voice synthesis started",
-        {
-            "session_id": session_id,
-            "voice_request_id": voice_request_id,
-            "voice": voice,
-            "text_length": len(text),
-            "chunks_count": len(split_tts_chunks(text)),
-        },
-    )
-    try:
-        chunks_count = len(split_tts_chunks(text))
-        timeout_seconds = max(
-            settings.voice_tts_background_timeout_seconds,
-            chunks_count * 7 + 10,
-        )
-        tts_result = await asyncio.wait_for(
-            voice_service.tts_provider.synthesize(text, voice, output_path),
-            timeout=timeout_seconds,
-        )
-    except TimeoutError:
-        logger.info(
-            "Voice synthesis fallback activated: voice_request_id=%s voice=%s error_type=TimeoutError",
-            voice_request_id,
-            voice,
-        )
-        voice_service.set_tts_job(
-            voice_request_id,
-            {
-                "status": "failed",
-                "audio_url": None,
-                "voice": voice,
-                "error": "Voice synthesis timed out",
-                "error_type": "TimeoutError",
-                "recoverable": True,
-                "fallback": "browser_speech",
-            },
-        )
-        event_bus.publish(
-            "voice.tts_failed",
-            "warning",
-            "Voice synthesis timed out",
-            {
-                "session_id": session_id,
-                "voice_request_id": voice_request_id,
-                "voice": voice,
-                "failed_chunk_index": None,
-                "error_type": "TimeoutError",
-                "recoverable": True,
-                "fallback": "browser_speech",
-            },
-        )
-    except Exception as exc:
-        logger.info(
-            "Voice synthesis fallback activated: voice_request_id=%s voice=%s error_type=%s",
-            voice_request_id,
-            voice,
-            type(exc).__name__,
-        )
-        logger.debug("Voice synthesis fallback details", exc_info=True)
-        voice_service.set_tts_job(
-            voice_request_id,
-            {
-                "status": "failed",
-                "audio_url": None,
-                "voice": voice,
-                "error": "Voice synthesis failed",
-                "error_type": type(exc).__name__,
-                "recoverable": True,
-                "fallback": "browser_speech",
-            },
-        )
-        event_bus.publish(
-            "voice.tts_failed",
-            "warning",
-            "Voice synthesis failed",
-            {
-                "session_id": session_id,
-                "voice_request_id": voice_request_id,
-                "voice": voice,
-                "failed_chunk_index": None,
-                "error_type": type(exc).__name__,
-                "recoverable": True,
-                "fallback": "browser_speech",
-            },
-        )
-    else:
-        audio_url = f"/voice/audio/{tts_result.audio_path.name}"
-        voice_service.set_tts_job(
-            voice_request_id,
-            {
-                "status": "ready",
-                "audio_url": audio_url,
-                "voice": tts_result.voice,
-                "duration_ms": tts_result.duration_ms,
-                "chunks_count": tts_result.chunks_count,
-                "audio_duration_seconds": tts_result.audio_duration_seconds,
-            },
-        )
-        event_bus.publish(
-            "voice.tts_ready",
-            "info",
-            "Voice synthesis ready",
-            {
-                "session_id": session_id,
-                "voice_request_id": voice_request_id,
-                "audio_url": audio_url,
-                "duration_ms": tts_result.duration_ms,
-                "voice": tts_result.voice,
-                "chunks_count": tts_result.chunks_count,
-                "audio_duration_seconds": tts_result.audio_duration_seconds,
-            },
-        )
-
-
-def _default_voice(settings, language: str) -> str:
-    return settings.voice_tts_voice_en if language == "en" else settings.voice_tts_voice_ru
