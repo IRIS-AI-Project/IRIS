@@ -1,12 +1,17 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/listen.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Голос</sub>
+[Документация](index.md) / [Разговор](index.md#разговор-и-память) / Голос
 
 # Голосовой разговор
 
-Live Conversation — единственный голосовой путь Iris. После включения
-микрофон непрерывно передаёт PCM16; ядро определяет реплики и запускает
-ответ. Текстовый чат остаётся доступным. Старый
+Когда вы включаете голосовой разговор, микрофон непрерывно передаёт звук
+в формате PCM16. Ядро определяет, когда вы закончили говорить, и готовит ответ. Текстовый чат остаётся доступным. Старый
 `live_conversation_enabled` сохраняется для миграций и считается включённым.
 
 ## Поток
@@ -289,4 +294,6 @@ conversation.echo_rejected
 
 ---
 
-[API](api.md) · [Задержка](voice-latency.md) · [Память](chroma-memory.md)
+<a href="api.md"><img src="media/guide/nav/api-db974.png" width="51" alt="API"></a>
+<a href="voice-latency.md"><img src="media/guide/nav/voice-latency-6937c.png" width="100" alt="Задержка"></a>
+<a href="chroma-memory.md"><img src="media/guide/nav/chroma-memory-67f66.png" width="80" alt="Память"></a>

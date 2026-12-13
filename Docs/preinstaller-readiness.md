@@ -1,6 +1,17 @@
+<p>
+  <img align="right" src="media/guide/welcome.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Приёмка
+
 # Приёмка Iris перед установщиком
 
-[Документация](index.md) · [Порядок сборки](release-runbook.md)
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Этот этап проверяет каталог приложения без NSIS. Успешная сборка и модульные
 тесты подтверждают только указанные сценарии. Переход к установщику требует

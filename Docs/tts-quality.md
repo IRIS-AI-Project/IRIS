@@ -1,8 +1,16 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/talk.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Голос</sub>
+[Документация](index.md) / [Разговор](index.md#разговор-и-память) / Озвучивание
 
 # Подготовка и проверка речи Iris
+
+Если Ирис говорит слишком быстро или медленно, перейдите к [настройке темпа](#паузы-и-темп). Ниже описано, как Ирис готовит текст к озвучиванию и как проверить результат.
 
 Текущий голос — `TeraTTSv2 / ru_f1`, revision
 `f05ea799094571a3553904a555df3834fb0b963b`, CPU, полный RUAccent.
@@ -32,6 +40,12 @@
 Границы строк стихотворения сохраняются в плане речи.
 
 ## Паузы и темп
+
+Откройте **Настройки → Общение → Голос Iris**. Измените скорость и нажмите **Послушать Iris**. Чтобы оценить подачу, оставьте скорость прежней и прослушайте ту же фразу с другой настройкой выразительности.
+
+<a href="media/readme/screens/voice-settings.png"><img src="media/readme/screens/voice-settings.png" width="720" alt="В настройках голоса есть регулятор скорости, выбор подачи и выразительности и кнопка «Послушать Iris»."></a>
+
+### Как рассчитывается пауза
 
 Закрывающие кавычки учитываются при определении паузы: `«Ты готов?»`
 получает паузу вопроса, `«Подожди…»` — многоточия.
@@ -118,4 +132,5 @@ PCM16, конечные ненулевые отсчёты, сохранение 
 
 ---
 
-[Задержка ответа](voice-latency.md) · [Живой разговор](live-conversation.md)
+<a href="voice-latency.md"><img src="media/guide/nav/voice-latency-a48cb.png" width="150" alt="Задержка ответа"></a>
+<a href="live-conversation.md"><img src="media/guide/nav/live-conversation-8763f.png" width="145" alt="Живой разговор"></a>

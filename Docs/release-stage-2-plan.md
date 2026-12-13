@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/flight.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / План·2
+
 # Iris — второй этап подготовки к финальной сборке
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 **Статус: согласован; техническая часть выполнена.** Проверки и открытые условия
 поставки перечислены в [результате второго этапа](release-stage-2-result.md).
@@ -87,3 +100,8 @@ security-находки разобраны с подтверждёнными р�
 Финальный каталог приложения, полная живая приёмка и фиксация исходников относятся
 к третьему этапу. Личные профили, ключи, старые сборки и чужие незавершённые
 изменения сохраняются.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

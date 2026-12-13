@@ -1,5 +1,8 @@
 # Iris Desktop Shell
 
+> [!NOTE]
+> [Iris 0.9.1 for Windows](../../Docs/avatar-2d.md) ships with the 2D avatar. The Unity instructions below apply only to separate 3D builds.
+
 The desktop shell is a Tauri 2 application around the existing React UI and FastAPI core. It starts the core on a randomly selected loopback port, injects an ephemeral token into the WebView before React starts, and terminates its managed child processes on exit.
 
 ## Development
@@ -33,7 +36,7 @@ npm --prefix apps/desktop run build:avatar
 
 Use Unity 2022.3.62f3 with Windows Build Support (Mono); adjust the installation path if necessary. A clean clone has no built avatar, so the editor is needed for its first build as well as rebuilds. Text and voice work without the avatar. The environment variable applies only to the current PowerShell session and must be set again in a new terminal.
 
-The dev shell uses the repository `.venv\Scripts\python.exe` when present. `CommandOrControl+Shift+N` opens the main window again; the tray provides the same action, Safe Mode, avatar toggle, and Quit (Выйти in the Russian interface).
+The dev shell uses the repository `.venv\Scripts\python.exe` when present. The tray menu can reopen the main window, start Safe Mode, show or hide the avatar, and quit (Выйти in the Russian interface).
 
 Closing the main window starts graceful shutdown and exits the application;
 minimizing it keeps the app running. The tray Quit action also stops the
@@ -46,7 +49,26 @@ discovers `apps/avatar-unity/Builds/NeuroAsistAvatar/NeuroAsistAvatar.exe`;
 the release build script maps the verified Player to the `avatar` resource.
 `NEUROASIST_AVATAR_EXECUTABLE` remains an override for a custom renderer.
 
-The shell gives Unity `NEUROASIST_BACKEND_URL` and `NEUROASIST_BACKEND_TOKEN`, enabling it to connect to the randomly selected, authenticated backend port. The tray **Show / hide avatar** action controls the active presentation; `Ctrl+Alt+A` also shows or hides it. Desktop movement and resizing use the avatar's hover controls and their shared lock.
+The shell gives Unity `NEUROASIST_BACKEND_URL` and `NEUROASIST_BACKEND_TOKEN`, enabling it to connect to the randomly selected, authenticated backend port. The tray **Show / hide avatar** action controls the active presentation. Desktop movement and resizing use the avatar's hover controls and their shared lock.
+
+## Keyboard shortcuts
+
+Open **Keyboard shortcuts** in **Settings** to view and change bindings. These in-app defaults work while Iris is focused:
+
+| Action | Default shortcut |
+| --- | --- |
+| Search | Ctrl+K |
+| Open settings | Ctrl+, |
+| Open chat / history / memory / plans | Ctrl+Shift+1 / 2 / 3 / 4 |
+| Collapse or expand the sidebar | Ctrl+Shift+B |
+| Focus the chat composer | Ctrl+Shift+L |
+| Mute or unmute the microphone during a live conversation | Ctrl+Shift+M |
+| Mute or unmute Iris's voice | Ctrl+Shift+S |
+| Stop Iris's speech | Ctrl+Shift+X |
+
+The shortcuts use physical key positions, so they behave the same with Russian and English keyboard layouts. Holding a shortcut does not repeat its action. Standard editing and window shortcuts are protected; `Ctrl+Alt` combinations require `Shift` to avoid interfering with AltGr. Enter / Shift+Enter in the composer and Esc in dialogs cannot be reassigned.
+
+System-wide **Show Iris window** and **Show / hide avatar** shortcuts have no default binding. Assign them on the same settings page. The tray menu can perform both actions without a shortcut. When recording a binding, Esc cancels it; leaving settings also discards the recording without saving. See the [user guide](../../Docs/user-guide.md#сочетания-клавиш) for shortcut conflict and reset behavior.
 
 ## Avatar placement
 

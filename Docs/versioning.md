@@ -1,43 +1,43 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/step.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Выпуск</sub>
+[Документация](index.md) / [Выпуск](index.md#выпуск-и-сопровождение) / Версии
 
 # Версии приложения
 
-Корневой [`VERSION`](../VERSION) содержит SemVer продукта без префикса `v`.
-Это исходное значение для метаданных приложения. Текущая версия — `0.9.1`.
+[Ирис 0.9.1](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1) вышла 13 декабря 2026 года.
+Установщик для Windows x64 включает 2D-аватар. 3D-аватар на Unity в этой версии недоступен.
 
-## Зеркала
+<a href="#где-указан-номер"><img src="media/guide/nav/section-16e4b.png" width="153" alt="Где указан номер"></a>
+<a href="#как-сменить-версию"><img src="media/guide/nav/section-0f9c5.png" width="174" alt="Как сменить версию"></a>
+<a href="#каналы"><img src="media/guide/nav/section-0c111.png" width="84" alt="Каналы"></a>
 
-| Где | Что синхронизируется |
-| :--- | :--- |
-| Корневые `package.json` и `package-lock.json` | Версия пакета и корневая запись lock-файла |
-| `apps/web` и `apps/desktop` | Версии package/lock и собственные корневые записи |
-| `Cargo.toml` и `Cargo.lock` | Пакет `neuroasist-desktop` |
-| `tauri.conf.json` | Версия установщика |
-| Unity `ProjectSettings.asset` | `bundleVersion` |
-| FastAPI, OpenAPI и `/status` | Значение, прочитанное из `VERSION` при запуске |
-| Корневые README | Значок текущей версии |
+## Где указан номер
 
-Проверка:
+Ирис берёт номер версии из файла [`VERSION`](../VERSION) в корне проекта.
+В файле пишем `0.9.1`, а в теге Git добавляем префикс `v` — `v0.9.1`.
+Название ветки на версию приложения не влияет.
 
-```powershell
-.\.venv\Scripts\python.exe scripts/check_docs.py
-```
+| Компонент | Где проверить версию |
+| --- | --- |
+| npm | `package.json` и `package-lock.json` в корне, в `apps/web` и `apps/desktop`. В каждом lock-файле проверьте и корневую запись пакета. |
+| Десктопное приложение | Пакет `neuroasist-desktop` в `Cargo.toml` и `Cargo.lock` |
+| Установщик | Поле `version` в `tauri.conf.json` |
+| Ядро | При запуске FastAPI читает `VERSION`. Номер виден в OpenAPI и в ответе `/status`. |
+| Проект Unity | Поле `bundleVersion` в `ProjectSettings.asset` |
+| README | Значки версии в [русской](../README.md) и [английской](../README.en.md) версиях |
 
-## Независимые версии
+## Как сменить версию
 
-Не изменяйте массовой заменой номера Character/Avatar/Voice-протоколов,
-миграций SQLite, извлечения памяти, моделей и зависимостей. Их совместимость
-управляется отдельными изменениями и тестами.
+Для правок документации менять `VERSION` не нужно. Если готовите новый выпуск приложения, начните с этого файла.
 
-[`version-manifest-v0.4.1.json`](version-manifest-v0.4.1.json), архивные планы,
-старые таблицы и миграционные fixtures фиксируют историю. Их номера сохраняются.
-
-## Подготовка версии
-
-1. Выберите значение `VERSION`.
-2. Обновите собственные версии npm штатными командами, подставив выбранное значение:
+1. Запишите в `VERSION` новый номер без `v`.
+2. В корне проекта откройте PowerShell и обновите три пакета npm.
 
    ```powershell
    $irisVersion = (Get-Content -Raw VERSION).Trim()
@@ -46,25 +46,35 @@
    npm --prefix apps/desktop version $irisVersion --no-git-tag-version
    ```
 
-3. Обновите Cargo, Tauri и Unity. Выполните `cargo check`, чтобы Cargo
-   обновил собственную запись в lock-файле.
-4. Согласуйте действующие документы, значки README и историю изменений.
-   При отдельной подготовке документации без изменения версии README можно
-   оставить на следующий этап.
-5. Пройдите проверку документации и [матрицу проверок](operations.md#проверки-изменений).
-6. Для проверяемого кандидата создайте аннотированный тег `v<version>`.
-   Решение о публикации принимается отдельно по [порядку выпуска](release-runbook.md).
+3. Обновите номер в Cargo, Tauri и Unity. В каталоге `apps/desktop/src-tauri` выполните `cargo check`, чтобы обновить запись приложения в `Cargo.lock`.
+4. Сверьте обе версии README, действующие инструкции и [историю обновлений](changelog-authoring.md).
+5. Из корня проекта запустите проверку документации и пройдите [проверки изменений](operations.md#проверки-изменений).
 
-Не заменяйте все совпадения версии внутри lock-файлов: большинство принадлежит
-зависимостям. Имя ветки также не задаёт версию продукта.
+   ```powershell
+   .\.venv\Scripts\python.exe scripts/check_docs.py
+   ```
+
+6. Для кандидата создайте аннотированный тег `v<version>`. Сверьте номер в теге, установщике и манифесте. Публикация описана в [порядке выпуска](release-runbook.md).
+
+### Что оставить без изменений
+
+Не заменяйте номер сразу во всех файлах. В lock-файлах он может совпасть с версией зависимости.
+У протоколов Character, Avatar и Voice, миграций SQLite, моделей и механизма извлечения памяти свои версии. Их меняют отдельно и проверяют на совместимость.
+
+В архивных планах, старых таблицах, тестовых данных для миграций и [манифесте 0.4.1](version-manifest-v0.4.1.json) сохраните исходные номера.
 
 ## Каналы
 
-| Формат | Назначение |
-| :--- | :--- |
-| `X.Y.Z` | Целевая версия; стабильная публикация требует проверок |
-| `X.Y.Z-rc.N` | Кандидат, если принято решение распространять тестовую сборку |
+| Формат | Когда использовать |
+| --- | --- |
+| `X.Y.Z` | Стабильный выпуск после проверок |
+| `X.Y.Z-rc.N` | Кандидат для тестирования перед выпуском |
 | `X.Y.Z-dev.N` | Локальная или ночная сборка |
 
-Тег, версия установщика и манифест должны совпадать. Версии инструментов
-отделены от версии продукта и описаны в [окружении](dependencies.md#инструменты).
+Версии инструментов для сборки указаны в [описании окружения](dependencies.md#инструменты).
+
+---
+
+<a href="release-runbook.md"><img src="media/guide/nav/release-runbook-0a49a.png" width="169" alt="← Порядок выпуска"></a>
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="release-checklist.md"><img src="media/guide/nav/release-checklist-12d3a.png" width="235" alt="Проверки перед выпуском →"></a>

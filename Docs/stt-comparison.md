@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/listen.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Измерения</sub>
+[Документация](index.md) / [История](index.md#измерения-и-история) / Распознавание
 
 # Локальный STT: измерения на одной конфигурации
 
@@ -228,3 +234,8 @@ try {
 
 Qwen ASR, Whisper и облачные API в измеренную таблицу не включены.
 Название «лучший» относится к проверенным здесь локальным конфигурациям.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

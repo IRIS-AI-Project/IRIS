@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/held.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Итоги·1
+
 # Iris — результат первого этапа
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Дата: 20 октября 2026 года. Основание — [согласованный план](release-stage-1-plan.md).
 
@@ -50,3 +63,8 @@
 
 Следующий этап: зависимости и security-разбор, включая pypdf в release-среде,
 права поставки, затем общая актуализация релизных документов и свежий кандидат.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

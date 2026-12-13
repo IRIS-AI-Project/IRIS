@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/step.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Разработка навыков</sub>
+[Документация](index.md) / [Разработка](index.md#разработка) / Навыки
 
 # Разработка навыков Iris
 
@@ -399,4 +405,6 @@ async def test_clock_result_and_argument_validation():
 
 ---
 
-[Навыки в разговоре](conversation-skills.md) · [Архитектура](architecture.md) · [Документация](index.md)
+<a href="conversation-skills.md"><img src="media/guide/nav/conversation-skills-cdb45.png" width="171" alt="Навыки в разговоре"></a>
+<a href="architecture.md"><img src="media/guide/nav/architecture-86e52.png" width="119" alt="Архитектура"></a>
+<a href="index.md"><img src="media/guide/nav/index-3d300.png" width="134" alt="Документация"></a>

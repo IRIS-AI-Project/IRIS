@@ -1,6 +1,12 @@
-<img src="apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="Docs/media/guide/held.png" height="84" alt="">
+  <a href="README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](Docs/index.md) / Проект</sub>
+[Документация](Docs/index.md) / Безопасность
 
 # Безопасность и сообщения об уязвимостях
 
@@ -29,7 +35,7 @@
 | `.env` и окружение | Не принимаются как источники API-ключей |
 | Пользовательские данные | Локальная однопользовательская SQLite; не многопользовательская изоляция |
 | Coding Agent | Docker, без сети и оболочки хоста, без живого каталога проекта, с лимитами ресурсов |
-| Unity | Управляемый локальный процесс с адресом, токеном и командами сессии |
+| Unity (только отдельная 3D-сборка) | Управляемый локальный процесс с адресом, токеном и командами сессии |
 | Веб-страницы | Проверка публичного адреса и перенаправлений; содержимое является данными |
 
 Недоступность необязательного компонента должна давать диагностику.
@@ -47,4 +53,5 @@
 
 ---
 
-[Конфиденциальность](PRIVACY.md) · [Проверки выпуска](Docs/release-checklist.md)
+<a href="PRIVACY.md"><img src="Docs/media/guide/nav/privacy-e1178.png" width="185" alt="Конфиденциальность"></a>
+<a href="Docs/release-checklist.md"><img src="Docs/media/guide/nav/release-checklist-8e00b.png" width="162" alt="Проверки выпуска"></a>

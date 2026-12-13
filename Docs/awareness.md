@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/flight.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Поиск</sub>
+[Документация](index.md) / [Разговор](index.md#разговор-и-память) / Поиск
 
 # Проверка фактов в разговоре
 
@@ -208,4 +214,6 @@ Brave/Serper отвечают `free_only` без сетевого обращен
 
 ---
 
-[API](api.md) · [Конфиденциальность](../PRIVACY.md) · [Условия выпуска](release-checklist.md)
+<a href="api.md"><img src="media/guide/nav/api-db974.png" width="51" alt="API"></a>
+<a href="../PRIVACY.md"><img src="media/guide/nav/privacy-e1178.png" width="185" alt="Конфиденциальность"></a>
+<a href="release-checklist.md"><img src="media/guide/nav/release-checklist-72c84.png" width="150" alt="Условия выпуска"></a>

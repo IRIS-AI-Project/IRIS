@@ -1,74 +1,69 @@
-<div align="left">
-  <picture>
+<p>
+  <img align="right" src="media/guide/float.png" height="84" alt="">
+  <a href="../README.md"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="172" alt="Iris">
-  </picture>
-</div>
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-# Документация Iris
+<a id="документация-iris"></a>
 
-Iris — голосовой AI-персонаж для Windows. Здесь описаны устройство приложения,
-работа с данными и путь от исходников до проверенной сборки.
+# <picture><source media="(prefers-color-scheme: dark)" srcset="media/guide/nav/title-docs.dark.png"><img src="media/guide/nav/title-docs.light.png" width="358" alt="Документация Iris"></picture>
 
-**Версия исходников — [0.9.1](../VERSION).** Готовность к публикации определяется
-[проверками релиза](release-checklist.md), а не номером версии. Открытые условия
-собраны в [статусе проекта](MILESTONES.md).
+<a href="https://github.com/IRIS-AI-Project/IRIS/releases/download/v0.9.1/Iris_0.9.1_x64-setup.exe"><img src="media/guide/nav/windows.png" width="202" alt="Скачать Ирис для Windows x64"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/news-091.png" width="116" alt="Что нового в 0.9.1"></a>
 
----
+Установщик 0.9.1 не подписан. Перед запуском [сверьте SHA-256](user-guide.md#как-проверить-установщик) с [файлом из релиза](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1).
 
 ## С чего начать
 
-- **Первый запуск:** [руководство пользователя](user-guide.md) и [конфиденциальность](../PRIVACY.md).
-- **Запуск из исходников:** [системные требования](system-requirements.md), [окружение](dependencies.md) и [эксплуатация](operations.md).
-- **Разработка:** [правила участия](../CONTRIBUTING.md) и [архитектура](architecture.md).
-- **Выпуск:** [проверки](release-checklist.md), [порядок выпуска](release-runbook.md) и [карточка сборки](release-evidence.md).
-- **Разбор проблемы:** [диагностика](operations.md#диагностика) и [API](api.md).
+| Задача | Куда перейти |
+| --- | --- |
+| Установить Ирис и начать разговор | [Системные требования](system-requirements.md) · [Первый запуск](user-guide.md#первый-запуск) |
+| Настроить аватар | [Ирис на рабочем столе](avatar-2d.md) · [Что с 3D](avatar-2d.md#почему-на-некоторых-снимках-ирис-выглядит-иначе) |
+| Освободить память на время игры | [Настроить игровой режим](user-guide.md#игровой-режим-в-windows) |
+| Узнать, где хранятся данные | [Конфиденциальность](../PRIVACY.md) · [Резервные копии](operations.md#резервные-копии) |
+| Разобраться с ошибкой | [Диагностика](operations.md#диагностика) · [Частые проблемы](operations.md#если-что-то-не-работает) |
+| Запустить проект из исходников | [Окружение](dependencies.md) · [Запуск](operations.md#запуск-из-исходников) · [Участие в разработке](../CONTRIBUTING.md) |
+
+Для ответов Ирис нужны интернет и ключ API. Распознавание речи и озвучивание работают на компьютере. [Какие данные уходят в сеть](../PRIVACY.md)
 
 ## Устройство Iris
 
-- [Архитектура](architecture.md) — процессы, владельцы состояния и границы отказов.
-- [Голосовой разговор](live-conversation.md) — микрофон, конец реплики и перебивание.
-- [Характер Ирис](character-voice.md) — юмор, регистры речи, промпты и расход токенов.
-- [Память](chroma-memory.md) — факты, исправления, удаление и поиск.
-- [Поиск и новости](awareness.md) — источники и проверка ответа.
-- [Навыки в разговоре](conversation-skills.md) — выбор инструментов самой Ирис и добавление новых возможностей.
-- [Разработка навыков](skill-development.md) — контракт, пример локального инструмента, регистрация и проверки.
-- [Coding Agent](coding-agent.md) — задачи в Docker и применение изменений.
-- [HTTP и WebSocket API](api.md) — авторизация и версии протоколов.
-- [Три этапа развития](feature-implementation-plan.md) — реализованный объём функций и границы проверки.
+### Разговор и память
 
-[Оболочка Windows](../apps/desktop/README.md) ·
-[Unity-аватар](../apps/avatar-unity/README.md) ·
-[Движения и поведение аватара](avatar-behavior.md) ·
-[Дизайн-система](../design.md) ·
-[Раскрывающиеся блоки](disclosures.md)
+- [Голосовой разговор](live-conversation.md) — как Ирис определяет конец реплики и реагирует на перебивание.
+- [Характер и настроение](character-voice.md) — что влияет на тон разговора и где посмотреть [взгляды Ирис](iris-opinions.md).
+- [Настройка голоса](tts-quality.md) · [Расходы и запросы](character-voice.md#язык-и-расход-токенов)
+- [Память](chroma-memory.md) — как посмотреть, исправить и удалить факты.
+- [Поиск и новости](awareness.md) — когда Ирис проверяет ответ и где найти источники.
+- [Навыки](conversation-skills.md) — как Ирис выбирает инструменты. [Как добавить свой навык](skill-development.md)
+- [Coding Agent](coding-agent.md) — задачи в Docker и проверка изменений перед применением.
+
+### Разработка
+
+[Архитектура](architecture.md) · [HTTP и WebSocket API](api.md) · [Оболочка Windows](../apps/desktop/README.md) · [Проект Unity](../apps/avatar-unity/README.md) · [Движения 3D-аватара](avatar-behavior.md)
+
+[Дизайн-система](../design.md) · [Раскрывающиеся блоки](disclosures.md) · [Оформление документации](documentation.md)
 
 ## Выпуск и сопровождение
 
-- [Приёмка приложения перед установщиком](preinstaller-readiness.md)
-- [Второй этап подготовки](release-stage-2-plan.md), [результат](release-stage-2-result.md), [разбор зависимостей](security-dependencies-2026-10-20.md)
-  и [карточка следующего кандидата](release-candidate-next.md)
-- [Запуск, сборка и диагностика](operations.md)
-- [Python-зависимости](dependencies.md) и [правила версий](versioning.md)
-- [Условия публикации](release-checklist.md) и [порядок выпуска](release-runbook.md)
-- [Раздельная сборка аватара](avatar-distribution.md) — закрытый Unity, публичное приложение и очистка истории
-- [Результат перехода и инструкция разработчику](avatar-distribution-result-2026-10-24.md)
-- [История изменений](../CHANGELOG.md)
-- [Подготовка заметок об обновлениях в приложении](changelog-authoring.md)
-- [Безопасность](../SECURITY.md), [конфиденциальность](../PRIVACY.md) и [сторонние материалы](../THIRD_PARTY_ASSETS.md)
+- [Статус проекта](MILESTONES.md) и [история изменений](../CHANGELOG.md)
+- [Нумерация версий](versioning.md) и [заметки для окна «Что нового»](changelog-authoring.md)
+- [Порядок выпуска](release-runbook.md) · [Проверки](release-checklist.md) · [Карточка сборки](release-evidence.md)
+- [Отдельная сборка 3D-аватара](avatar-distribution.md) и [материалы Mixamo](mixamo-distribution.md)
+- [Безопасность](../SECURITY.md) и [сторонние компоненты](../THIRD_PARTY_ASSETS.md)
 
 ## Измерения и история
 
-[Задержка голосового ответа](voice-latency.md) и [сравнение STT](stt-comparison.md)
-содержат датированные измерения. Они помогают воспроизвести методику и не
-обещают ту же скорость на другом компьютере.
+Результаты зависят от компьютера, модели и условий теста. В каждом отчёте указана своя конфигурация.
 
-[Эксперимент Qwen3-TTS](qwen-tts-quality-gate.md) и
-[ранние описания Unity-аватара](archive/README.md) сохранены как история. Их команды и решения
-не задают текущую конфигурацию Iris. Краткий старый отчёт
-[Live Voice](milestone-9-live-voice.md) ведёт к действующему описанию.
+- [Задержка ответа](voice-latency.md) · [Сравнение распознавания речи](stt-comparison.md) · [Качество озвучивания](tts-quality.md) · [Качество памяти](memory-quality.md)
+- [Эксперимент Qwen3-TTS](qwen-tts-quality-gate.md) · [Live Voice](milestone-9-live-voice.md) · [Три этапа разработки](feature-implementation-plan.md)
+- [Подготовка установщика](preinstaller-readiness.md) · [Второй этап](release-stage-2-plan.md) · [Результаты](release-stage-2-result.md) · [Зависимости](security-dependencies-2026-10-20.md) · [Черновик кандидата](release-candidate-next.md)
+- [Переход к отдельной сборке Unity](avatar-distribution-result-2026-10-24.md) · [Архив](archive/README.md)
 
 ---
 
-<sub>Содержание и оформление: [правила документации](documentation.md).
-README доступен на русском и английском; документы подсистем пока на русском.</sub>
+<a href="../README.md"><img src="media/guide/nav/readme-3ddda.png" width="111" alt="На главную"></a>
+<a href="../README.en.md"><img src="media/guide/nav/readme-1bd46.png" width="143" alt="English README"></a>

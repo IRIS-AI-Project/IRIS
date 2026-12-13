@@ -1,3 +1,13 @@
+<p>
+  <img align="right" src="media/guide/think.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Память
+
 # Качество памяти Iris: извлечение, сохранность и стоимость
 
 ## Время событий и продолжение вопроса — 29 октября 2026
@@ -289,3 +299,8 @@ backend дополнительно проверяет исходные слов�
 исходных сообщений отклонённых предложений в снимке уже нет. Рабочая база этим
 испытанием не изменялась. Снимок содержит личные данные и остаётся в игнорируемом
 каталоге `output`, вне Git.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

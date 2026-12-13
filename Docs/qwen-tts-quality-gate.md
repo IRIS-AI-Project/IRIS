@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/surprise.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / История</sub>
+[Документация](index.md) / [История](index.md#измерения-и-история) / Qwen
 
 # Эксперимент Qwen3-TTS
 
@@ -50,4 +56,5 @@ SHA-256 всех файлов и отдельную проверку Model Manag
 
 ---
 
-[Зависимости](dependencies.md) · [Сторонние материалы](../THIRD_PARTY_ASSETS.md)
+<a href="dependencies.md"><img src="media/guide/nav/dependencies-58fea.png" width="121" alt="Зависимости"></a>
+<a href="../THIRD_PARTY_ASSETS.md"><img src="media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>

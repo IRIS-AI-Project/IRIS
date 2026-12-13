@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/flight.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Mixamo
+
 # Mixamo — схема публикации исходников и приложения
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Решение владельца от 20 октября 2026 года: сохранить текущие анимации и
 разделить публичные исходники кода и поставку готового приложения.

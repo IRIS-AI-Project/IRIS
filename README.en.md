@@ -38,12 +38,20 @@
 
   <br><br>
 
-  [Website](https://iris-ai-project.github.io/iris-site/) · [Voice](#voice) · [Memory & plugins](#capabilities) · [Screens](#screens) · [Architecture](#stack) · [Getting started](#start) · [Stats](#stats)
+<a href="https://iris-ai-project.github.io/iris-site/"><img src="Docs/media/guide/nav/site.en.png" width="84" alt="Website"></a>
+  <a href="#voice"><img src="Docs/media/guide/nav/voice.en.png" width="65" alt="Voice"></a>
+  <a href="#capabilities"><img src="Docs/media/guide/nav/skills.en.png" width="64" alt="Skills"></a>
+  <a href="#screens"><img src="Docs/media/guide/nav/screens.en.png" width="82" alt="Screens"></a>
+  <a href="#stack"><img src="Docs/media/guide/nav/stack.en.png" width="114" alt="Architecture"></a>
+  <a href="#start"><img src="Docs/media/guide/nav/start.en.png" width="134" alt="Getting started"></a>
+  <a href="#stats"><img src="Docs/media/guide/nav/stats.en.png" width="64" alt="Stats"></a>
 </div>
 
 <br>
 
-Iris is a voice and text assistant for Windows with persistent memory and an avatar. Speech recognition and synthesis run locally. Replies come from an external model service, so conversations require internet access and your own API key. Iris 0.9.1 is still in preview. The public build includes only the 2D avatar. You can run Iris from source ([release status](Docs/MILESTONES.md)).
+Iris is a Windows assistant you can talk to or type to. She remembers details from past conversations and can remind you about upcoming plans. Replies require an internet connection and your own DeepSeek API key. Speech recognition and synthesis run on your PC.
+
+The Windows installer includes a [2D desktop avatar](Docs/avatar-2d.md). The Unity 3D avatar shown in some screenshots is temporarily unavailable in 0.9.1. Game Mode can unload speech models to free up memory while you play. [What’s new in 0.9.1](CHANGELOG.md)
 
 <a id="overview"></a>
 
@@ -55,7 +63,7 @@ Iris is a voice and text assistant for Windows with persistent memory and an ava
     </picture>
   </a>
   <br>
-  <sub>Screenshots use the Russian interface in a <code>1135 × 760</code> window with prepared example chats and memory records. Some screenshots show the 3D avatar from an earlier build.</sub>
+  <sub>Screenshots use the Russian interface in a <code>1135 × 760</code> window with prepared example chats and memory records.</sub>
 </div>
 
 <a id="voice"></a>
@@ -76,7 +84,7 @@ Iris is a voice and text assistant for Windows with persistent memory and an ava
   </a>
 </div>
 
-Speak out loud or type — you can switch mid-conversation whenever you want. Iris detects the end of your turn, stops speaking if you interrupt, and lets you tune pacing and pronunciation rules. When multiple people are talking, she tells whether you're addressing her, asks *"Was that to me?"* when unsure, and keeps outside chatter out of your facts. You can show the 2D avatar in the conversation or on your desktop. The desktop avatar supports waist-up and full-body views ([voice conversation](Docs/live-conversation.md) · [avatar setup](Docs/user-guide.md)).
+Switch between voice and text in the same conversation. If you interrupt, Iris stops speaking to listen. In a [group conversation](Docs/live-conversation.md), she may ask “Was that for me?” You can adjust her speaking rate and teach her how to pronounce names.
 
 <a id="capabilities"></a>
 
@@ -96,7 +104,7 @@ Speak out loud or type — you can switch mid-conversation whenever you want. Ir
   </a>
 </div>
 
-Long-term memory is stored locally in SQLite and indexed with **ChromaDB** — Iris retrieves facts by meaning and links each entry back to the exact message it came from. Alongside memory, her dynamic state tracks mood and relationship changes over the course of a conversation, which you can inspect or reset in **State**. Plans, desktop reminders, and **Iris's Views** live right beside memory, while **Ctrl+K** searches across history, memory, plans, and settings ([how memory works](Docs/chroma-memory.md) · [user guide](Docs/user-guide.md)).
+Press **Ctrl+K** to find a past message, reminder, or setting. Open **Memory** to review what Iris remembers and trace a fact back to the conversation. **State** shows changes in mood and rapport. [How memory works](Docs/chroma-memory.md)
 
 <div align="center">
   <a href="Docs/media/readme/screens/coding.png">
@@ -107,7 +115,9 @@ Long-term memory is stored locally in SQLite and indexed with **ChromaDB** — I
   </a>
 </div>
 
-Attach documents, spreadsheets, presentations, scanned PDFs, and images up to **10 MB** directly to a conversation — uploaded files are temporary while answers and source links stay in history. Game Mode unloads speech models from memory while you play, and you can enable the experimental **Coding Agent** in Skills. It runs in an isolated Docker container and shows you a diff before touching any files ([Coding Agent](Docs/coding-agent.md)).
+Attach a document, spreadsheet, presentation, PDF, or image up to **10 MB**. [The entire file goes to DeepSeek](PRIVACY.md#вложения-в-диалоге) as soon as you attach it, before you send your question.
+
+The experimental [Coding Agent](Docs/coding-agent.md) runs tasks in Docker. You can review the changes before applying them to your project.
 
 <div align="center">
   <a href="Docs/media/readme/screens/skills.png">
@@ -118,7 +128,7 @@ Attach documents, spreadsheets, presentations, scanned PDFs, and images up to **
   </a>
 </div>
 
-In **Skills**, Iris already supports web search, reminders, and quick edits on selected text — each one can be toggled individually. More built-in plugins will roll out in upcoming releases, followed by a plugin marketplace where anyone can write custom plugins for their own workflows ([skill development](Docs/skill-development.md) · [search & skills](Docs/awareness.md)).
+In **Skills**, you can turn [web search](Docs/awareness.md), reminders, and text editing on or off individually. For example, select a paragraph in your editor and ask Iris to shorten it. [Developing a skill](Docs/skill-development.md)
 
 <a id="screens"></a>
 
@@ -186,7 +196,7 @@ In **Skills**, Iris already supports web search, reminders, and quick edits on s
   </a>
 </div>
 
-Tauri launches the local backend on an open `127.0.0.1` port with an ephemeral token and passes secrets from Windows Credential Manager straight over `stdin` instead of writing keys to `.env`. Chat history, memory, and settings live under `%LOCALAPPDATA%\NeuroAsist`, microphone audio is never saved to disk, and encrypted/ZIP backups can be created and restored in settings ([architecture](Docs/architecture.md) · [privacy](PRIVACY.md) · [security](SECURITY.md)).
+Tauri starts the backend on a local port and reads API keys from Windows Credential Manager. Chat history, memory, and settings are stored in `%LOCALAPPDATA%\NeuroAsist` ([architecture](Docs/architecture.md) · [privacy](PRIVACY.md) · [security](SECURITY.md)).
 
 <details>
 <summary>Repository structure</summary>
@@ -194,9 +204,9 @@ Tauri launches the local backend on an open `127.0.0.1` port with an ephemeral t
 | Directory | Contents |
 | :--- | :--- |
 | `apps/desktop` | Windows shell built on Tauri |
-| `apps/web` | React interface and 2D avatar assets |
+| `apps/web` | React interface |
 | `apps/backend` | Local core: dialogue, speech, memory, and API |
-| `apps/avatar-unity` | Unity 3D avatar for internal builds |
+| `apps/avatar-unity` | Separate Unity 3D avatar build |
 | `apps/protocol` | Character and avatar contracts |
 | `Docs`, `scripts`, `tests` | Documentation, utilities, and test suites |
 
@@ -234,13 +244,20 @@ Tauri launches the local backend on an open `127.0.0.1` port with an ephemeral t
 
 <br>
 
-> <sub>The recommended specs reflect the reference machine used for day-to-day development and local testing.</sub>
+For everyday use, download the [Windows installer](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1). It is unsigned. [Verify its SHA-256 checksum](Docs/user-guide.md#как-проверить-установщик) before running it.
 
-In an isolated CPU run, the local speech models used around **3.1 GiB of RAM** and **1.93 GiB** of disk space; replies from the dialogue model also need internet access and an API key. Running from source requires **Git**, **Python 3.12**, **Node.js 24 / npm 11**, stable Rust (`rust-toolchain.toml`), Microsoft C++ Build Tools (**Desktop development with C++**), and WebView2 Runtime ([Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) · [system requirements](Docs/system-requirements.md)).
+### Running from source
+
+These commands check out the 0.9.1 release tag. The branch with the same name points to a different commit.
+
+In a CPU test, the backend with speech models loaded used about **3.1 GiB of RAM**. The models take up **1.93 GiB** on disk.
+
+Running from source requires **Git**, **Python 3.12**, **Node.js 24 / npm 11**, stable Rust (`rust-toolchain.toml`), Microsoft C++ Build Tools (**Desktop development with C++**), and WebView2 Runtime ([Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) · [system requirements](Docs/system-requirements.md)).
 
 ```powershell
-git clone -b v0.9.1 https://github.com/IRIS-AI-Project/IRIS.git Iris
+git clone --no-checkout https://github.com/IRIS-AI-Project/IRIS.git Iris
 cd Iris
+git switch --detach refs/tags/v0.9.1
 
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -266,7 +283,7 @@ Once launched, add your dialogue model key under **Settings → Connections → 
   .\.venv\Scripts\python.exe -m pip install -r requirements/stt-cuda.txt
   .\.venv\Scripts\python.exe scripts/check_python_dependencies.py --stt-cuda
   ```
-- **Unity avatar for internal builds** (Unity 2022.3.62f3 + Windows Build Support Mono, [guide](apps/avatar-unity/README.md)):
+- **Unity avatar** (Unity 2022.3.62f3 + Windows Build Support Mono, [guide](apps/avatar-unity/README.md)):
   ```powershell
   $env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
   npm --prefix apps/desktop run build:avatar
@@ -326,5 +343,11 @@ Once launched, add your dialogue model key under **Settings → Connections → 
 
   <br>
 
-  [Website](https://iris-ai-project.github.io/iris-site/) · [Documentation](Docs/index.md) · [Design](design.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Third-party assets](THIRD_PARTY_ASSETS.md) · [Back to top ↑](#top)
+<a href="https://iris-ai-project.github.io/iris-site/"><img src="Docs/media/guide/nav/site.en.png" width="84" alt="Website"></a>
+  <a href="Docs/index.md"><img src="Docs/media/guide/nav/docs.en.png" width="134" alt="Documentation"></a>
+  <a href="design.md"><img src="Docs/media/guide/nav/design.en.png" width="75" alt="Design"></a>
+  <a href="CHANGELOG.md"><img src="Docs/media/guide/nav/news.en.png" width="102" alt="Changelog"></a>
+  <a href="CONTRIBUTING.md"><img src="Docs/media/guide/nav/contribute.en.png" width="116" alt="Contributing"></a>
+  <a href="THIRD_PARTY_ASSETS.md"><img src="Docs/media/guide/nav/credits.en.png" width="78" alt="Credits"></a>
+  <a href="#top"><img src="Docs/media/guide/nav/top.en.png" width="121" alt="Back to top ↑"></a>
 </div>

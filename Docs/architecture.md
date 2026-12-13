@@ -1,24 +1,32 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/flight.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Архитектура</sub>
+[Документация](index.md) / [Разработка](index.md#разработка) / Архитектура
 
 # Архитектура
 
-Оболочка Windows управляет жизненным циклом Iris. Интерфейс отвечает за ввод
-и воспроизведение, ядро — за диалог и данные, Unity — за необязательный аватар.
-Отказ отдельной функции должен оставлять доступными остальные возможности.
+Оболочка Windows запускает ядро и управляет окнами. Интерфейс принимает ввод
+и воспроизводит звук, а ядро ведёт диалог и хранит данные. В версии 0.9.1
+за [2D-аватар](avatar-2d.md) отвечают React и Tauri. Unity нужен только
+для отдельной 3D-сборки.
 
 | Компонент | Исходники | Ответственность |
 | :--- | :--- | :--- |
-| Tauri | [`apps/desktop`](../apps/desktop/) | Окно, значок в области уведомлений, единственный экземпляр, запуск ядра и Unity, хранилище ключей |
+| Tauri | [`apps/desktop`](../apps/desktop/) | Окно, значок в области уведомлений, единственный экземпляр, запуск ядра и отдельного Unity Player, хранилище ключей |
 | React | [`apps/web`](../apps/web/) | Диалог, журнал, память, настройки, события, AudioWorklet и воспроизведение |
+| 2D-аватар | React и Tauri | Пиксельный аватар на рабочем столе; входит в публичный установщик 0.9.1 |
 | FastAPI | [`apps/backend`](../apps/backend/) | Оркестрация разговора, LLM, STT/TTS, SQLite, память, модели и API |
-| Unity | [`apps/avatar-unity`](../apps/avatar-unity/) | VRM, мимика, жесты, синхронизация губ и размещение аватара |
+| Unity | [`apps/avatar-unity`](../apps/avatar-unity/) | Отдельный 3D-рендерер для VRM, мимики, жестов, синхронизации губ и размещения аватара; не входит в установщик 0.9.1 |
 
 ## Запуск и границы доступа
 
 Tauri выбирает свободный порт `127.0.0.1`, создаёт временный токен и передаёт
-адрес ядра интерфейсу и Unity. HTTP и WebSocket защищены этим токеном. Ядро
+адрес ядра интерфейсу. В сборке с 3D эти данные получает и Unity Player. HTTP и WebSocket защищены этим токеном. Ядро
 не является сетевым или многопользовательским сервисом.
 
 API-ключи Tauri читает из Windows Credential Manager и передаёт ядру через
@@ -111,4 +119,6 @@ SQLite — каноническое хранилище. `TimelineStore` соде
 
 ---
 
-[Эксплуатация](operations.md) · [API](api.md) · [Живой разговор](live-conversation.md)
+<a href="operations.md"><img src="media/guide/nav/operations-ac6c5.png" width="129" alt="Эксплуатация"></a>
+<a href="api.md"><img src="media/guide/nav/api-db974.png" width="51" alt="API"></a>
+<a href="live-conversation.md"><img src="media/guide/nav/live-conversation-8763f.png" width="145" alt="Живой разговор"></a>

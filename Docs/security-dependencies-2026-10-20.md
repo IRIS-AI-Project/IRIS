@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/think.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Зависимости
+
 # Зависимости Iris — разбор перед кандидатом
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Дата: 20 октября 2026 года. Область: Windows x64, CPU release-среда,
 управляемые модели. Это проверка исходников и окружения; фактический состав

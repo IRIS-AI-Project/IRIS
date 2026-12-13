@@ -1,4 +1,17 @@
-# Iris 0.9.1 · состав кандидата
+<p>
+  <img align="right" src="media/guide/think.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Кандидат
+
+# Подготовка кандидата 0.9.1
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 **Статус: внутренняя приёмка.**
 
@@ -43,5 +56,5 @@
 SHA-256 и предупреждением о неизвестном издателе. Получение сертификата
 отложено до следующего этапа. Запишите итог в [карточке сборки](release-evidence.md).
 
-[Порядок выпуска](release-runbook.md) · [Чек-лист](release-checklist.md) ·
-[Сторонние компоненты](distribution-components.json)
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

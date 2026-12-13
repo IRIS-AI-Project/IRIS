@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/welcome.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Окружение</sub>
+[Документация](index.md) / [Начало](index.md#с-чего-начать) / Окружение
 
 # Окружение и зависимости
 
@@ -17,7 +23,7 @@
 | Python | [`.python-version`](../.python-version), `3.12.1` | Ядро и инструменты сборки |
 | Node.js | [`.nvmrc`](../.nvmrc), `24.18.0`; npm `11.x` | React/Vite и Tauri CLI |
 | Rust | [`rust-toolchain.toml`](../rust-toolchain.toml), `stable` | Оболочка Tauri |
-| Unity | [`ProjectVersion.txt`](../apps/avatar-unity/ProjectSettings/ProjectVersion.txt), `2022.3.62f3` | Пересборка аватара |
+| Unity | [`ProjectVersion.txt`](../apps/avatar-unity/ProjectSettings/ProjectVersion.txt), `2022.3.62f3` | Только для сборки 3D-аватара |
 | PyAV / библиотеки FFmpeg | Закреплённый Python wheel, поставляемый с ядром | Декодирование аудио без глобальных CLI |
 | Microsoft C++ Build Tools и WebView2 | Windows-среда разработки Tauri; компонент Desktop development with C++ | Сборка и запуск оболочки |
 | Docker Desktop | Необязательный внешний компонент | Выполнение команд Coding Agent |
@@ -25,7 +31,7 @@
 `rust-version = 1.77.2` в Cargo — нижняя граница совместимости, а не закреплённая
 версия установленного компилятора. Unity и Docker не нужны для работы над
 обычным интерфейсом без этих подсистем.
-Для первой сборки аватара в новом клоне нужен модуль Unity Windows Build
+Для первой сборки 3D-аватара в новом клоне нужен модуль Unity Windows Build
 Support (Mono). Исполняемый файл аватара в Git не входит. Подготовка компилятора
 и WebView2 — в [руководстве Tauri](https://v2.tauri.app/start/prerequisites/).
 
@@ -149,8 +155,8 @@ CUDA inference или нехватка памяти допускают пере�
 Базовая сборка — CPU. CUDA-вариант требует отдельной поставки и проверки.
 Qwen ASR/TTS из экспериментальных окружений не входит в основной runtime.
 
-Готовая сборка содержит Python-ядро; пользователю не должны требоваться Python,
-Node.js или Rust. Перед публикацией ещё нужно подтвердить:
+В установщик Ирис 0.9.1 уже входит Python-ядро. Для запуска не нужно устанавливать Python,
+Node.js или Rust. При подготовке следующей сборки проверьте:
 
 - доставку WebView2, необходимых системных библиотек и аудиоинструментов;
 - загрузку моделей с понятным размером, проверкой целостности и повтором;
@@ -183,4 +189,9 @@ CPU-профиль явно выбирает `torch`/`torchaudio` с суффи�
 Inventory включает все три npm-графа, Python build-среду, весь Cargo.lock,
 четыре управляемые модели, тексты model notices, условия ассетов и метаданные
 связанных FFmpeg-библиотек. Он шире фактической бинарной поставки: состав
-и notices нового каталога приложения проверяются на третьем этапе.
+и тексты лицензий проверяйте отдельно в каждом готовом пакете.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

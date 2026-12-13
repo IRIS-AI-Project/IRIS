@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/rest.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / Итоги·2
+
 # Iris — результат второго этапа
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Дата: 20 октября 2026 года. Основание — [согласованный план](release-stage-2-plan.md).
 
@@ -62,3 +75,8 @@ Starlette предупреждает о будущем переходе тест
 Эти вопросы записаны явно; разрешение на распространение автоматически
 не выставлено. Третий этап включает фиксацию исходников, свежий каталог
 приложения и живую приёмку. Установщик, коммиты и публикация сейчас не выполнялись.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

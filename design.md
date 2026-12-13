@@ -1,6 +1,12 @@
-<img src="apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="Docs/media/guide/flight.png" height="84" alt="">
+  <a href="README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](Docs/index.md) / Дизайн</sub>
+[Документация](Docs/index.md) / Дизайн
 
 # Iris — дизайн-система desktop-приложения
 
@@ -335,3 +341,8 @@ Iris — спокойное графитовое рабочее простран
 округлую суперэллиптическую форму. Материал наследует единый контур родителя
 без дополнительной фиксированной SVG-маски. Текстура и освещение обрезаются
 единой поверхностью материала, включая промежуточные размеры при движении.
+
+---
+
+<a href="Docs/index.md"><img src="Docs/media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="CHANGELOG.md"><img src="Docs/media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

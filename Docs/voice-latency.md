@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/talk.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Измерения</sub>
+[Документация](index.md) / [История](index.md#измерения-и-история) / Задержка
 
 # Задержка голосового ответа
 
@@ -231,4 +237,6 @@ PCM-повтор через `VoiceService` на GTX 1660 SUPER:
 
 ---
 
-[Условия выпуска](release-checklist.md) · [Сравнение STT](stt-comparison.md) · [Качество TTS](tts-quality.md)
+<a href="release-checklist.md"><img src="media/guide/nav/release-checklist-72c84.png" width="150" alt="Условия выпуска"></a>
+<a href="stt-comparison.md"><img src="media/guide/nav/stt-comparison-6bc43.png" width="134" alt="Сравнение STT"></a>
+<a href="tts-quality.md"><img src="media/guide/nav/tts-quality-a0800.png" width="121" alt="Качество TTS"></a>

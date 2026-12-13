@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/talk.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / TeraTTS
+
 # TeraTTS: прямая загрузка пользователем
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Реализовано 21 октября 2026 года в исходниках Iris.
 
@@ -53,3 +66,8 @@
 его отсутствие само по себе не объявляется запретом прямой загрузки.
 Реестр компонентов сохраняет открытый статус проверки прав, без автоматического
 разрешения на публичный выпуск.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

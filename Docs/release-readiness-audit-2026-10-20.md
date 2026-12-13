@@ -1,8 +1,17 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/listen.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Аудит перед финальной сборкой</sub>
+[Документация](index.md) / [История](index.md#измерения-и-история) / Аудит
 
 # Iris: готовность к финальной сборке перед установщиком
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 Дата: 20 октября 2026 года. Это аудит и план завершения существующего продукта.
 Исправления исходников, сборка установщика, коммиты и публикация не выполнялись.
@@ -314,3 +323,8 @@ Windows notification permissions или восстановление через 
 Следующее завершённое состояние проекта: исправленные перечисленные дефекты,
 актуальные документы, зафиксированный commit и новый принятый каталог приложения.
 После него можно выполнять отдельный этап установщика и публикации.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

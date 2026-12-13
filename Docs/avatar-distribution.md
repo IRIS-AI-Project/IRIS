@@ -1,6 +1,16 @@
+<p>
+  <img align="right" src="media/guide/held.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [Выпуск](index.md#выпуск-и-сопровождение) / Unity
+
 # Раздельная сборка Iris и закрытого аватара
 
-Решение от 24 октября 2026 года: `bad1and/NeuroAsist` остаётся публичным.
+Решение от 24 октября 2026 года: `IRIS-AI-Project/IRIS` остаётся публичным.
 Публичный профиль приложения по умолчанию использует 2D-кадры и собирается
 без Unity Player. Для отдельного профиля `3D` Unity собирается закрыто, а
 публичная сборка принимает готовый Player. Установщик и публикация EXE
@@ -10,7 +20,7 @@
 
 | Место | Содержимое |
 | :--- | :--- |
-| [bad1and/NeuroAsist](https://github.com/bad1and/NeuroAsist) | Код приложения и Unity, сцена с сохранёнными GUID, инструменты импорта и проверки, открытый workflow сборки приложения |
+| [IRIS-AI-Project/IRIS](https://github.com/IRIS-AI-Project/IRIS) | Код приложения и Unity, сцена с сохранёнными GUID, инструменты импорта и проверки, открытый workflow сборки приложения |
 | `Gogowski/NeuroAsist-avatar-private` (private) | VRM, ограниченные анимации и производные данные, `assets-manifest.json`, workflow Unity |
 | Между сборками | Только `iris-avatar-windows.zip`: готовый Player и манифест файлов |
 | У пользователя | В будущем один EXE-установщик из публичного GitHub Releases |
@@ -157,4 +167,5 @@ Support не обещает удалять любые материалы по п
 условия модели. Упаковка усложняет извлечение; дополнительное шифрование
 и обещание абсолютной неизвлекаемости в эту основу не входят.
 
-[Сторонние материалы](../THIRD_PARTY_ASSETS.md) · [Порядок выпуска](release-runbook.md)
+<a href="../THIRD_PARTY_ASSETS.md"><img src="media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>
+<a href="release-runbook.md"><img src="media/guide/nav/release-runbook-66de4.png" width="153" alt="Порядок выпуска"></a>

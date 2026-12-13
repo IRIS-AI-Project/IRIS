@@ -1,12 +1,20 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/think.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Окружение</sub>
+[Документация](index.md) / [Начало](index.md#с-чего-начать) / Требования
 
-# Системные требования и расчёт ресурсов
+<a id="системные-требования-и-расчёт-ресурсов"></a>
 
-Требования относятся к Iris 0.9.1 из исходников: GigaAM v3 RNNT ONNX FP32,
-TeraTTSv2 `ru_f1` на CPU, Silero VAD, Smart Turn и внешняя модель диалога.
-Локальная LLM в этот расчёт не входит. Краткая таблица — в
+# <picture><source media="(prefers-color-scheme: dark)" srcset="media/guide/nav/title-specs.dark.png"><img src="media/guide/nav/title-specs.light.png" width="802" alt="Системные требования и расчёт ресурсов"></picture>
+
+Ирис 0.9.1 работает на Windows 10 и 11 x64. В установщик входит 2D-аватар.
+Расчёты ниже сделаны для GigaAM v3 RNNT ONNX FP32, TeraTTSv2 `ru_f1` на CPU, Silero VAD, Smart Turn
+и внешней модели диалога. Локальная LLM в этот расчёт не входит. Краткая таблица — в
 [README](../README.md#системные-требования); инструменты и команды установки —
 в [зависимостях](dependencies.md).
 
@@ -17,11 +25,13 @@ TeraTTSv2 `ru_f1` на CPU, Silero VAD, Smart Turn и внешняя модел�
 | ОС | Windows 10 22H2 x64 | Windows 11 x64 |
 | CPU | 4 ядра / 8 потоков с AVX2 | Ryzen 7 5700X, 8 ядер / 16 потоков |
 | ОЗУ | 8 ГБ, около 5 ГиБ свободно перед запуском | 16 ГБ для обычного разговора |
-| GPU | Встроенная графика для интерфейса, STT/TTS на CPU | GTX 1660 SUPER 6 ГБ для аватара и необязательного CUDA STT |
-| Диск | 20 ГиБ свободно под запуск из исходников | 30 ГиБ на SSD |
+| GPU | Встроенная графика для интерфейса и 2D-аватара | Для 0.9.1 с обработкой речи на CPU отдельная видеокарта не требуется |
+| Диск для разработки | 20 ГиБ свободно для запуска из исходников | 30 ГиБ на SSD для проекта и окружения |
 
-Минимум — оценка для голоса **без Unity-аватара и Docker**, а не результат
-испытаний на слабом ПК. Четырёхъядерный CPU, 8 и 16 ГБ ОЗУ отдельно не
+Для готовой версии отдельно учитывайте [место под речевые модели](#место-на-диске). В приведённой ниже конфигурации модели занимают около 1,93 ГиБ.
+
+Минимум — оценка для CPU-профиля с 2D-аватаром, **без Unity-аватара и Docker**,
+а не результат испытаний на слабом ПК. Четырёхъядерный CPU, 8 и 16 ГБ ОЗУ отдельно не
 проверялись. AVX2 выбран как консервативный ориентир для CPU-вычислений,
 а не установленная экспериментом граница совместимости. Windows ARM64, Linux и macOS как настольные
 поставки Iris не квалифицированы.
@@ -97,10 +107,11 @@ Docker/WSL, образы контейнеров и повторные release-с
 
 ## Дополнительные компоненты
 
-- **Аватар.** В новом клоне его нужно собрать Unity 2022.3.62f3 с модулем
-  Windows Build Support (Mono). GTX 1660 SUPER 6 ГБ — проверенный аппаратный
-  ориентир, нижний предел GPU для аватара не измерен. Сам Unity Editor
-  не нужен во время обычного запуска готового аватара.
+- **3D-аватар на Unity.** Он не входит в публичный установщик 0.9.1. Для
+  разработки или отдельной сборки нужны Unity 2022.3.62f3 с модулем Windows
+  Build Support (Mono) и доступ к подготовленным ресурсам Unity. GTX 1660 SUPER
+  6 ГБ — проверенный аппаратный ориентир, нижний предел GPU не измерен. Unity
+  Editor не нужен для обычного запуска уже собранного Player.
 - **CUDA STT.** Нужны совместимые GPU и драйвер NVIDIA, профиль
   `requirements/stt-cuda.txt`. PyTorch CUDA не заменяет GPU ONNX Runtime;
   TeraTTS остаётся на CPU. Совместимость CUDA/cuDNN описана в
@@ -123,5 +134,6 @@ Docker/WSL, образы контейнеров и повторные release-с
 
 ---
 
-[Установка окружения](dependencies.md) · [Задержка голоса](voice-latency.md) ·
-[Проверки выпуска](release-checklist.md)
+<a href="dependencies.md"><img src="media/guide/nav/dependencies-f5de3.png" width="184" alt="Установка окружения"></a>
+<a href="voice-latency.md"><img src="media/guide/nav/voice-latency-3b917.png" width="150" alt="Задержка голоса"></a>
+<a href="release-checklist.md"><img src="media/guide/nav/release-checklist-8e00b.png" width="162" alt="Проверки выпуска"></a>

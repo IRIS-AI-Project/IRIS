@@ -1,6 +1,12 @@
-<img src="apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="Docs/media/guide/step.png" height="84" alt="">
+  <a href="README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](Docs/index.md) / Проект</sub>
+[Документация](Docs/index.md) / Участие
 
 # Участие в разработке
 
@@ -65,4 +71,5 @@ Unity-сборки, `node_modules`, Python-окружения и материа�
 
 ---
 
-[Документация](Docs/index.md) · [Сообщение об уязвимости](SECURITY.md)
+<a href="Docs/index.md"><img src="Docs/media/guide/nav/index-3d300.png" width="134" alt="Документация"></a>
+<a href="SECURITY.md"><img src="Docs/media/guide/nav/security-228c8.png" width="217" alt="Сообщение об уязвимости"></a>

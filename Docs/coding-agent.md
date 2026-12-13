@@ -1,20 +1,25 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/held.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Coding Agent</sub>
+[Документация](index.md) / [Разговор](index.md#разговор-и-память) / Код
 
 # Coding Agent
 
-Coding Agent — экспериментальный встроенный навык. Он выключен по умолчанию
-и подключается в разделе **Навыки**. Iris создаёт сохраняемое задание, показывает
-ход выполнения и передаёт уточнения или отмену. Исполнитель работает с копией файлов.
+Coding Agent — экспериментальный навык. По умолчанию он выключен. Откройте **Навыки → Coding Agent** и нажмите **Включить**. Создайте задачу в разделе **Кодинг-агент → Задачи**. Можно начать с пустой папки или добавить файлы проекта. Для первого запуска [подготовьте Docker и отдельный API-ключ](#подготовка).
 
 ## Путь задачи
 
-```text
-Запрос → отдельная рабочая область → Docker → результат и diff
-                                             ↓
-                               просмотр → применение в проект
-```
+Если вы добавили проект, агент работает с копией файлов. Пока вы не примените изменения, оригиналы останутся прежними.
+
+<a href="media/guide/project-flow.dark.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="media/guide/project-flow.dark.png">
+  <img src="media/guide/project-flow.light.png" width="900" alt="Агент вносит правки в копию. Вы проверяете изменения и решаете, переносить ли их в проект.">
+</picture></a>
 
 Обычная задача начинается в пустом каталоге. Созданные файлы остаются там.
 Контекст проекта добавляется явно из разрешённого корня:
@@ -31,9 +36,14 @@ Coding Agent — экспериментальный встроенный нав�
 непривилегированным пользователем, лимитами CPU/памяти/PID, времени и вывода.
 Живой каталог проекта не подключается в контейнер.
 
-В интерфейсе доступны события, вывод команд, ошибки, проверки и diff.
-Подтверждение автономной задачи оставляет файлы в её рабочей области.
-Перенос в исходный проект требует отдельного действия применения.
+Выберите фильтр **Ревью** и откройте задачу, готовую к проверке. Сравните версии файлов и проверьте вывод команд. Если задача выполнялась без проекта, созданные файлы останутся в папке задачи.
+
+<details>
+<summary>Где найти задачу, готовую к проверке</summary>
+
+<a href="media/readme/screens/coding.png"><img src="media/readme/screens/coding.png" width="800" alt="Раздел «Задачи» с фильтром «Ревью» и статусом «Готово к ревью»."></a>
+
+</details>
 
 Перед применением сравниваются хеши исходников со снимком. Конфликт блокирует
 запись. Изменяемые оригиналы сохраняются в `apply-backup` каталога задачи.
@@ -49,21 +59,21 @@ Coding Agent — экспериментальный встроенный нав�
 
 ## Подготовка
 
-Сохраните отдельный Coding API-ключ в **Настройки → Система → API-ключи**,
-затем откройте **Навыки → Coding Agent** и нажмите **Включить**.
-Запустите Docker Desktop и откройте Coding Agent.
+Из корня репозитория:
+
+```powershell
+docker build -t neuroasist-coding:1.0.0 -f apps/backend/docker/coding.Dockerfile apps/backend/docker
+```
+
+Запустите Docker Desktop, сохраните отдельный Coding API-ключ в
+**Настройки → Подключения → API-ключи** и откройте Coding Agent.
+Ключ диалога автоматически не подставляется.
 
 Образ можно подготовить кнопкой **Подготовить песочницу** в Coding Agent.
 Приложение показывает журнал подготовки, поддерживает отмену и повтор.
 Docker CLI, daemon и готовность образа проверяются отдельно. Для сборки образа
 нужен интернет; само выполнение задания остаётся без сети. Docker устанавливается
 пользователем. Dockerfile и контекст поставляются вместе с ядром.
-
-При запуске из исходников можно подготовить тот же образ из корня репозитория:
-
-```powershell
-docker build -t neuroasist-coding:1.0.0 -f apps/backend/docker/coding.Dockerfile apps/backend/docker
-```
 
 ## Каталоги и пределы
 
@@ -97,4 +107,6 @@ docker build -t neuroasist-coding:1.0.0 -f apps/backend/docker/coding.Dockerfile
 
 ---
 
-[Безопасность](../SECURITY.md) · [API](api.md) · [Эксплуатация](operations.md)
+<a href="../SECURITY.md"><img src="media/guide/nav/security-3677e.png" width="125" alt="Безопасность"></a>
+<a href="api.md"><img src="media/guide/nav/api-db974.png" width="51" alt="API"></a>
+<a href="operations.md"><img src="media/guide/nav/operations-ac6c5.png" width="129" alt="Эксплуатация"></a>

@@ -38,12 +38,20 @@
 
   <br><br>
 
-  [Сайт](https://iris-ai-project.github.io/iris-site/) · [Разговор](#voice) · [Память и плагины](#capabilities) · [Экраны](#screens) · [Устройство](#stack) · [Запуск](#start) · [Статистика](#stats)
+<a href="https://iris-ai-project.github.io/iris-site/"><img src="Docs/media/guide/nav/site.ru.png" width="62" alt="Сайт"></a>
+  <a href="#voice"><img src="Docs/media/guide/nav/voice.ru.png" width="93" alt="Разговор"></a>
+  <a href="#capabilities"><img src="Docs/media/guide/nav/skills.ru.png" width="84" alt="Навыки"></a>
+  <a href="#screens"><img src="Docs/media/guide/nav/screens.ru.png" width="84" alt="Экраны"></a>
+  <a href="#stack"><img src="Docs/media/guide/nav/stack.ru.png" width="109" alt="Устройство"></a>
+  <a href="#start"><img src="Docs/media/guide/nav/start.ru.png" width="77" alt="Запуск"></a>
+  <a href="#stats"><img src="Docs/media/guide/nav/stats.ru.png" width="109" alt="Статистика"></a>
 </div>
 
 <br>
 
-Ирис — голосовой и текстовый помощник для Windows с долгосрочной памятью и аватаром. Распознавание и озвучивание речи работают локально на вашем компьютере. За ответы отвечает внешний сервис модели, поэтому для общения нужны интернет и свой API-ключ. Iris 0.9.1 пока в предварительной версии. В публичной сборке предусмотрен только 2D-аватар. Сейчас приложение можно запустить из исходников ([статус выпуска](Docs/MILESTONES.md)).
+Ирис — помощник для Windows. С ней можно переписываться и говорить вслух. Ирис запоминает детали прошлых разговоров и напоминает о планах. Для ответов нужны интернет и свой API-ключ DeepSeek. Распознавание речи и озвучивание ответов работают на вашем компьютере.
+
+В установщик для Windows входит [пиксельный 2D-аватар](Docs/avatar-2d.md). На некоторых снимках виден 3D-аватар на Unity. В версии 0.9.1 он временно недоступен. В игровом режиме Ирис может выгрузить речевые модели, чтобы освободить память. [Что нового в 0.9.1](CHANGELOG.md)
 
 <a id="overview"></a>
 
@@ -55,7 +63,7 @@
     </picture>
   </a>
   <br>
-  <sub>Снимки сделаны в окне <code>1135 × 760</code> с подготовленными разговорами и записями памяти. На некоторых снимках показан 3D-аватар из прежней сборки.</sub>
+  <sub>Снимки сделаны в окне <code>1135 × 760</code> с подготовленными разговорами и записями памяти.</sub>
 </div>
 
 <a id="voice"></a>
@@ -76,7 +84,7 @@
   </a>
 </div>
 
-Говорите голосом или пишите текстом — переключаться можно прямо в ходе беседы. Ирис сама определяет конец фразы, замолкает, если её перебить, и позволяет настроить темп и словарь произношений. В компании нескольких человек она понимает, когда обращаются к ней, при сомнении спрашивает *«Это мне?»* и не смешивает чужие слова с вашими фактами. 2D-аватар можно показать в диалоге или на рабочем столе. На рабочем столе доступны виды «По пояс» и «Целиком» ([о голосовом разговоре](Docs/live-conversation.md) · [настройка аватара](Docs/user-guide.md)).
+Начните разговор голосом и продолжите в чате. Если перебить Ирис, она остановится и выслушает вас. В [групповом разговоре](Docs/live-conversation.md) Ирис может переспросить «Это мне?», когда неясно, к кому обращаются. В настройках можно изменить темп речи и подсказать, как произносить имена.
 
 <a id="capabilities"></a>
 
@@ -96,7 +104,7 @@
   </a>
 </div>
 
-Долгосрочная память хранится локально в SQLite и индексируется через **ChromaDB** — Ирис ищет нужные факты по смыслу, а у каждой записи есть ссылка на то самое сообщение из разговора. Вместе с памятью работает динамическое состояние: настроение и отношение меняются по ходу общения, а все заметки и события можно посмотреть или сбросить в разделе **«Состояние»**. Рядом лежат планы, напоминания и **«Взгляды Iris»**, а поиск по **Ctrl+K** ищет сразу по истории, памяти, планам и настройкам ([как устроена память](Docs/chroma-memory.md) · [руководство](Docs/user-guide.md)).
+Нажмите **Ctrl+K**, чтобы найти старую реплику, напоминание или настройку. В разделе **«Память»** можно проверить, что Ирис запомнила, и перейти к исходному сообщению. В **«Состоянии»** видны изменения настроения и отношения к собеседнику. [Как устроена память](Docs/chroma-memory.md)
 
 <div align="center">
   <a href="Docs/media/readme/screens/coding.png">
@@ -107,7 +115,9 @@
   </a>
 </div>
 
-К разговору прикрепляются документы, таблицы, презентации, сканы PDF и изображения до **10 МБ** — сами файлы хранятся временно, а ответы и ссылки остаются в истории. На время игр игровой режим выгружает речевые модели из памяти, а экспериментальный **Coding Agent** можно подключить в разделе «Навыки». Он работает с кодом в отдельном Docker-контейнере и показывает diff до переноса правок ([Coding Agent](Docs/coding-agent.md)).
+К разговору можно прикрепить документ, таблицу, презентацию, PDF или изображение до **10 МБ**. [Весь файл отправляется в DeepSeek](PRIVACY.md#вложения-в-диалоге) сразу при добавлении, ещё до отправки вопроса.
+
+Для работы с кодом есть экспериментальный [Coding Agent](Docs/coding-agent.md). Он запускает задачи в Docker и показывает изменения перед тем, как вы примените их к проекту.
 
 <div align="center">
   <a href="Docs/media/readme/screens/skills.png">
@@ -118,7 +128,7 @@
   </a>
 </div>
 
-В разделе **Навыки** уже работают веб-поиск, напоминания и быстрая правка выделенного текста — их можно включать и отключать по одному. Со временем набор плагинов будет пополняться, а дальше в Ирис появится маркетплейс, где каждый сможет написать собственный плагин под свои задачи и подключить готовые решения ([разработка навыков](Docs/skill-development.md) · [поиск и навыки](Docs/awareness.md)).
+В разделе **«Навыки»** можно по отдельности включить [поиск в интернете](Docs/awareness.md), напоминания и правку выделенного текста. Например, выделите абзац в редакторе и попросите Ирис сократить его. [Как добавить свой навык](Docs/skill-development.md)
 
 <a id="screens"></a>
 
@@ -186,7 +196,7 @@
   </a>
 </div>
 
-Tauri поднимает ядро на свободном порту `127.0.0.1` с временным токеном и передаёт ключи из Windows Credential Manager напрямую по `stdin`, без хранения секретов в `.env`. Переписка, память и настройки лежат в `%LOCALAPPDATA%\NeuroAsist`, запись с микрофона не пишется на диск, а резервные копии создаются и восстанавливаются в настройках ([архитектура](Docs/architecture.md) · [приватность](PRIVACY.md) · [безопасность](SECURITY.md)).
+При запуске Tauri открывает локальный порт для связи с ядром и получает API-ключи из диспетчера учётных данных Windows. Переписка, память и настройки хранятся в `%LOCALAPPDATA%\NeuroAsist` ([архитектура](Docs/architecture.md) · [приватность](PRIVACY.md) · [безопасность](SECURITY.md)).
 
 <details>
 <summary>Каталоги репозитория</summary>
@@ -194,9 +204,9 @@ Tauri поднимает ядро на свободном порту `127.0.0.1`
 | Каталог | Содержание |
 | :--- | :--- |
 | `apps/desktop` | Оболочка Windows на Tauri |
-| `apps/web` | Интерфейс на React и ресурсы 2D-аватара |
+| `apps/web` | Интерфейс на React |
 | `apps/backend` | Локальное ядро: диалог, речь, память и API |
-| `apps/avatar-unity` | 3D-аватар на Unity для закрытых сборок |
+| `apps/avatar-unity` | Отдельная сборка 3D-аватара на Unity |
 | `apps/protocol` | Контракты персонажа и аватара |
 | `Docs`, `scripts`, `tests` | Документация, утилиты и тесты |
 
@@ -234,13 +244,20 @@ Tauri поднимает ядро на свободном порту `127.0.0.1`
 
 <br>
 
-> <sub>Рекомендуемые требования — это конфигурация, на которой ведётся основная разработка и проходят локальные тесты.</sub>
+Для обычной установки скачайте [версию для Windows](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1). Установщик не подписан. Перед запуском [сверьте SHA-256](Docs/user-guide.md#как-проверить-установщик).
 
-В CPU-прогоне речевые модели заняли около **3,1 ГиБ ОЗУ** и **1,93 ГиБ** на диске; для ответов модели также нужны интернет и API-ключ. Для сборки из исходников понадобятся **Git**, **Python 3.12**, **Node.js 24 / npm 11**, stable Rust (`rust-toolchain.toml`), Microsoft C++ Build Tools (**Desktop development with C++**) и WebView2 Runtime ([требования Tauri](https://v2.tauri.app/start/prerequisites/) · [системные требования](Docs/system-requirements.md)).
+### Запуск из исходников
+
+Команды ниже открывают исходники выпуска 0.9.1 по тегу. Одноимённая ветка содержит другую версию кода.
+
+В тесте на процессоре ядро с речевыми моделями заняло около **3,1 ГиБ ОЗУ**. Сами модели занимают **1,93 ГиБ** на диске.
+
+Для сборки из исходников понадобятся **Git**, **Python 3.12**, **Node.js 24 / npm 11**, stable Rust (`rust-toolchain.toml`), Microsoft C++ Build Tools (**Desktop development with C++**) и WebView2 Runtime ([требования Tauri](https://v2.tauri.app/start/prerequisites/) · [системные требования](Docs/system-requirements.md)).
 
 ```powershell
-git clone -b v0.9.1 https://github.com/IRIS-AI-Project/IRIS.git Iris
+git clone --no-checkout https://github.com/IRIS-AI-Project/IRIS.git Iris
 cd Iris
+git switch --detach refs/tags/v0.9.1
 
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
@@ -266,7 +283,7 @@ npm --prefix apps/desktop run dev
   .\.venv\Scripts\python.exe -m pip install -r requirements/stt-cuda.txt
   .\.venv\Scripts\python.exe scripts/check_python_dependencies.py --stt-cuda
   ```
-- **Unity-аватар для закрытых сборок** (Unity 2022.3.62f3 + Windows Build Support Mono, [инструкция](apps/avatar-unity/README.md)):
+- **Unity-аватар** (Unity 2022.3.62f3 + Windows Build Support Mono, [инструкция](apps/avatar-unity/README.md)):
   ```powershell
   $env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
   npm --prefix apps/desktop run build:avatar
@@ -326,5 +343,11 @@ npm --prefix apps/desktop run dev
 
   <br>
 
-  [Сайт](https://iris-ai-project.github.io/iris-site/) · [Документация](Docs/index.md) · [Дизайн](design.md) · [История изменений](CHANGELOG.md) · [Участие](CONTRIBUTING.md) · [Сторонние материалы](THIRD_PARTY_ASSETS.md) · [Наверх ↑](#top)
+<a href="https://iris-ai-project.github.io/iris-site/"><img src="Docs/media/guide/nav/site.ru.png" width="62" alt="Сайт"></a>
+  <a href="Docs/index.md"><img src="Docs/media/guide/nav/docs.ru.png" width="134" alt="Документация"></a>
+  <a href="design.md"><img src="Docs/media/guide/nav/design.ru.png" width="82" alt="Дизайн"></a>
+  <a href="CHANGELOG.md"><img src="Docs/media/guide/nav/news.ru.png" width="105" alt="Что нового"></a>
+  <a href="CONTRIBUTING.md"><img src="Docs/media/guide/nav/contribute.ru.png" width="85" alt="Участие"></a>
+  <a href="THIRD_PARTY_ASSETS.md"><img src="Docs/media/guide/nav/credits.ru.png" width="111" alt="Материалы"></a>
+  <a href="#top"><img src="Docs/media/guide/nav/top.ru.png" width="96" alt="Наверх ↑"></a>
 </div>

@@ -1,5 +1,8 @@
 # Iris Unity Avatar
 
+> [!NOTE]
+> [Iris 0.9.1 for Windows](../../Docs/avatar-2d.md) ships with the 2D avatar. The Unity instructions below apply only to separate 3D builds.
+
 The standalone Windows renderer uses the `IRIS.vrm` character and connects to the desktop core through the Avatar WebSocket v2 protocol.
 
 The renderer is optional: text and voice work without it. Tauri can present
@@ -13,7 +16,7 @@ Its release metadata mirrors Iris `0.9.1`: product `Iris Avatar`, company
 documentation check prevents version drift.
 
 The public checkout excludes the VRM and restricted animation inputs. Official
-Unity builds run in `Gogowski/NeuroAsist-avatar-private` from a reviewed public
+Unity builds run in `IRIS-AI-Project/NeuroAsist-avatar-private` from a reviewed public
 commit. See the [split build guide](../../Docs/avatar-distribution.md) for private
 input import, Player packaging and public application assembly.
 

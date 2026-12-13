@@ -1,14 +1,22 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/flight.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / Выпуск</sub>
+[Документация](index.md) / [Выпуск](index.md#выпуск-и-сопровождение) / Порядок
 
 # Порядок выпуска
 
-Этот порядок создаёт проверяемого кандидата. Решение о публичной публикации
-принимается после [условий выпуска](release-checklist.md).
-Номер `0.9.1` в исходниках сам по себе не подтверждает готовность установщика.
+Версия 0.9.1 опубликована 13 декабря 2026 года: в [GitHub Release](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1)
+доступны установщик для Windows x64 и контрольные суммы. Установщик не подписан
+Authenticode. Эта инструкция описывает подготовку следующего кандидата.
+Каждый новый выпуск требует собственной проверки по [условиям выпуска](release-checklist.md).
 
-Рабочая ветка — `v0.9.1`. Для выпуска нужен свежий checkout проверенного commit
+Для версии 0.9.1 использовалась ветка `v0.9.1`. Для следующего выпуска
+используйте согласованную рабочую ветку и свежий checkout проверенного commit
 из очищенной истории. Старые рабочие копии `v0.9`, содержащие частные ресурсы
 в истории, нельзя публиковать или сливать обратно.
 
@@ -187,4 +195,5 @@ SHA-256 готового EXE и опубликуйте контрольную с
 
 ---
 
-[Условия публикации](release-checklist.md) · [Версии](versioning.md)
+<a href="release-checklist.md"><img src="media/guide/nav/release-checklist-0e65f.png" width="178" alt="Условия публикации"></a>
+<a href="versioning.md"><img src="media/guide/nav/versioning-dd1b0.png" width="79" alt="Версии"></a>

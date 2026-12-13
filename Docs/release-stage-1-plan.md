@@ -1,4 +1,17 @@
+<p>
+  <img align="right" src="media/guide/step.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
+
+[Документация](index.md) / [История](index.md#измерения-и-история) / План·1
+
 # Iris — первый этап подготовки к финальной сборке
+
+> [!NOTE]
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
 
 **Статус: согласован и реализован.** Проверки и оставшиеся сценарии ручной
 приёмки Windows перечислены в [результате первого этапа](release-stage-1-result.md).
@@ -88,3 +101,8 @@
 
 Завершение первого этапа означает закрытие выбранных ошибок; готовность всего
 приложения к выпуску определяется следующими проверками.
+
+---
+
+<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>

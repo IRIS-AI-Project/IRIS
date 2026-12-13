@@ -1,6 +1,12 @@
-<img src="../apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="media/guide/held.png" height="84" alt="">
+  <a href="../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](index.md) / API</sub>
+[Документация](index.md) / [Разработка](index.md#разработка) / API
 
 # HTTP и WebSocket API
 
@@ -39,7 +45,7 @@
 | `/settings/*`, `/models/*` | Несекретные настройки, словари и управление моделями |
 | `/voice/*`, `/avatar/*` | Прерывание, озвучка, команды и состояние аватара |
 | `/skills`, `/skills/plugins/{id}` | Каталог навыков и управление встроенными модулями |
-| `/coding/*` | Задания, просмотр и применение изменений включённого Coding Agent |
+| `/coding/*` | Задания, просмотр и применение изменений Coding Agent |
 | `/events`, `/diagnostics`, `/backups` | События, обслуживание и резервные копии |
 | `/debug/llm/usage` | Токены, кэш, попытки и задержки без содержимого диалога |
 
@@ -82,6 +88,8 @@
 протокола. Не повышайте её при изменении версии приложения или микрофонного канала.
 
 ### Аватар · `/ws/avatar?version=2`
+
+Этот раздел описывает отдельный 3D-клиент. Для 2D-аватара в Ирис 0.9.1 запускать Unity не нужно.
 
 Unity регистрирует поддерживаемые версии, получает команды речи, эмоций,
 жестов и размещения, подтверждает воспроизведение. Несовместимая версия
@@ -134,9 +142,9 @@ snapshot Hugging Face; отсутствие SPDX-лицензии передаё
 | `POST /reminders/{id}/ack` | Подтверждение показа для точного `delivery_token`; старый токен не подтверждает перенесённый срок |
 | `POST /voice/preview` | Фиксированная локальная TTS-проба; аудио удаляется после передачи |
 | `POST /documents` | Multipart: активный `session_id`, уникальный `upload_id`, один `file` |
-| `GET /documents/current?session_id=...` | Текущее вложение, число фрагментов и оставшееся время жизни |
+| `GET /documents/current?session_id=...` | Сведения о текущем вложении и оставшееся время жизни |
 | `DELETE /documents/{id}?session_id=...` | Удаление или отмена ещё обрабатываемой загрузки |
-| `GET /documents/{id}/sources/{D1}?session_id=...` | Проверяемый извлечённый фрагмент своей беседы |
+| `GET /documents/{id}/sources/{D1}?session_id=...` | Просмотр фрагмента старого локального вложения. Для новых файлов DeepSeek недоступен |
 | `GET /timeline/messages/{id}/context` | Ограниченное окружение точного сообщения, эпизод/сессия и смещение для продолжения чтения |
 | `GET /memory-context/{assistant_message_id}` | Только DEV: снимки реально переданных записей памяти и их текущее значение |
 | `POST /memory-context/exclude-next` | Только DEV: `session_id`, `memory_id`; одноразовое исключение записи из следующего контекста |
@@ -165,7 +173,7 @@ PDF, Word, PowerPoint и изображения с `purpose=rich_layout_recognit
 её удаление. Неудачные удаления повторяются при обслуживании вложений;
 прерванная загрузка без известного `file_id` ограничена облачным сроком хранения.
 
-Файл передаётся целиком в `user.content` как `{"type":"file","file_id":"…"}`
+После загрузки в `user.content` передаётся ссылка на файл вида `{"type":"file","file_id":"…"}`
 при каждом ответе по вложению. Для таких запросов используется `deepseek-flash`,
 в том числе если основная модель диалога — Pro. Действуют ограничения контекста
 DeepSeek; превышение возвращает ошибку вместо молчаливой выборки фрагментов.
@@ -192,4 +200,5 @@ DeepSeek; превышение возвращает ошибку вместо м
 
 ---
 
-[Архитектура](architecture.md) · [Диагностика](operations.md#диагностика)
+<a href="architecture.md"><img src="media/guide/nav/architecture-86e52.png" width="119" alt="Архитектура"></a>
+<a href="operations.md#диагностика"><img src="media/guide/nav/operations-f4354.png" width="120" alt="Диагностика"></a>

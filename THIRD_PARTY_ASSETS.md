@@ -1,6 +1,12 @@
-<img src="apps/web/public/brand/iris-mark-backed-dark.svg" width="36" alt="Знак Iris">
+<p>
+  <img align="right" src="Docs/media/guide/think.png" height="84" alt="">
+  <a href="README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  </picture></a>
+</p>
 
-<sub>[Документация](Docs/index.md) / Проект</sub>
+[Документация](Docs/index.md) / Лицензии
 
 # Сторонние материалы и условия поставки
 
@@ -244,4 +250,5 @@ FFmpeg, PyAV и libwinpthread содержит соответствующие и
 
 ---
 
-[Условия публикации](Docs/release-checklist.md) · [История изменений](CHANGELOG.md)
+<a href="Docs/release-checklist.md"><img src="Docs/media/guide/nav/release-checklist-0e65f.png" width="178" alt="Условия публикации"></a>
+<a href="CHANGELOG.md"><img src="Docs/media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>
