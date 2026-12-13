@@ -21,6 +21,12 @@
     </picture>
   </a>
 
+  <br><br>
+
+  <a href="https://github.com/IRIS-AI-Project/IRIS/releases/download/v0.9.1/Iris_0.9.1_x64-setup.exe"><img src="Docs/media/readme/download.en.svg" width="300" alt="Download Iris for Windows (x64)"></a>
+  <br>
+  <a href="https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1">Release notes and SHA-256</a>
+  <br>
   <br>
 
   <a href="https://iris-ai-project.github.io/iris-site/"><img src="https://img.shields.io/badge/site-iris--site-c0a2f5?style=flat-square&labelColor=202024" alt="Project website"></a>

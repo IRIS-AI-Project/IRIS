@@ -1,0 +1,31 @@
+name: Предложить улучшение
+description: Расскажите, какую задачу Iris могла бы решать лучше
+title: "[Предложение]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Не добавляйте ключи, личные данные, базу разговоров или записи микрофона. Для сообщения об уязвимости используйте инструкцию в [SECURITY.md](https://github.com/IRIS-AI-Project/IRIS/blob/main/SECURITY.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу нужно решить?
+      description: Опишите ситуацию и что сейчас мешает.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Какое улучшение вы предлагаете?
+      description: Кратко опишите желаемый результат.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Дополнительный контекст
+      description: Примеры или ссылки, если они помогают понять предложение.
+    validations:
+      required: false
