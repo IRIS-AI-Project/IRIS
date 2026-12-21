@@ -102,6 +102,7 @@
   "location_mode": "auto",
   "location_city": "",
   "weather_enabled": true,
+  "external_search_provider":"off",
   "news_enabled": true,
   "news_category": "all",
   "web_search_enabled": true,

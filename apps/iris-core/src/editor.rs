@@ -28,6 +28,11 @@ pub fn routes() -> Router<Arc<Core>> {
     Router::new()
         .route("/skills", axum::routing::get(skills))
         .route("/skills/reminders", patch(toggle_reminders))
+        .route(
+            "/environment/status",
+            axum::routing::get(environment_status),
+        )
+        .route("/skills/external-web-search", patch(external))
         .route("/skills/text-editor", patch(toggle))
         .route(
             "/skills/text-editor/presence/{id}",
@@ -269,7 +274,7 @@ async fn skills(State(core): State<Arc<Core>>) -> Reply {
     };
     let available = core.status().await["api_key_configured"] == true;
     ok(
-        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":"off","tavily_configured":false},"plugins":{}}),
+        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":s["external_search_provider"],"tavily_configured":core.tavily.is_some()},"plugins":{}}),
     )
 }
 #[derive(Deserialize)]
@@ -303,4 +308,31 @@ async fn toggle_reminders(
         json!({"enabled":enabled}),
     );
     ok(json!({"enabled":enabled}))
+}
+
+async fn environment_status(State(core): State<Arc<Core>>) -> Reply {
+    let Ok(s) = core.settings().await else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable");
+    };
+    ok(core.environment.status(&s).await)
+}
+async fn external(State(core): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
+    let Some(provider @ ("free" | "tavily" | "off")) = input["provider"].as_str() else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid search provider");
+    };
+    let patch =
+        serde_json::Map::from_iter([("external_search_provider".to_string(), json!(provider))]);
+    if core
+        .store
+        .call(move |p| {
+            p.settings
+                .patch(patch)
+                .map_err(|(k, d)| crate::core::Error::new(k, d))
+        })
+        .await
+        .is_err()
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable");
+    }
+    ok(json!({"provider":provider,"tavily_configured":core.tavily.is_some()}))
 }

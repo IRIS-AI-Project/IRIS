@@ -46,7 +46,7 @@ pub struct Credentials {
     pub deepseek_api_key: Option<String>,
     coding_api_key: Option<String>,
     brave_api_key: Option<String>,
-    tavily_api_key: Option<String>,
+    pub(crate) tavily_api_key: Option<String>,
     serper_api_key: Option<String>,
 }
 
@@ -341,7 +341,8 @@ impl Settings {
             if !PATCHABLE.contains(&name.as_str())
                 && !matches!(
                     name.as_str(),
-                    "reminders_enabled"
+                    "external_search_provider"
+                        | "reminders_enabled"
                         | "text_editor_enabled"
                         | "text_editor_revision"
                         | "text_editor_quick_actions"
@@ -425,6 +426,7 @@ fn is_public_preference(name: &str) -> bool {
                 | "text_editor_enabled"
                 | "text_editor_revision"
                 | "text_editor_quick_actions"
+                | "external_search_provider"
                 | "reminders_enabled"
                 | "web_search_free_only"
                 | "voice_language"
