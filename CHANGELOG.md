@@ -12,6 +12,14 @@
 
 # <picture><source media="(prefers-color-scheme: dark)" srcset="Docs/media/guide/nav/title-news.dark.png"><img src="Docs/media/guide/nav/title-news.light.png" width="214" alt="Что нового"></picture>
 
+## 0.10.0-dev.1 — разработка
+
+### Для разработчиков
+
+- Начата подготовка миграции основного ядра на Rust. Зафиксированы границы
+  совместимости, порядок этапов и правила версионирования. Пользовательский
+  выпуск этой версии пока не подготовлен.
+
 ## [0.9.1](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1) — 13 декабря 2026 года
 
 <a href="https://github.com/IRIS-AI-Project/IRIS/releases/download/v0.9.1/Iris_0.9.1_x64-setup.exe"><img src="Docs/media/guide/nav/windows.png" width="202" alt="Скачать Ирис для Windows x64"></a>

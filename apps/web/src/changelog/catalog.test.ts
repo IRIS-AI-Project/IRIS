@@ -6,9 +6,11 @@ const entries = Object.entries(import.meta.glob<ReleaseNote>("./releases/*.ts", 
 const images = import.meta.glob("/public/changelog/**/*.{webp,png,jpg,jpeg,svg,gif}", { eager: true, query: "?url", import: "default" });
 
 describe("каталог обновлений", () => {
-  it("содержит запись установленной версии и уникальные версии в правильных файлах", () => {
+  it("содержит заметки для кандидатов и стабильных выпусков и уникальные версии в правильных файлах", () => {
     expect(currentRelease.version).toBe(APP_VERSION);
-    expect(releaseNotes.some(item => item.version === APP_VERSION)).toBe(true);
+    if (!APP_VERSION.includes("-dev.")) {
+      expect(releaseNotes.some(item => item.version === APP_VERSION)).toBe(true);
+    }
     expect(new Set(entries.map(([, item]) => item.version)).size).toBe(entries.length);
     for (const [path, release] of entries) {
       expect(path).toBe(`./releases/${release.version}.ts`);

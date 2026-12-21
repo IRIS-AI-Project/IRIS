@@ -30,7 +30,7 @@
   <br>
 
   <a href="https://iris-ai-project.github.io/iris-site/"><img src="https://img.shields.io/badge/%D0%A1%D0%B0%D0%B9%D1%82-iris--site-c0a2f5?style=flat-square&labelColor=202024" alt="Сайт проекта"></a>
-  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.9.1-695b86?style=flat-square&label=%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&labelColor=202024" alt="Версия 0.9.1"></a>
+  <a href="https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/version-0.9.1-695b86?style=flat-square&label=%D1%80%D0%B5%D0%BB%D0%B8%D0%B7&labelColor=202024" alt="Опубликованный выпуск 0.9.1"></a>
   <a href="https://github.com/IRIS-AI-Project/IRIS/stargazers"><img src="https://img.shields.io/github/stars/IRIS-AI-Project/IRIS?style=flat-square&label=%D0%B7%D0%B2%D1%91%D0%B7%D0%B4%D1%8B&color=c0a2f5&labelColor=202024" alt="Звёзды на GitHub"></a>
   <a href="https://github.com/IRIS-AI-Project/IRIS/commits/v0.9.1"><img src="https://img.shields.io/github/last-commit/IRIS-AI-Project/IRIS/v0.9.1?style=flat-square&label=%D0%BE%D0%B1%D0%BD%D0%BE%D0%B2%D0%BB%D1%91%D0%BD&color=695b86&labelColor=202024" alt="Последний коммит"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-Apache--2.0-2c2b35?style=flat-square&labelColor=202024" alt="Apache 2.0"></a>

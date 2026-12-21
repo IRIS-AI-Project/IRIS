@@ -208,10 +208,9 @@ def build_manifest(
         raise ValueError(f"Release installer does not exist: {artifact}")
     if artifact.suffix.lower() != ".exe":
         raise ValueError(f"Release installer must be an .exe file: {artifact}")
-    if version not in artifact.name:
-        raise ValueError(
-            f"Installer filename must contain product version {version!r}: {artifact.name}"
-        )
+    expected_name = f"Iris_{version}_x64-setup.exe"
+    if artifact.name != expected_name:
+        raise ValueError(f"Expected installer filename {expected_name!r}, found {artifact.name!r}")
     if artifact.stat().st_size == 0:
         raise ValueError(f"Release installer is empty: {artifact}")
 
@@ -316,6 +315,11 @@ def main() -> int:
     except ValueError as error:
         parser.error(str(error))
     if args.installer_name:
+        expected_name = manifest["installer"]["filename"]
+        if args.avatar_profile == "3D":
+            expected_name = f"PRIVATE-3D-{expected_name}"
+        if args.installer_name != expected_name:
+            parser.error(f"Expected distribution filename {expected_name!r}, found {args.installer_name!r}")
         manifest["installer"]["filename"] = args.installer_name
     if args.source_record:
         if __package__:

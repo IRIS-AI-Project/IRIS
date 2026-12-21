@@ -12,9 +12,13 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+if __package__:
+    from .sync_version import read_version, sync_mirrors
+else:
+    from sync_version import read_version, sync_mirrors
+
 
 ROOT = Path(__file__).resolve().parents[1]
-SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
 LINK = re.compile(r"!?\[[^\]]*\]\((?P<target><[^>]+>|[^\s)]+)")
 IMAGE = re.compile(r"!\[[^\]]*\]\((?P<target><[^>]+>|[^\s)]+)")
 
@@ -47,62 +51,25 @@ def _expect(errors: list[str], label: str, actual: object, expected: object) -> 
         errors.append(f"{label}: expected {expected!r}, found {actual!r}")
 
 
-def _cargo_package_version(lock_text: str, name: str) -> str | None:
-    match = re.search(
-        rf'\[\[package\]\]\s+name = "{re.escape(name)}"\s+version = "([^"]+)"',
-        lock_text,
-    )
-    return match.group(1) if match else None
-
-
 def check_versions(errors: list[str]) -> str:
-    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-    if not SEMVER.fullmatch(version):
-        errors.append(f"VERSION: invalid SemVer {version!r}")
+    try:
+        version = read_version()
+        errors.extend(sync_mirrors(version))
+    except (OSError, ValueError) as error:
+        errors.append(str(error))
+        version = "invalid"
 
-    root_package = _json("package.json")
-    root_lock = _json("package-lock.json")
-    web_package = _json("apps/web/package.json")
-    web_lock = _json("apps/web/package-lock.json")
-    desktop_package = _json("apps/desktop/package.json")
-    desktop_lock = _json("apps/desktop/package-lock.json")
-    tauri = _json("apps/desktop/src-tauri/tauri.conf.json")
-
-    mirrors = {
-        "package.json": root_package.get("version"),
-        "package-lock.json": root_lock.get("version"),
-        "package-lock root package": root_lock.get("packages", {}).get("", {}).get("version"),
-        "apps/web/package.json": web_package.get("version"),
-        "apps/web/package-lock.json": web_lock.get("version"),
-        "apps/web lock root package": web_lock.get("packages", {}).get("", {}).get("version"),
-        "apps/desktop/package.json": desktop_package.get("version"),
-        "apps/desktop/package-lock.json": desktop_lock.get("version"),
-        "apps/desktop lock root package": desktop_lock.get("packages", {}).get("", {}).get("version"),
-        "Tauri bundle": tauri.get("version"),
-    }
-    for label, actual in mirrors.items():
-        _expect(errors, label, actual, version)
-    for label, package in (
-        ("root package", root_package),
-        ("web package", web_package),
-        ("desktop package", desktop_package),
+    for label, path in (
+        ("root package", "package.json"),
+        ("web package", "apps/web/package.json"),
+        ("desktop package", "apps/desktop/package.json"),
     ):
+        package = _json(path)
         _expect(errors, f"{label} Node engine", package.get("engines", {}).get("node"), "24.x")
         _expect(errors, f"{label} npm engine", package.get("engines", {}).get("npm"), "11.x")
 
-    cargo = tomllib.loads((ROOT / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
-    _expect(errors, "Cargo.toml package", cargo["package"]["version"], version)
-    cargo_lock = (ROOT / "apps/desktop/src-tauri/Cargo.lock").read_text(encoding="utf-8")
-    _expect(
-        errors,
-        "Cargo.lock neuroasist-desktop package",
-        _cargo_package_version(cargo_lock, "neuroasist-desktop"),
-        version,
-    )
-
     unity = (ROOT / "apps/avatar-unity/ProjectSettings/ProjectSettings.asset").read_text(encoding="utf-8")
     for label, pattern, expected in (
-        ("Unity bundleVersion", r"(?m)^\s*bundleVersion:\s*(\S+)\s*$", version),
         ("Unity companyName", r"(?m)^\s*companyName:\s*(.+?)\s*$", "NeuroAsist"),
         ("Unity productName", r"(?m)^\s*productName:\s*(.+?)\s*$", "Iris Avatar"),
         (
@@ -129,10 +96,6 @@ def check_versions(errors: list[str]) -> str:
     if "m_EditorVersion: 2022.3.62f3" not in unity_editor:
         errors.append("Unity editor version must remain pinned to 2022.3.62f3")
 
-    badge = f"version-{version}"
-    for readme in ("README.md", "README.en.md"):
-        if badge not in (ROOT / readme).read_text(encoding="utf-8"):
-            errors.append(f"{readme}: version badge must contain {badge}")
     return version
 
 

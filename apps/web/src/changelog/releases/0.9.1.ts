@@ -2,7 +2,8 @@ import type { ReleaseNote } from "../types";
 
 export default {
   version: "0.9.1",
-  status: "preview",
+  status: "released",
+  date: "2026-12-13",
   title: "Аватар на рабочем столе и обновлённый Iris",
   summary: "2D-аватар, игровой режим, новые навыки и более быстрый голосовой ответ.",
   intro: "Ирис можно оставить на рабочем столе, настроить под свои приложения и подключить нужные навыки.",
@@ -32,5 +33,5 @@ export default {
       ],
     },
   ],
-  note: "Предварительная версия 0.9.1. Для разговора нужен API-ключ DeepSeek. Речевые модели загружаются напрямую с Hugging Face.",
+  note: "Для разговора нужен API-ключ DeepSeek. Речевые модели загружаются напрямую с Hugging Face.",
 } satisfies ReleaseNote;

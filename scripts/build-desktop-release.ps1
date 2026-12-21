@@ -9,6 +9,8 @@ param(
     [string]$AvatarPackageSha256,
     [string]$ArtifactDirectory = "artifacts",
     [switch]$RequireCleanWorktree,
+    [ValidateNotNullOrEmpty()]
+    [string]$ReleaseTag,
     [string]$SigningCertificateThumbprint,
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [string]$PyAVWheelPath
@@ -55,7 +57,7 @@ function Assert-LastExitCode([string]$Step) {
     }
 }
 
-# Iris 1.0 ships a CPU base sidecar.  The development PyTorch wheel can carry
+# The public Iris profile ships a CPU base sidecar. The development PyTorch wheel can carry
 # several GiB of optional CUDA DLLs even though the shipped default is
 # VOICE_STT_DEVICE=cpu.  NSIS cannot package an input above 2 GiB, and the CPU
 # runtime must not advertise GPU support it does not contain.
@@ -92,8 +94,8 @@ function Remove-CudaLibraries([string]$SidecarRoot) {
     }
 }
 
-if ($RequireCleanWorktree) {
-    $changes = @(git status --porcelain --untracked-files=all)
+if ($RequireCleanWorktree -or $ReleaseTag) {
+    $changes = @(git -C $root status --porcelain --untracked-files=all)
     Assert-LastExitCode "Checking release worktree"
     if ($changes.Count -gt 0) {
         throw "Release build requires a clean worktree. Commit, stash, or remove: $($changes -join '; ')"
@@ -103,6 +105,15 @@ if ($RequireCleanWorktree) {
 if (-not (Test-Path -LiteralPath $bootstrapPython)) {
     throw "Bootstrap Python virtual environment not found at $bootstrapPython"
 }
+if ($ReleaseTag) {
+    if ($includeUnityAvatar) { throw "A public release tag requires -AvatarProfile 2D." }
+    if ($ReuseCore) { throw "A tagged release build requires a fresh core." }
+    & $bootstrapPython (Join-Path $root "scripts\sync_version.py") --release-tag $ReleaseTag
+    Assert-LastExitCode "Checking release tag and version"
+}
+& $bootstrapPython (Join-Path $root "scripts\check_docs.py")
+Assert-LastExitCode "Validating release metadata and documentation"
+
 if (-not $includeUnityAvatar -and ($AvatarPackage -or $AvatarPackageSha256)) {
     throw "-AvatarPackage and -AvatarPackageSha256 require -AvatarProfile 3D."
 }
@@ -119,8 +130,6 @@ if ($includeUnityAvatar) {
     Assert-LastExitCode "Checking the Unity Player for source assets"
 }
 
-& $bootstrapPython (Join-Path $root "scripts\check_docs.py")
-Assert-LastExitCode "Validating release metadata and documentation"
 $sourceRecord = Join-Path $root "build\release-source-$([guid]::NewGuid().ToString('N')).json"
 & $bootstrapPython (Join-Path $root "scripts\check_preinstaller_app.py") --record-source --output $sourceRecord
 Assert-LastExitCode "Recording build sources"
@@ -202,6 +211,10 @@ if ($includeUnityAvatar) { $modelScanArguments += @("--staging", $avatarResource
 & $python (Join-Path $root "scripts\check_release_artifact.py") @modelScanArguments
 Assert-LastExitCode "Checking download-only model delivery"
 
+$smokeScript = Join-Path $root "scripts\smoke_packaged_runtime.ps1"
+& $smokeScript -Executable $coreExecutable -ExpectedVersion $version
+Assert-LastExitCode "Smoking the packaged core"
+
 # Add the complete onedir tree as a Tauri resource only for the release build.
 # The Rust shell launches core/neuroasist-core.exe directly, so Windows does
 # not unpack a 442 MB onefile executable on every cold start.
@@ -246,10 +259,6 @@ $desktopBuildStarted = [DateTime]::UtcNow
 npm --prefix $desktop run build -- @buildArguments
 Assert-LastExitCode "Building the desktop application"
 
-$smokeScript = Join-Path $root "scripts\smoke_packaged_runtime.ps1"
-& $smokeScript -Executable $coreExecutable
-Assert-LastExitCode "Smoking the packaged core"
-
 if ($AppOnly) {
     $applicationDirectory = Join-Path $artifactRoot "$artifactStem-app"
     New-Item -ItemType Directory -Force -Path $applicationDirectory | Out-Null
@@ -270,12 +279,10 @@ if ($AppOnly) {
 }
 
 $installerDirectory = Join-Path $tauriReleaseOutput "bundle\nsis"
-$installer = Get-ChildItem -LiteralPath $installerDirectory -Filter "*.exe" -File |
-    Where-Object { $_.LastWriteTimeUtc -ge $desktopBuildStarted } |
-    Sort-Object LastWriteTimeUtc -Descending |
-    Select-Object -First 1
-if ($null -eq $installer) {
-    throw "NSIS build did not produce a new installer in $installerDirectory"
+$expectedInstaller = Join-Path $installerDirectory "Iris_${version}_x64-setup.exe"
+$installer = Get-Item -LiteralPath $expectedInstaller -ErrorAction SilentlyContinue
+if ($null -eq $installer -or $installer.PSIsContainer -or $installer.LastWriteTimeUtc -lt $desktopBuildStarted) {
+    throw "NSIS build did not produce a fresh installer at $expectedInstaller"
 }
 
 $signingStatus = "unsigned"

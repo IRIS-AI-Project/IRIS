@@ -30,7 +30,7 @@
   <br>
 
   <a href="https://iris-ai-project.github.io/iris-site/"><img src="https://img.shields.io/badge/site-iris--site-c0a2f5?style=flat-square&labelColor=202024" alt="Project website"></a>
-  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.9.1-695b86?style=flat-square&labelColor=202024" alt="Version 0.9.1"></a>
+  <a href="https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/release-0.9.1-695b86?style=flat-square&labelColor=202024" alt="Published release 0.9.1"></a>
   <a href="https://github.com/IRIS-AI-Project/IRIS/stargazers"><img src="https://img.shields.io/github/stars/IRIS-AI-Project/IRIS?style=flat-square&label=stars&color=c0a2f5&labelColor=202024" alt="GitHub stars"></a>
   <a href="https://github.com/IRIS-AI-Project/IRIS/commits/v0.9.1"><img src="https://img.shields.io/github/last-commit/IRIS-AI-Project/IRIS/v0.9.1?style=flat-square&label=updated&color=695b86&labelColor=202024" alt="Last commit"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2c2b35?style=flat-square&labelColor=202024" alt="Apache 2.0"></a>

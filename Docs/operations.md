@@ -208,20 +208,20 @@ npm --prefix apps/desktop run build:avatar
 Сначала закройте Unity Editor и работающий аватар. Результат:
 `apps\avatar-unity\Builds\NeuroAsistAvatar\NeuroAsistAvatar.exe`.
 
-## Сборка следующего кандидата с Unity-аватаром
+## Сборка кандидата
 
-Команда ниже готовит отдельный кандидат с проверенным Unity Player. Она не
-описывает состав публичного установщика 0.9.1, в котором используется 2D-аватар.
-Перед запуском проверьте исходники и пакет Unity:
+Команда ниже собирает установщик для локальной проверки в публичном профиле 2D.
+Сборка кандидата по тегу и закрытый профиль 3D с проверенным Unity Player
+описаны в [порядке выпуска](release-runbook.md).
 
 ```powershell
-.\scripts\build-desktop-release.ps1 -RequireCleanWorktree -ArtifactDirectory artifacts
+.\scripts\build-desktop-release.ps1 -AvatarProfile 2D -RequireCleanWorktree -ArtifactDirectory artifacts
 ```
 
 Сценарий создаёт отдельную `build\release-venv`, устанавливает CPU-профиль,
-собирает ядро PyInstaller, проверяет упакованное ядро с токеном и ресурсы на
+собирает ядро PyInstaller, проверяет версию упакованного ядра с токеном и ресурсы на
 частные данные и удалённые зависимости, собирает NSIS и создаёт SHA-256-манифест.
-Временное изменение ресурсов `tauri.conf.json` восстанавливается в `finally`.
+Ресурсы передаются в Tauri через отдельный файл конфигурации.
 Рабочая developer `.venv` не является источником пакетов установщика.
 
 `-SkipDependencyInstall` разрешён при повторе с неизменными профилями

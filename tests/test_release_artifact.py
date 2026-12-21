@@ -31,6 +31,16 @@ def test_release_manifest_hashes_installer_and_records_resource_scan(tmp_path: P
     assert manifest["dependency_scan"]["forbidden_paths"] == []
 
 
+def test_release_manifest_rejects_candidate_for_stable_version(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Expected installer filename"):
+        build_manifest(
+            artifact=_installer(tmp_path, version="1.0.0-rc.1"),
+            version="1.0.0",
+            staging_roots=[],
+            signing_status="unsigned",
+        )
+
+
 @pytest.mark.parametrize("name", (".env", "timeline.sqlite3", "sample.wav"))
 def test_release_scan_rejects_private_runtime_files(tmp_path: Path, name: str) -> None:
     staging = tmp_path / "core"

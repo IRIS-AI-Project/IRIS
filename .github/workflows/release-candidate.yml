@@ -55,12 +55,17 @@ jobs:
           node-version-file: .nvmrc
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - name: Verify source boundary and metadata
+        id: metadata
         shell: pwsh
         run: |
           python scripts/avatar_assets.py check-public
           if ($LASTEXITCODE -ne 0) { throw 'Private inputs are tracked in public sources.' }
           python scripts/check_docs.py
           if ($LASTEXITCODE -ne 0) { throw 'Documentation checks failed.' }
+          $version = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          $commit = git rev-parse --short=12 HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to identify source revision.' }
+          "artifact=iris-$version-windows-x64-app-$commit" >> $env:GITHUB_OUTPUT
       - name: Create isolated build environment
         shell: pwsh
         run: |
@@ -87,7 +92,7 @@ jobs:
       - name: Upload release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: iris-${{ github.ref_name }}-windows-application
+          name: ${{ steps.metadata.outputs.artifact }}
           path: |
             artifacts/iris-*-app/**
             artifacts/iris-*-app-manifest.json

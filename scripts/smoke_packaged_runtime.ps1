@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$Executable = "build\core\neuroasist-core\neuroasist-core.exe",
+    [string]$ExpectedVersion,
     [int]$Port = 18987
 )
 
@@ -13,6 +14,7 @@ $environmentKeys = @(
     "NEUROASIST_DESKTOP_TOKEN",
     "NEUROASIST_APP_DATA_DIR",
     "SQLITE_PATH",
+    "VOICE_AUDIO_DIR",
     "VOICE_STT_PROVIDER",
     "VOICE_TTS_PROVIDER",
     "VOICE_PRELOAD_STT_MODEL",
@@ -40,6 +42,7 @@ try {
     $env:NEUROASIST_DESKTOP_TOKEN = $token
     $env:NEUROASIST_APP_DATA_DIR = $tempRoot
     $env:SQLITE_PATH = Join-Path $tempRoot "packaged.sqlite3"
+    $env:VOICE_AUDIO_DIR = Join-Path $tempRoot "audio"
     $env:VOICE_STT_PROVIDER = "mock"
     $env:VOICE_TTS_PROVIDER = "mock"
     $env:VOICE_PRELOAD_STT_MODEL = "false"
@@ -68,6 +71,13 @@ try {
         $unauthorized = $null -ne $response -and [int]$response.StatusCode -eq 401
     }
     if (-not $unauthorized) { throw "Packaged runtime accepted an unauthenticated request." }
+
+    if ($ExpectedVersion) {
+        $status = Invoke-RestMethod @loopbackRequest -Uri "http://127.0.0.1:$Port/status" -Headers $headers -TimeoutSec 5
+        if ($status.version -cne $ExpectedVersion) {
+            throw "Packaged runtime version '$($status.version)' does not match '$ExpectedVersion'."
+        }
+    }
 
     $shutdown = Invoke-WebRequest @loopbackRequest -UseBasicParsing -Method Post -Uri "http://127.0.0.1:$Port/internal/shutdown" -Headers $headers -TimeoutSec 5
     if (-not $process.WaitForExit(15000)) { throw "Packaged runtime did not exit after graceful shutdown." }
