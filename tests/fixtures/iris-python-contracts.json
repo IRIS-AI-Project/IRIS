@@ -1,0 +1,574 @@
+{
+  "/status": {
+    "status": 200,
+    "body": {
+      "app_name": "Iris",
+      "version": "0.10.0-dev.1",
+      "backend": "ok",
+      "llm_provider": "deepseek",
+      "llm_model": "deepseek-flash",
+      "api_key_configured": false,
+      "database": "ok"
+    }
+  },
+  "/settings/public": {
+    "status": 200,
+    "body": {
+      "fast_startup_enabled": true,
+      "voice_preparation_mode": "background",
+      "game_mode": {
+        "enabled": false,
+        "profile": "voice",
+        "always": [],
+        "exceptions": []
+      },
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "personality": "default",
+      "interface_locale": "ru",
+      "background_conversation_notifications_enabled": true,
+      "reminders_enabled": true,
+      "reminder_voice_enabled": true,
+      "reminder_system_notifications_enabled": true,
+      "reminder_snooze_minutes": 15,
+      "developer_mode_enabled": false,
+      "voice_language": "ru",
+      "voice_microphone_profile": "balanced",
+      "voice_input_device_id": "",
+      "voice_output_device_id": "",
+      "voice_vad": {
+        "configured_provider": "energy",
+        "active_provider": "energy",
+        "provider": "energy",
+        "ready": true,
+        "fallback": false,
+        "fallback_reason": null,
+        "error": null,
+        "sample_rate": 16000,
+        "window_samples": null,
+        "model": null,
+        "version": null
+      },
+      "voice_input_diagnostic_audio_enabled": false,
+      "voice_stt_model": "v3_rnnt",
+      "voice_tts_enabled": false,
+      "voice_tts_provider": "teratts",
+      "voice_tts_model": "TeraSpace/TeraTTSv2",
+      "voice_tts_device": "cpu",
+      "avatar_enabled": false,
+      "avatar_placement": "desktop_overlay",
+      "avatar_in_app_visible": true,
+      "avatar_in_app_quality": "high",
+      "avatar_desktop_quality": "medium",
+      "voice_tts_voice": "ru_f1",
+      "voice_tts_style": "auto",
+      "voice_tts_expression_level": "natural",
+      "voice_playback_rate": 1.0,
+      "voice_live_playback_prebuffer_segments": 1,
+      "voice_live_playback_prebuffer_ms": 0,
+      "voice_live_playback_start_lead_ms": 10,
+      "chat_history_limit": 20,
+      "episodes_enabled": true,
+      "episode_soft_inactivity_minutes": 20,
+      "episode_hard_inactivity_minutes": 60,
+      "episode_maximum_messages": 120,
+      "episode_maximum_estimated_tokens": 16000,
+      "memory_enabled": true,
+      "memory_mode": "balanced",
+      "memory_incognito": false,
+      "reflections_enabled": true,
+      "reflection_min_significance": 0.55,
+      "conversation_diagnostics_enabled": false,
+      "live_conversation_enabled": true,
+      "live_conversation_participant_mode": "one_to_one",
+      "live_conversation_engagement": "balanced",
+      "live_conversation_initiative": "rare",
+      "live_conversation_address_strictness": "balanced",
+      "live_conversation_interruption_sensitivity": "balanced",
+      "live_conversation_pause_tolerance": "natural",
+      "live_conversation_emotion_expression": "natural",
+      "live_conversation_mood_recovery": "natural",
+      "live_conversation_recent_event_weight": "balanced",
+      "live_conversation_echo_mode": "auto",
+      "log_level": "INFO",
+      "api_key_configured": false,
+      "coding_api_key_configured": false,
+      "coding_model": "deepseek-flash",
+      "coding_project_root": "",
+      "coding_workspace_name": "default",
+      "coding_auto_delegate": true,
+      "coding_available_models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ],
+      "coding_allowed_project_roots": [],
+      "available_personalities": [
+        "default"
+      ],
+      "available_voice_languages": [
+        "auto",
+        "ru",
+        "en"
+      ],
+      "available_tts_voices": [
+        "ru_f1"
+      ],
+      "location_mode": "auto",
+      "location_city": "",
+      "weather_enabled": true,
+      "news_enabled": true,
+      "news_category": "all",
+      "web_search_enabled": true,
+      "web_search_notifications_enabled": false,
+      "web_search_provider": "deepseek",
+      "web_search_free_only": false,
+      "search_api_keys_configured": {
+        "brave": false,
+        "tavily": false,
+        "serper": false
+      }
+    }
+  },
+  "/timeline": {
+    "status": 200,
+    "body": {
+      "id": "primary-timeline",
+      "relationship_id": "primary",
+      "created_at": "<timestamp>",
+      "updated_at": "<timestamp>",
+      "latest_message_id": null,
+      "relationship": {
+        "id": "primary",
+        "character_id": "neuro",
+        "user_id": "local_user"
+      }
+    }
+  },
+  "/timeline/messages": {
+    "status": 200,
+    "body": {
+      "items": [],
+      "next_offset": null
+    }
+  },
+  "/events?limit=10": {
+    "status": 200,
+    "body": {
+      "events": [
+        {
+          "id": "event-1",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        },
+        {
+          "id": "event-2",
+          "type": "storage.pre_migration_backup",
+          "level": "info",
+          "message": "Backup created before schema v22 migration",
+          "created_at": "<timestamp>",
+          "metadata": {
+            "name": "neuroasist-<timestamp>.zip",
+            "from_version": 0,
+            "to_version": 22
+          }
+        },
+        {
+          "id": "event-3",
+          "type": "backend.status",
+          "level": "info",
+          "message": "Backend startup complete",
+          "created_at": "<timestamp>",
+          "metadata": {
+            "version": "0.10.0-dev.1"
+          }
+        },
+        {
+          "id": "event-4",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        },
+        {
+          "id": "event-5",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        },
+        {
+          "id": "event-6",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        },
+        {
+          "id": "event-7",
+          "type": "voice.vad_fallback",
+          "level": "warning",
+          "message": "Energy VAD fallback is active",
+          "created_at": "<timestamp>",
+          "metadata": {
+            "reason": "Could not load Silero VAD: ModuleNotFoundError: No module named 'torch'"
+          }
+        },
+        {
+          "id": "event-8",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        },
+        {
+          "id": "event-9",
+          "type": "voice.smart_turn_fallback",
+          "level": "warning",
+          "message": "Smart Turn fallback is active",
+          "created_at": "<timestamp>",
+          "metadata": {
+            "error": "Smart Turn model is not installed"
+          }
+        },
+        {
+          "id": "event-10",
+          "type": "voice.preparation_changed",
+          "level": "info",
+          "message": "Voice preparation updated",
+          "created_at": "<timestamp>",
+          "metadata": {}
+        }
+      ]
+    }
+  },
+  "/ws/events:initial": {
+    "id": "event-11",
+    "type": "backend.status",
+    "level": "info",
+    "message": "WebSocket client connected",
+    "created_at": "<timestamp>",
+    "metadata": {}
+  },
+  "/chat": {
+    "status": 200,
+    "body": {
+      "editor_intent": null,
+      "editor_revision": null,
+      "reply": "Привет",
+      "status": "completed",
+      "emotion": "happy",
+      "intent": "casual_chat",
+      "voice_request_id": null,
+      "reply_audio_url": null,
+      "tts_status": null,
+      "memory_updates": [],
+      "message_id": "id-12",
+      "assistant_message_id": "id-13",
+      "turn_id": "id-14",
+      "generation": 1,
+      "usage": null
+    }
+  },
+  "/ws/events:chat": [
+    {
+      "id": "event-15",
+      "type": "chat.started",
+      "level": "info",
+      "message": "Chat request started",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "session_id": "fixture",
+        "message_length": 5
+      }
+    },
+    {
+      "id": "event-16",
+      "type": "episode.started",
+      "level": "info",
+      "message": "Conversation episode started",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "timeline_id": "primary-timeline",
+        "episode_id": "id-17",
+        "boundary_reason": null
+      }
+    },
+    {
+      "id": "event-18",
+      "type": "conversation.cancelled",
+      "level": "info",
+      "message": "New user input superseded the previous response",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "session_id": "fixture",
+        "generation": 1,
+        "input_mode": "text"
+      }
+    },
+    {
+      "id": "event-19",
+      "type": "voice.interrupted",
+      "level": "info",
+      "message": "Assistant speech interrupted by user input",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "session_id": "fixture",
+        "utterance_id": null,
+        "batch_cancelled": 0
+      }
+    },
+    {
+      "id": "event-20",
+      "type": "turn.accepted",
+      "level": "info",
+      "message": "turn.accepted",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "session_id": "fixture",
+        "message_id": "id-12",
+        "turn_id": "id-14",
+        "generation": 1,
+        "turn_sequence": 1
+      }
+    },
+    {
+      "id": "event-21",
+      "type": "character.state.transition_applied",
+      "level": "info",
+      "message": "character state transition_applied",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "event_id": "id-22",
+        "event_kind": "neutral",
+        "active_causes": 0
+      }
+    },
+    {
+      "id": "event-23",
+      "type": "character.state.assistant_turn_recorded",
+      "level": "info",
+      "message": "character state assistant_turn_recorded",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "emotion": "happy",
+        "primary_emotion": "joy",
+        "forgiven": false,
+        "intensity": 0.7,
+        "patience": 1.0,
+        "offended": false
+      }
+    },
+    {
+      "id": "event-24",
+      "type": "chat.completed",
+      "level": "info",
+      "message": "Chat request completed",
+      "created_at": "<timestamp>",
+      "metadata": {
+        "session_id": "fixture",
+        "reply_length": 6,
+        "emotion": "happy",
+        "intent": "casual_chat"
+      }
+    }
+  ],
+  "/timeline/messages:after": {
+    "status": 200,
+    "body": {
+      "items": [
+        {
+          "id": "id-12",
+          "timeline_id": "primary-timeline",
+          "session_id": "fixture",
+          "episode_id": "id-17",
+          "role": "user",
+          "content": "hello",
+          "original_content": "hello",
+          "corrected_content": null,
+          "client_message_id": "fixture-1",
+          "utterance_id": null,
+          "generation": 1,
+          "sequence_no": 1,
+          "turn_id": "id-14",
+          "reply_to_message_id": null,
+          "status": "completed",
+          "input_mode": "text",
+          "language": null,
+          "created_at": "<timestamp>",
+          "completed_at": "<timestamp>",
+          "cancelled_at": null,
+          "metadata": {
+            "legacy_session_id": "fixture"
+          }
+        },
+        {
+          "id": "id-13",
+          "timeline_id": "primary-timeline",
+          "session_id": "fixture",
+          "episode_id": "id-17",
+          "role": "assistant",
+          "content": "Привет",
+          "original_content": "Привет",
+          "corrected_content": null,
+          "client_message_id": null,
+          "utterance_id": null,
+          "generation": 1,
+          "sequence_no": 2,
+          "turn_id": "id-14",
+          "reply_to_message_id": "id-12",
+          "status": "completed",
+          "input_mode": "text",
+          "language": null,
+          "created_at": "<timestamp>",
+          "completed_at": "<timestamp>",
+          "cancelled_at": null,
+          "metadata": {
+            "legacy_session_id": "fixture",
+            "tokens": null,
+            "companion": {
+              "emotion": "happy",
+              "intensity": 1.0,
+              "gesture": "auto",
+              "intent": "casual_chat",
+              "cognitive_appraisal": null,
+              "diary_note": null
+            },
+            "memory_updates": []
+          }
+        }
+      ],
+      "next_offset": null
+    }
+  },
+  "/settings/runtime": {
+    "status": 200,
+    "body": {
+      "fast_startup_enabled": true,
+      "voice_preparation_mode": "background",
+      "game_mode": {
+        "enabled": false,
+        "profile": "voice",
+        "always": [],
+        "exceptions": []
+      },
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "personality": "default",
+      "interface_locale": "en",
+      "background_conversation_notifications_enabled": true,
+      "reminders_enabled": true,
+      "reminder_voice_enabled": true,
+      "reminder_system_notifications_enabled": true,
+      "reminder_snooze_minutes": 15,
+      "developer_mode_enabled": false,
+      "voice_language": "ru",
+      "voice_microphone_profile": "balanced",
+      "voice_input_device_id": "",
+      "voice_output_device_id": "",
+      "voice_vad": {
+        "configured_provider": "energy",
+        "active_provider": "energy",
+        "provider": "energy",
+        "ready": true,
+        "fallback": false,
+        "fallback_reason": null,
+        "error": null,
+        "sample_rate": 16000,
+        "window_samples": null,
+        "model": null,
+        "version": null
+      },
+      "voice_input_diagnostic_audio_enabled": false,
+      "voice_stt_model": "v3_rnnt",
+      "voice_tts_enabled": false,
+      "voice_tts_provider": "teratts",
+      "voice_tts_model": "TeraSpace/TeraTTSv2",
+      "voice_tts_device": "cpu",
+      "avatar_enabled": false,
+      "avatar_placement": "desktop_overlay",
+      "avatar_in_app_visible": true,
+      "avatar_in_app_quality": "high",
+      "avatar_desktop_quality": "medium",
+      "voice_tts_voice": "ru_f1",
+      "voice_tts_style": "auto",
+      "voice_tts_expression_level": "natural",
+      "voice_playback_rate": 1.0,
+      "voice_live_playback_prebuffer_segments": 1,
+      "voice_live_playback_prebuffer_ms": 0,
+      "voice_live_playback_start_lead_ms": 10,
+      "chat_history_limit": 20,
+      "episodes_enabled": true,
+      "episode_soft_inactivity_minutes": 20,
+      "episode_hard_inactivity_minutes": 60,
+      "episode_maximum_messages": 120,
+      "episode_maximum_estimated_tokens": 16000,
+      "memory_enabled": true,
+      "memory_mode": "balanced",
+      "memory_incognito": false,
+      "reflections_enabled": true,
+      "reflection_min_significance": 0.55,
+      "conversation_diagnostics_enabled": false,
+      "live_conversation_enabled": true,
+      "live_conversation_participant_mode": "one_to_one",
+      "live_conversation_engagement": "balanced",
+      "live_conversation_initiative": "rare",
+      "live_conversation_address_strictness": "balanced",
+      "live_conversation_interruption_sensitivity": "balanced",
+      "live_conversation_pause_tolerance": "natural",
+      "live_conversation_emotion_expression": "natural",
+      "live_conversation_mood_recovery": "natural",
+      "live_conversation_recent_event_weight": "balanced",
+      "live_conversation_echo_mode": "auto",
+      "log_level": "INFO",
+      "api_key_configured": false,
+      "coding_api_key_configured": false,
+      "coding_model": "deepseek-flash",
+      "coding_project_root": "",
+      "coding_workspace_name": "default",
+      "coding_auto_delegate": true,
+      "coding_available_models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ],
+      "coding_allowed_project_roots": [],
+      "available_personalities": [
+        "default"
+      ],
+      "available_voice_languages": [
+        "auto",
+        "ru",
+        "en"
+      ],
+      "available_tts_voices": [
+        "ru_f1"
+      ],
+      "location_mode": "auto",
+      "location_city": "",
+      "weather_enabled": true,
+      "news_enabled": true,
+      "news_category": "all",
+      "web_search_enabled": true,
+      "web_search_notifications_enabled": false,
+      "web_search_provider": "deepseek",
+      "web_search_free_only": false,
+      "search_api_keys_configured": {
+        "brave": false,
+        "tavily": false,
+        "serper": false
+      }
+    }
+  },
+  "/chat:failure": {
+    "status": 502,
+    "body": {
+      "detail": "provider failed"
+    }
+  }
+}
