@@ -42,7 +42,7 @@
 
 ### Разработка
 
-[Архитектура](architecture.md) · [HTTP и WebSocket API](api.md) · [Оболочка Windows](../apps/desktop/README.md) · [Проект Unity](../apps/avatar-unity/README.md) · [Движения 3D-аватара](avatar-behavior.md)
+[Архитектура](architecture.md) · [Миграция ядра на Rust](iris-rust-migration.md) · [HTTP и WebSocket API](api.md) · [Оболочка Windows](../apps/desktop/README.md) · [Проект Unity](../apps/avatar-unity/README.md) · [Движения 3D-аватара](avatar-behavior.md)
 
 [Дизайн-система](../design.md) · [Раскрывающиеся блоки](disclosures.md) · [Оформление документации](documentation.md)
 
