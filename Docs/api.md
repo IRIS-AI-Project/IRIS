@@ -78,8 +78,20 @@ Rust принимает авторизованные `/health`, `/status`, `/rea
 проверяет поддерживаемые поля, в том числе локаль, профиль микрофона и
 воспроизведения, настройки памяти и видимости аватара. Неперенесённые
 поля обновления возвращают ошибку. Статус голосовой готовности отключён.
-Семантическая память, поиск в сети, напоминания, изменения истории,
-инструменты, голос, аватары и внешняя IPC-связь с IrisTiny отложены.
+В ветке миграции доступны следующие дополнительные маршруты.
+
+| Область | Поддержка Rust |
+| --- | --- |
+| Журнал | GET `/timeline/journal` и `/timeline/journal/overview` |
+| Факты | GET `/memory`, PATCH и DELETE `/memory/{id}`, POST `restore`, DELETE `purge`, GET `audit` относительно записи. POST `/memory` возвращает 410. |
+| Контекст | GET `/memory/profile`, `/memory/topics`, `/memory/commitments`, `/memory/retrieval/explain`, POST `/memory/reindex` для фактов |
+| Напоминания | GET и POST `/reminders`, PATCH `/reminders/{id}`, POST `/reminders/{id}/ack`. Подтверждение относится к конкретному `delivery_token`. |
+| Вложения | POST `/documents` с multipart-полями `session_id`, `upload_id`, `file`. GET `/documents/current`, GET `/documents/{id}/sources/{source_id}`, DELETE `/documents/{id}` с параметром `session_id`. Локально TXT, MD, PDF с текстовым слоем. |
+| Coding Agent | При включённом плагине GET `/coding/tasks`, GET `/coding/tasks/{id}` и POST `/coding/tasks/{id}/cancel`. Создание, исполнение и применение патча недоступны. |
+
+Возможности вызова навыков ограничены. Границы переноса и проверенные сценарии
+описаны в [передаче по миграции](iris-rust-migration.md). Голос, аватары и
+внешняя IPC-связь с IrisTiny остаются за пределами текстового режима.
 
 ## WebSocket
 
