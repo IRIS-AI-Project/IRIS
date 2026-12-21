@@ -84,9 +84,10 @@ Rust принимает авторизованные `/health`, `/status`, `/rea
 | --- | --- |
 | Журнал | GET `/timeline/journal` и `/timeline/journal/overview` |
 | Факты | GET `/memory`, PATCH и DELETE `/memory/{id}`, POST `restore`, DELETE `purge`, GET `audit` относительно записи. POST `/memory` возвращает 410. |
-| Контекст | GET `/memory/profile`, `/memory/topics`, `/memory/commitments`, `/memory/retrieval/explain`, POST `/memory/reindex` для фактов |
+| Контекст | GET `/memory/conflicts`, POST `/memory/commitments/{id}/close`, GET `/memory/profile`, `/memory/topics`, `/memory/commitments`, `/memory/retrieval/explain`, POST `/memory/reindex` для фактов |
 | Напоминания | GET и POST `/reminders`, PATCH `/reminders/{id}`, POST `/reminders/{id}/ack`. Подтверждение относится к конкретному `delivery_token`. |
-| Вложения | POST `/documents` с multipart-полями `session_id`, `upload_id`, `file`. GET `/documents/current`, GET `/documents/{id}/sources/{source_id}`, DELETE `/documents/{id}` с параметром `session_id`. Локально TXT, MD, PDF с текстовым слоем. |
+| Вложения | POST `/documents` с multipart-полями `session_id`, `upload_id`, `file`. GET `/documents/current`, GET `/documents/{id}/sources/{source_id}`, DELETE `/documents/{id}` с параметром `session_id`. Локально TXT, MD, PDF с текстовым слоем. Остальные поддерживаемые форматы через Files. Поле multipart `processing` принимает `local` или `cloud`. |
+| Навыки | GET `/skills`, PATCH `/skills/reminders` и `/skills/text-editor`, PUT и DELETE `/skills/text-editor/presence/{id}`, POST `/skills/text-editor/edit` с согласием и ревизией. |
 | Coding Agent | При включённом плагине GET `/coding/tasks`, GET `/coding/tasks/{id}` и POST `/coding/tasks/{id}/cancel`. Создание, исполнение и применение патча недоступны. |
 
 Возможности вызова навыков ограничены. Границы переноса и проверенные сценарии
