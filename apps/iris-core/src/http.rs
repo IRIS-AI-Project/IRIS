@@ -87,6 +87,8 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/memory/{key}/restore", post(restore_memory))
         .route("/memory/{key}/purge", axum::routing::delete(purge_memory))
         .route("/memory/topics", get(topics))
+        .route("/memory/conflicts", get(conflicts))
+        .route("/memory/commitments/{key}/close", post(close_commitment))
         .route("/memory/commitments", get(commitments))
         .route("/memory/profile", get(memory_profile))
         .route("/memory/{key}/audit", get(audit_memory))
@@ -598,4 +600,27 @@ async fn memory_profile(State(c): State<Arc<Core>>) -> HttpResult {
  let facts=st.query_map([],crate::memory::object)?.collect::<rusqlite::Result<Vec<_>>>()?;
  Ok(json!({"facts":facts,"topics":crate::memory::related(&p.db,true,Some("active"),"",8)?,"commitments":crate::memory::related(&p.db,false,Some("open"),"",10)?}))
  }).await?))
+}
+
+async fn conflicts(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    Ok(Json(c.store.call(move|p|{
+ let mut st=p.db.prepare("SELECT * FROM memory_conflicts WHERE relationship_id='primary' AND (?1 IS NULL OR status=?1) ORDER BY created_at DESC")?;
+ let items=st.query_map([q.status],crate::memory::object)?.collect::<rusqlite::Result<Vec<_>>>()?;
+ Ok(json!({"items":items}))
+ }).await?))
+}
+async fn close_commitment(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    let result=c.store.call(move|p|{
+ let tx=p.db.transaction()?;
+ if tx.execute("UPDATE memory_commitments SET status='completed',completed_at=?1,updated_at=?1,user_locked=1 WHERE id=?2 AND relationship_id='primary' AND status='open'",rusqlite::params![crate::now(),key])?>0{
+ tx.execute("UPDATE scheduled_reminders SET revision=? WHERE commitment_id=?",rusqlite::params![crate::id(),key])?;
+ }
+ use rusqlite::OptionalExtension;
+ let item=tx.query_row("SELECT * FROM memory_commitments WHERE id=? AND relationship_id='primary'",[key],crate::memory::object).optional()?;
+ tx.commit()?;Ok(item)
+ }).await?;
+    c.reminder_wake.notify_one();
+    result
+        .map(|item| Json(json!({"commitment":item})))
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory commitment not found"))
 }

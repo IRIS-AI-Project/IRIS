@@ -145,3 +145,50 @@ pub fn ranked(
     }
     Ok(best)
 }
+
+pub fn related(
+    db: &Connection,
+    q: &str,
+    model: &dyn EmbeddingProvider,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<Value>> {
+    let query = model.query(q);
+    let mut result = Vec::new();
+    for (namespace, sql) in [
+        (
+            "episode_summary",
+            "SELECT substr(s.summary_text,1,1000) FROM episode_summaries s JOIN conversation_episodes e ON e.id=s.episode_id WHERE s.superseded_at IS NULL AND e.timeline_id='primary-timeline' AND e.status='closed' ORDER BY s.created_at DESC LIMIT -1 OFFSET 2",
+        ),
+        (
+            "topic_memory",
+            "SELECT substr(title||' '||summary_text,1,1000) FROM memory_topics WHERE relationship_id='primary' AND status='active'",
+        ),
+        (
+            "commitment_memory",
+            "SELECT substr(title||' '||details,1,1000) FROM memory_commitments WHERE relationship_id='primary' AND status='open'",
+        ),
+    ] {
+        let mut best = Vec::new();
+        let mut st = db.prepare(sql)?;
+        for row in st.query_map([], |r| r.get::<_, String>(0))? {
+            if cancel.is_cancelled() {
+                return Ok(vec![]);
+            }
+            let text = row?;
+            let score = query
+                .iter()
+                .zip(model.embed(&text))
+                .map(|(x, y)| x * y)
+                .sum::<f32>();
+            if score >= 0.3 {
+                best.push((score, text));
+                best.sort_by(|a, b| b.0.total_cmp(&a.0));
+                best.truncate(2);
+            }
+        }
+        for (_, text) in best {
+            result.push(json!({(namespace):text}));
+        }
+    }
+    Ok(result)
+}

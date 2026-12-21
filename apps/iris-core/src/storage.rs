@@ -436,6 +436,14 @@ impl Profile {
             for item in self.recall(&turn.user.content, cancel)? {
                 evidence.push(json!({"fact":item["canonical_text"]}));
             }
+            if self.settings.semantic() {
+                evidence.extend(crate::recall::related(
+                    &self.db,
+                    &turn.user.content,
+                    &crate::recall::Hash,
+                    cancel,
+                )?);
+            }
             let mut summaries=self.db.prepare("SELECT substr(s.summary_text,1,1000) FROM episode_summaries s JOIN conversation_episodes e ON e.id=s.episode_id WHERE e.timeline_id='primary-timeline' AND s.superseded_at IS NULL AND e.status='closed' ORDER BY s.created_at DESC LIMIT 2")?;
             for summary in summaries.query_map([], |r| r.get::<_, String>(0))? {
                 evidence.push(json!({"episode":summary?}));

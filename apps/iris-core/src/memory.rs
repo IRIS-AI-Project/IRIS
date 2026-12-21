@@ -3,7 +3,7 @@ use crate::{
     id, now, recall,
     storage::{Profile, Turn},
 };
-use rusqlite::{Connection, Row, params, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -241,7 +241,25 @@ impl Profile {
             {
                 continue;
             }
-            if tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE relationship_id='primary' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active') OR EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?3)",params![pred,text,turn.user.id],|r|r.get::<_,bool>(0))?{continue}
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?)",
+                [&turn.user.id],
+                |r| r.get::<_, bool>(0),
+            )? {
+                continue;
+            }
+            let prior=tx.query_row("SELECT id,value_text FROM memory_items WHERE relationship_id='primary' AND subject='user' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active' ORDER BY value_text=?2 DESC,updated_at DESC LIMIT 1",params![pred,text],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+            if let Some((existing, value)) = prior {
+                if value == text {
+                    let added=tx.execute("INSERT OR IGNORE INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) SELECT ?1,'fact',?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM memory_evidence WHERE entity_type='fact' AND entity_id=?2 AND message_id=?3)",params![id(),existing,turn.user.id,turn.user.episode_id,now()])?;
+                    if added > 0 {
+                        tx.execute("UPDATE memory_items SET source_message_ids_json=json_insert(source_message_ids_json,'$[#]',?1) WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(source_message_ids_json) WHERE value=?1)",params![turn.user.id,existing])?;
+                    }
+                } else {
+                    tx.execute("INSERT INTO memory_conflicts(id,relationship_id,existing_entity_type,existing_entity_id,proposed_entity_type,proposed_entity_id,reason,status,created_at) SELECT ?1,'primary','fact',?2,'message',?3,'single_slot_conflict','open',?4 WHERE NOT EXISTS(SELECT 1 FROM memory_conflicts WHERE existing_entity_id=?2 AND proposed_entity_id=?3)",params![id(),existing,turn.user.id,now()])?;
+                }
+                continue;
+            }
             let key = id();
             let at = now();
             let canonical = format!("user {pred} {text}");
