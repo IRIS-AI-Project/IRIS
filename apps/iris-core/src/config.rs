@@ -206,6 +206,7 @@ pub(crate) struct Settings {
     path: PathBuf,
     document: Value,
     defaults: Map<String, Value>,
+    semantic: bool,
 }
 
 const PATCHABLE: &[&str] = &[
@@ -275,13 +276,25 @@ impl Settings {
             .unwrap()
             .clone(),
         );
+        defaults.insert(
+            "memory_enabled".into(),
+            json!(
+                env_bool("MEMORY_ENABLED", true)?
+                    && document["settings"]["memory_enabled"] != false
+            ),
+        );
         Ok(Self {
+            semantic: env_bool("SEMANTIC_RETRIEVAL_ENABLED", true)?
+                && env_bool("SEMANTIC_RETRIEVAL_EVAL_PASSED", true)?,
             path,
             document,
             defaults,
         })
     }
 
+    pub fn semantic(&self) -> bool {
+        self.semantic && self.document["settings"]["semantic_retrieval_enabled"] != false
+    }
     pub fn public(&self) -> Value {
         let mut output = self.defaults.clone();
         let stored = self.document["settings"].as_object().unwrap();

@@ -572,15 +572,19 @@ impl Core {
             turn.user.session_id.as_deref().unwrap_or_default(),
             &turn.user.content,
         );
+        let recall_cancel = cancel.clone();
+        let mut candidates = Value::Null;
         let context = self
             .store
-            .call(move |profile| profile.context(&context_turn, max_history, budget, document))
+            .call(move |profile| {
+                profile.context(&context_turn, max_history, budget, document, &recall_cancel)
+            })
             .await;
         let result = match context {
-            Ok(messages) => tokio::select! {
+            Ok((messages, memory)) => tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
-                result = self.provider.generate(messages, live, |delta, metadata| {
+                result = self.provider.generate(messages, live,memory, |delta, metadata| {
                     if live {
                         if !metadata_sent {
                             self.emit_live(turn, "voice.metadata", metadata.clone());
@@ -601,6 +605,7 @@ impl Core {
                 ("interrupted", prefix.trim().to_owned(), None, None, None)
             }
             Some(Ok(mut reply)) => {
+                candidates = reply.candidates;
                 if let Some(usage) = reply.usage.as_mut().and_then(Value::as_object_mut) {
                     usage.insert("model".into(), json!(self.config.model));
                 }
@@ -628,6 +633,22 @@ impl Core {
                 )
             })
             .await;
+        if assistant.is_ok() && !candidates.is_null() {
+            let saved = turn.clone();
+            if self
+                .store
+                .call(move |p| p.remember(&saved, &candidates))
+                .await
+                .is_err()
+            {
+                self.events.publish(
+                    "memory.error",
+                    "error",
+                    "Could not save memories",
+                    json!({}),
+                );
+            }
+        }
         let assistant = match assistant {
             Ok(assistant) => assistant,
             Err(error) => {

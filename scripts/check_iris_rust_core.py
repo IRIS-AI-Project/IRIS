@@ -145,6 +145,7 @@ class FixtureProvider(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request.get("messages", [])
+        self.server.last_messages = messages
         user = next((str(message.get("content", "")) for message in reversed(messages) if message.get("role") == "user"), "")
         if "fixture-fail" in user:
             self.send_error(500)
@@ -173,7 +174,10 @@ class FixtureProvider(BaseHTTPRequestHandler):
             body = json.dumps({
                 "id": "fixture", "object": "chat.completion", "created": 1, "model": "deepseek-flash",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": json.dumps(
-                    {"reply": "Fixture reply.", "emotion": "happy", "intent": "casual_chat"}, ensure_ascii=False)},
+                    {"reply": "Fixture reply.", "emotion": "happy", "intent": "casual_chat",
+                     "memory_candidates": [{"kind": "preference", "subject": "user", "predicate": "likes",
+                        "value_text": "калина", "confidence": 0.96, "importance": 0.8, "sensitivity": "normal"}]
+                     if "калина" in user else []}, ensure_ascii=False)},
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
             }).encode()
@@ -227,11 +231,13 @@ def database_state(database):
 
 
 @contextmanager
-def running_core(kind, profile, provider, binary=None, allow_crash=False):
+def running_core(kind, profile, provider, binary=None, allow_crash=False, semantic=False):
     port = free_port()
     token = "local-contract-fixture"
     env = isolated_environment(profile)
     env.update({"NEUROASIST_DESKTOP_TOKEN": token, "DEEPSEEK_BASE_URL": provider})
+    if semantic:
+        env["SEMANTIC_RETRIEVAL_ENABLED"] = "true"
     if kind == "rust":
         env.update({"NEUROASIST_PORT": str(port), "NEUROASIST_CREDENTIALS_STDIN": "1"})
         command = [str(binary)]

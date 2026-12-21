@@ -10,10 +10,10 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
-// The default persona and continuity guidance from the Python core (persona v18).
-const PERSONA: &str = include_str!("persona.txt");
-const JSON_PROTOCOL: &str = "Верни один JSON Character Protocol v3 без markdown. Формат {\"protocol_version\":3,\"reply\":\"видимый ответ\",\"intent\":\"casual_chat|question|task_request|unknown\",\"affect\":{\"emotion\":\"neutral\",\"intensity\":1.0,\"valence\":0.0,\"arousal\":0.0},\"gesture\":{\"name\":\"auto\",\"intensity\":1.0,\"interrupt\":true}}. Метаданные не включай в reply. Допустимые emotion: neutral,happy,sad,angry,annoyed,smirk,thinking,surprised,embarrassed,concerned,playful,pouting,wink,wink_left,skeptical,proud,sleepy,excited,shocked,touched,teasing,relaxed,curious,confused,hurt,affection,grateful,bored,fatigued,indignant,disappointed,fear.";
-const LIVE_PROTOCOL: &str = "Отвечай обычным текстом без JSON. Начни с [[avatar emotion=neutral gesture=auto intensity=1.0]], выбрав подходящие emotion, gesture и intensity. Тег скрыт от пользователя. Не добавляй скобочные ремарки действий. Пиши естественно и по существу.";
+// Exact snapshots of character_json_prompt and character_live_prompt. Checked against Python.
+const LIVE_PROTOCOL: &str = include_str!("live.txt");
+const JSON_PROTOCOL: &str = include_str!("json.txt");
+const MEMORY_PROTOCOL: &str = include_str!("memory.txt");
 
 #[derive(Clone)]
 pub struct Provider {
@@ -27,6 +27,7 @@ pub struct Provider {
 
 pub struct Reply {
     pub text: String,
+    pub candidates: Value,
     pub companion: Value,
     pub usage: Option<Value>,
 }
@@ -107,6 +108,7 @@ impl Provider {
         &self,
         mut messages: Vec<Value>,
         live: bool,
+        memory: bool,
         mut on_delta: F,
     ) -> std::result::Result<Reply, ProviderError>
     where
@@ -118,11 +120,14 @@ impl Provider {
                 message: "API-ключ модели не настроен",
             });
         }
-        let protocol = if live { LIVE_PROTOCOL } else { JSON_PROTOCOL };
-        messages.insert(
-            0,
-            json!({"role": "system", "content": format!("{PERSONA}\n\n{protocol}")}),
-        );
+        let protocol = if live {
+            LIVE_PROTOCOL
+        } else if memory {
+            MEMORY_PROTOCOL
+        } else {
+            JSON_PROTOCOL
+        };
+        messages.insert(0, json!({"role": "system", "content": protocol}));
         let mut body = json!({
             "model": self.model,
             "messages": messages,
@@ -174,6 +179,7 @@ impl Provider {
                         }
                         return Ok(Reply {
                             text,
+                            candidates: Value::Null,
                             companion: directives.companion(),
                             usage,
                         });
@@ -264,6 +270,11 @@ impl Provider {
                 "intensity": turn["affect"]["intensity"].as_f64().unwrap_or(1.0),
             });
             Ok(Reply {
+                candidates: if memory {
+                    turn["memory_candidates"].clone()
+                } else {
+                    Value::Null
+                },
                 text: reply.trim().to_owned(),
                 companion,
                 usage: value.get("usage").filter(|value| !value.is_null()).cloned(),

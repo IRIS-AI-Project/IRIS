@@ -75,6 +75,14 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
         .route("/timeline", get(timeline))
+.route("/timeline/journal",get(journal))
+.route("/timeline/journal/overview",get(overview))
+.route("/memory",get(memories).post(||async{(StatusCode::GONE,Json(json!({"detail":{"code":"memory_autonomous","message":"Memory is managed by Iris through conversation"}})))}))
+.route("/memory/retrieval/explain",get(explain))
+.route("/memory/reindex",post(reindex))
+.route("/memory/{key}",patch(edit_memory).delete(delete_memory))
+.route("/memory/{key}/restore",post(restore_memory))
+.route("/memory/{key}/audit",get(audit_memory))
         .route("/timeline/messages", get(messages))
         .route("/timeline/search", get(search))
         .route("/chat", post(chat))
@@ -433,4 +441,99 @@ async fn send(socket: &mut WebSocket, message: Value) -> bool {
         .await,
         Ok(Ok(()))
     )
+}
+async fn journal(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(
+        c.store
+            .call(|p| crate::memory::journal(&p.db, false))
+            .await?,
+    ))
+}
+async fn overview(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(
+        c.store
+            .call(|p| crate::memory::journal(&p.db, true))
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+struct MemoryQuery {
+    q: Option<String>,
+    status: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+async fn memories(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    let limit = q.limit.unwrap_or(100);
+    let query = q.q.unwrap_or_default();
+    if !(1..=500).contains(&limit) || query.chars().count() > 200 {
+        return Err(HttpError::invalid("Invalid memory filter"));
+    }
+    Ok(Json(
+        c.store
+            .call(move |p| {
+                crate::memory::list(&p.db, q.status, query, limit, q.offset.unwrap_or_default())
+            })
+            .await?,
+    ))
+}
+async fn reindex(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(
+        c.store.call(|p| crate::recall::rebuild(&mut p.db)).await?,
+    ))
+}
+async fn explain(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    let query = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(8);
+    if !(1..=50).contains(&limit) || !(1..=200).contains(&query.chars().count()) {
+        return Err(HttpError::invalid("Invalid retrieval query"));
+    }
+    let start = std::time::Instant::now();
+    Ok(Json(c.store.call(move|p|{
+ let mut items=p.recall(&query,&Default::default())?;
+ items.truncate(limit as usize);
+ let ids:Vec<_>=items.iter().map(|v|&v["id"]).collect();
+ let semantic=p.enabled()&&p.settings.semantic();
+ Ok(json!({"items":items,"query":query,"considered_ids":ids,"latency_ms":start.elapsed().as_secs_f64()*1000.,"backend":"sqlite","semantic_enabled":semantic,"provider":"hash-multilingual-v1","semantic_degraded_reason":null,"fallback_state":if semantic{"hybrid"}else{"fts_only"}}))
+ }).await?))
+}
+async fn edit_memory(
+    State(c): State<Arc<Core>>,
+    Path(key): Path<String>,
+    Json(data): Json<Value>,
+) -> HttpResult {
+    if data["user_locked"].as_bool().is_none() && data.get("value_text").is_none() {
+        return Err(HttpError::invalid("No memory changes"));
+    }
+    modify(c, key, "edited", data).await
+}
+async fn delete_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    modify(c, key, "deleted", Value::Null).await
+}
+async fn restore_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    modify(c, key, "restored", Value::Null).await
+}
+async fn modify(c: Arc<Core>, key: String, action: &'static str, data: Value) -> HttpResult {
+    let result=c.store.call(move|p|{
+ if !p.db.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE id=? AND relationship_id='primary')",[&key],|r|r.get::<_,bool>(0))?{return Ok(None)}
+ crate::memory::change(&mut p.db,&key,action,data).map(Some)
+ }).await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory not found"))
+}
+async fn audit_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    Ok(Json(
+        c.store
+            .call(move |p| {
+                let mut st = p.db.prepare(
+                    "SELECT * FROM memory_audit WHERE memory_id=? ORDER BY created_at DESC",
+                )?;
+                let items = st
+                    .query_map([key], crate::memory::object)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!({"items":items}))
+            })
+            .await?,
+    ))
 }

@@ -1,0 +1,232 @@
+use crate::{
+    core::{Error, Result},
+    id, now, recall,
+    storage::{Profile, Turn},
+};
+use rusqlite::{Connection, Row, params, types::ValueRef};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+pub fn object(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut out = json!({});
+    for (i, key) in r.as_ref().column_names().iter().copied().enumerate() {
+        let v = match r.get_ref(i)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(n) if key == "user_locked" => json!(n != 0),
+            ValueRef::Integer(n) => json!(n),
+            ValueRef::Real(n) => json!(n),
+            ValueRef::Text(s) if key.ends_with("_json") => {
+                serde_json::from_slice(s).unwrap_or_default()
+            }
+            ValueRef::Text(s) => json!(String::from_utf8_lossy(s)),
+            ValueRef::Blob(_) => continue,
+        };
+        out[key.trim_end_matches("_json")] = v;
+    }
+    Ok(out)
+}
+
+pub fn journal(db: &Connection, overview: bool) -> Result<Value> {
+    let tail = if overview {
+        "AND message_count>0 ORDER BY last_activity_at DESC,started_at DESC,id DESC LIMIT 1"
+    } else {
+        "ORDER BY started_at DESC,id DESC"
+    };
+    let mut st=db.prepare(&format!("SELECT id,status,started_at,last_activity_at,ended_at,boundary_reason,title,message_count,token_estimate,summary_status,summary_version,substr(started_at,1,10) day FROM conversation_episodes WHERE timeline_id='primary-timeline' {tail}"))?;
+    let mut items = st
+        .query_map([], object)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !overview {
+        return Ok(json!({"items":items}));
+    }
+    let latest = items.pop().unwrap_or_default();
+    let count:i64=db.query_row("SELECT count(*) FROM conversation_episodes WHERE timeline_id='primary-timeline' AND message_count>0",[],|r|r.get(0))?;
+    let preview:Option<String>=db.query_row("SELECT (SELECT content FROM (SELECT role,COALESCE(NULLIF(corrected_content,''),content) content FROM conversation_messages WHERE timeline_id='primary-timeline' AND episode_id=? ORDER BY sequence_no DESC LIMIT 4) WHERE role IN ('user','assistant') AND trim(content)<>'' LIMIT 1)",[latest["id"].as_str()],|r|r.get(0))?;
+    Ok(json!({"latest":latest,"count":count,"preview":preview}))
+}
+pub fn list(
+    db: &Connection,
+    status: Option<String>,
+    query: String,
+    limit: u32,
+    offset: u32,
+) -> Result<Value> {
+    let q = recall::fts(&query);
+    let (join, filter, rank) = if q.is_empty() {
+        ("", "AND ?2 IS NOT NULL", "")
+    } else {
+        (
+            "JOIN memory_fts f ON m.id=f.memory_id",
+            "AND memory_fts MATCH ?2",
+            "bm25(memory_fts),",
+        )
+    };
+    let mut st=db.prepare(&format!("SELECT m.* FROM memory_items m {join} WHERE m.relationship_id='primary' AND m.status!='candidate' AND (?1 IS NULL OR m.status=?1 OR (?1='archive' AND m.status!='active')) {filter} ORDER BY {rank} m.importance DESC,m.updated_at DESC,m.id DESC LIMIT ?3 OFFSET ?4"))?;
+    let mut items = st
+        .query_map(params![status, q, limit + 1, offset], object)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next = (items.len() > limit as usize).then_some(offset.saturating_add(limit));
+    items.truncate(limit as usize);
+    Ok(json!({"items":items,"next_offset":next}))
+}
+fn get(db: &Connection, key: &str) -> Result<Value> {
+    db.query_row(
+        "SELECT * FROM memory_items WHERE id=? AND relationship_id='primary'",
+        [key],
+        object,
+    )
+    .map_err(Into::into)
+}
+fn audit(
+    db: &Connection,
+    key: &str,
+    action: &str,
+    actor: &str,
+    before: Option<Value>,
+) -> Result<Value> {
+    let after = get(db, key)?;
+    db.execute("INSERT INTO memory_audit(id,memory_id,action,actor,before_json,after_json,source_message_ids_json,created_at) VALUES(?,?,?,?,?,?,?,?)",params![id(),key,action,actor,before.map(|v|v.to_string()),after.to_string(),after["source_message_ids"].to_string(),now()])?;
+    db.execute("DELETE FROM memory_fts WHERE memory_id=?", [key])?;
+    db.execute("INSERT INTO memory_fts SELECT id,coalesce(nullif(search_text,''),canonical_text) FROM memory_items WHERE id=? AND status='active'",[key])?;
+    Ok(json!({"memory":after}))
+}
+pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Result<Value> {
+    let tx = db.transaction()?;
+    let before = get(&tx, key)?;
+    match action {
+        "deleted" => {
+            for source in before["source_message_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let value = before["value_text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .replace('ё', "е");
+                let normalized = value
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let digest = |s: &str| format!("{:x}", Sha256::digest(format!("{source}\0{s}")));
+                let hash = digest(&normalized);
+                let terms = normalized
+                    .split_whitespace()
+                    .filter(|s| s.chars().count() >= 3)
+                    .map(|s| digest(&s.chars().take(6).collect::<String>()))
+                    .collect::<Vec<_>>();
+                tx.execute("INSERT OR IGNORE INTO memory_suppressions(source_message_id,slot_key,value_digest,fingerprint_json,created_at) VALUES(?,?,?,?,?)",params![source,before["slot_key"].as_str().unwrap_or_default(),hash,json!({"value":hash,"units":[],"terms":terms}).to_string(),now()])?;
+            }
+            tx.execute(
+                "UPDATE memory_items SET status='deleted',updated_at=? WHERE id=?",
+                params![now(), key],
+            )?;
+        }
+        "restored" => {
+            if before["status"] != "deleted" {
+                return Err(Error::conflict("Only deleted memories can be restored"));
+            }
+            tx.execute(
+                "UPDATE memory_items SET status='active',user_locked=1,updated_at=? WHERE id=?",
+                params![now(), key],
+            )?;
+        }
+        "edited" => {
+            let locked = patch["user_locked"].as_bool().unwrap_or(true);
+            if let Some(value) = patch.get("value_text") {
+                let value = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 1000)
+                    .ok_or_else(|| Error::invalid("Invalid memory value"))?;
+                tx.execute("UPDATE memory_items SET value_text=?1,canonical_text=subject||' '||predicate||' '||?1, search_text=subject||' '||predicate||' '||?1,object_key=NULL,claim_fingerprint=NULL WHERE id=?2",params![value,key])?;
+            }
+            tx.execute(
+                "UPDATE memory_items SET user_locked=?,updated_at=? WHERE id=?",
+                params![locked, now(), key],
+            )?;
+        }
+        _ => return Err(Error::invalid("Invalid memory operation")),
+    }
+    let result = audit(&tx, key, action, "user", Some(before))?;
+    tx.commit()?;
+    Ok(result)
+}
+
+impl Profile {
+    pub fn enabled(&self) -> bool {
+        let s = self.settings.public();
+        s["memory_enabled"] == true && s["memory_incognito"] == false && s["memory_mode"] != "off"
+    }
+    pub fn recall(&self, query: &str, cancel: &CancellationToken) -> Result<Vec<Value>> {
+        if !self.enabled() {
+            return Ok(vec![]);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let ranked = recall::ranked(&tx, query, self.settings.semantic(), cancel)?;
+        let mut items = Vec::new();
+        for (key, _) in ranked {
+            items.push(get(&tx, &key)?)
+        }
+        tx.commit()?;
+        Ok(items)
+    }
+    pub fn remember(&self, turn: &Turn, candidates: &Value) -> Result<()> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        let source = turn.user.content.to_lowercase();
+        if [
+            "пароль",
+            "секрет",
+            "токен",
+            "ключ api",
+            "password",
+            "secret",
+            "api key",
+            "sk-",
+            "не запоминай",
+            "не сохраняй",
+            "@",
+        ]
+        .iter()
+        .any(|w| source.contains(w))
+        {
+            return Ok(());
+        }
+        let tx = self.db.unchecked_transaction()?;
+        for v in candidates.as_array().into_iter().flatten().take(3) {
+            let text = v["value_text"].as_str().unwrap_or_default().trim();
+            let pred = v["predicate"].as_str().unwrap_or_default().trim();
+            let kind = v["kind"].as_str().unwrap_or_default();
+            let confidence = v["confidence"].as_f64().unwrap_or_default();
+            let importance = v["importance"].as_f64().unwrap_or_default();
+            if !matches!(kind, "identity" | "goal" | "preference" | "skill")
+                || v["subject"] != "user"
+                || v["sensitivity"] != "normal"
+                || !(0.85..=1.).contains(&confidence)
+                || !(0.6..=1.).contains(&importance)
+                || !(2..=400).contains(&text.chars().count())
+                || !source.contains(&text.to_lowercase())
+                || pred.is_empty()
+                || pred.len() > 120
+                || text.chars().filter(char::is_ascii_digit).count() > 5
+            {
+                continue;
+            }
+            if tx.query_row("SELECT EXISTS(SELECT 1 FROM memory_items WHERE relationship_id='primary' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active') OR EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?3)",params![pred,text,turn.user.id],|r|r.get::<_,bool>(0))?{continue}
+            let key = id();
+            let at = now();
+            let canonical = format!("user {pred} {text}");
+            tx.execute("INSERT INTO memory_items(id,relationship_id,scope,kind,subject,predicate,value_text,canonical_text,search_text,importance,confidence,source_episode_id,source_message_ids_json,extractor_version,created_at,updated_at) VALUES(?1,'primary','user_profile',?2,'user',?3,?4,?5,?5,?6,?7,?8,?9,'character-v3',?10,?10)",params![key,kind,pred,text,canonical,importance,confidence,turn.user.episode_id,json!([turn.user.id]).to_string(),at])?;
+            tx.execute("INSERT INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) VALUES(?,'fact',?,?,?,?)",params![id(),key,turn.user.id,turn.user.episode_id,at])?;
+            audit(&tx, &key, "autonomous_accepted", "assistant", None)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
