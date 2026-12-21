@@ -190,7 +190,7 @@ impl Profile {
             return Ok(vec![]);
         }
         let tx = self.db.unchecked_transaction()?;
-        let ranked = recall::ranked(&tx, query, self.settings.semantic(), cancel)?;
+        let ranked = recall::ranked(&tx, query, self.settings.semantic(), &recall::Hash, cancel)?;
         let mut items = Vec::new();
         for (key, _) in ranked {
             items.push(get(&tx, &key)?)

@@ -69,6 +69,7 @@ impl<'a> Skills<'a> {
             None
         };
         let news = text.contains("новост") || text.contains("news");
+        let request = text.trim_start().trim_start_matches("ирис, ");
         let web = !document
             && reminder.is_none()
             && s["web_search_enabled"] == true
@@ -76,7 +77,27 @@ impl<'a> Skills<'a> {
             && s["web_search_free_only"] == false
             && s["memory_incognito"] == false
             && (!news || s["news_enabled"] == true)
-            && (news
+            && ![
+                "не ищи",
+                "не надо искать",
+                "без поиска",
+                "не открывай",
+                "не проверяй",
+                "без интернета",
+                "don't search",
+            ]
+            .iter()
+            .any(|w| request.contains(w))
+            && ([
+                "новости",
+                "какие новости",
+                "что нового в новостях",
+                "расскажи новости",
+                "latest news",
+                "news about",
+            ]
+            .iter()
+            .any(|w| request.starts_with(w))
                 || [
                     "поищи",
                     "найди в интернете",
@@ -85,7 +106,7 @@ impl<'a> Skills<'a> {
                     "https://",
                 ]
                 .iter()
-                .any(|w| text.contains(w)))
+                .any(|w| request.starts_with(w)))
             && ![
                 "пароль",
                 "секрет",
@@ -109,12 +130,17 @@ impl<'a> Skills<'a> {
     pub fn register(&self, body: &mut Value, live: bool) {
         if self.web {
             let msgs = body["messages"].as_array_mut().unwrap();
+            // Server-side search has a narrower scope than the chat provider.
+            // Keep the system rules and explicit query, excluding history and private recall.
+            if msgs.len() > 2 {
+                msgs.drain(1..msgs.len() - 1);
+            }
             while msgs.get(1).is_some_and(|v| v["role"] == "assistant") {
                 msgs.remove(1);
             }
             msgs.insert(
                 1,
-                json!({"role":"system","content":include_str!("web.txt")}),
+                json!({"role":"system","content":concat!(include_str!("web.txt")," ")}),
             );
             msgs.push(json!({"role":"system","content":format!("Текущая дата UTC: {}",Utc::now().date_naive())}));
             body["tools"] = json!([{"type":"deepseek_web_search"},{"type":"deepseek_read_url"}]);

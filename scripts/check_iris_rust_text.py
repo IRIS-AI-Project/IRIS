@@ -152,6 +152,8 @@ def run(bench):
             assert len(api("GET", "/reminders")["items"]) == 1
             api("PATCH", "/settings/runtime", json={"web_search_enabled": True, "news_enabled": True})
             assert chat("Поищи новости")["reply"] == "Local result."
+            assert "брусника" not in str(server.last_messages)
+            assert chat("Не ищи новости")["reply"] == "Fixture reply."
             api("PATCH", "/settings/runtime", json={"web_search_enabled": False})
             previous = api("GET", "/timeline/journal/overview")["latest"]["id"]
             api("POST", "/conversation/session/reset", json={"boundary_reason": "manual_reset"})
@@ -194,4 +196,3 @@ def run(bench):
 
 if __name__ == "__main__":
     run("--bench" in sys.argv)
-

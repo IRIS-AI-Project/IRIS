@@ -100,6 +100,7 @@ pub fn ranked(
     db: &Connection,
     q: &str,
     semantic: bool,
+    model: &dyn EmbeddingProvider,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<(String, f32)>> {
     let mut best = Vec::with_capacity(9);
@@ -114,7 +115,6 @@ pub fn ranked(
     if !semantic {
         return Ok(lexical.into_iter().take(8).map(|id| (id, 1.)).collect());
     }
-    let model = &Hash;
     sync(db, model, cancel)?;
     let vector = model.query(q);
     let mut stmt=db.prepare(&format!("SELECT r.id,r.vector FROM iris_recall r JOIN memory_items m ON m.id=r.id WHERE {ELIGIBLE} AND r.model=?"))?;
