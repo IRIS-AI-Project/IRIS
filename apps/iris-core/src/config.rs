@@ -338,7 +338,15 @@ impl Settings {
         let mut staged = self.document.clone();
         let stored = staged["settings"].as_object_mut().unwrap();
         for (name, value) in patch {
-            if !PATCHABLE.contains(&name.as_str()) {
+            if !PATCHABLE.contains(&name.as_str())
+                && !matches!(
+                    name.as_str(),
+                    "reminders_enabled"
+                        | "text_editor_enabled"
+                        | "text_editor_revision"
+                        | "text_editor_quick_actions"
+                )
+            {
                 return Err((
                     ErrorKind::Invalid,
                     "Setting is unavailable in Rust text mode",
@@ -414,6 +422,9 @@ fn is_public_preference(name: &str) -> bool {
         || matches!(
             name,
             "game_mode"
+                | "text_editor_enabled"
+                | "text_editor_revision"
+                | "text_editor_quick_actions"
                 | "reminders_enabled"
                 | "web_search_free_only"
                 | "voice_language"

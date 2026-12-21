@@ -67,6 +67,7 @@ pub fn router(core: Arc<Core>) -> Router {
     let rest = Router::new()
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
         .merge(crate::document_http::routes())
+        .merge(crate::editor::routes())
         .merge(crate::reminder_http::routes())
         .route("/status", get(status))
         .route("/readiness", get(readiness))
@@ -114,6 +115,7 @@ pub fn router(core: Arc<Core>) -> Router {
                     Method::POST,
                     Method::PATCH,
                     Method::DELETE,
+                    Method::PUT,
                     Method::OPTIONS,
                 ])
                 .allow_headers([

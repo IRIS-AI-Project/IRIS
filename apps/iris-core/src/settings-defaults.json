@@ -58,6 +58,7 @@
   "episode_hard_inactivity_minutes": 60,
   "episode_maximum_messages": 120,
   "episode_maximum_estimated_tokens": 16000,
+  "text_editor_enabled":false,"text_editor_revision":0,"text_editor_quick_actions":["fix","simplify","translate"],
   "memory_enabled": false,
   "memory_mode": "balanced",
   "memory_incognito": false,

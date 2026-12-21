@@ -426,7 +426,9 @@ impl Profile {
     ) -> Result<(Vec<Value>, bool)> {
         let memory = self.enabled() && document.is_none();
         let mut extra = Vec::new();
-        if let Some((text, _)) = document {
+        if let Some((text, _)) = document
+            && !text.is_empty()
+        {
             let text: String = text.chars().take(budget).collect();
             budget -= text.chars().count();
             extra.push(json!({"role":"user","content":text}));

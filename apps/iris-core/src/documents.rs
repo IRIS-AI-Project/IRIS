@@ -41,6 +41,18 @@ fn add_units(units: &mut Vec<DocumentUnit>, label: String, text: &str) {
     }
 }
 
+/// Formats accepted by the Python DeepSeek Files integration.
+pub fn remote_purpose(filename: &str) -> Option<&'static str> {
+    let name = name_only(filename);
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" | "doc" | "docx" | "ppt" | "pptx" | "png" | "jpg" | "jpeg" | "webp" | "gif"
+        | "bmp" | "tif" | "tiff" => Some("rich_layout_recognition"),
+        "txt" | "md" | "csv" | "json" | "xls" | "xlsx" | "epub" | "mobi" => Some("user_data"),
+        _ => None,
+    }
+}
+
 pub fn extract_document(
     filename: &str,
     data: &[u8],
@@ -288,11 +300,20 @@ impl DocumentService {
         }
     }
     /// Remote deletions must be performed by the provider and retried on failure.
+    pub fn retire_all(&mut self) {
+        for (_, doc) in self.docs.drain() {
+            if let Some(id) = doc.remote_file_id {
+                self.retired.push(id)
+            }
+        }
+    }
     pub fn take_retired(&mut self) -> Vec<String> {
         std::mem::take(&mut self.retired)
     }
     pub fn retry_retired(&mut self, id: String) {
-        self.retired.push(id);
+        if self.retired.len() < 64 {
+            self.retired.push(id);
+        }
     }
     pub fn context(
         &mut self,
@@ -302,6 +323,13 @@ impl DocumentService {
     ) -> Result<(String, Value), String> {
         let doc = self.get(session, id)?;
         Ok(document_context(&doc, question))
+    }
+    pub fn current_file_id(&mut self, session: &str) -> Option<String> {
+        self.prune();
+        self.docs
+            .values()
+            .find(|d| d.session_id == session)
+            .and_then(|d| d.remote_file_id.clone())
     }
     pub fn current_context(&mut self, session: &str, question: &str) -> Option<(String, Value)> {
         self.prune();

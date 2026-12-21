@@ -104,6 +104,41 @@ impl Provider {
         })
     }
 
+    pub async fn structured(
+        &self,
+        messages: Vec<Value>,
+        max_tokens: u32,
+    ) -> std::result::Result<Value, ProviderError> {
+        let mut request=self.client.post(self.endpoint.clone()).json(&json!({"model":self.model,"messages":messages,"max_tokens":max_tokens.min(16384),"stream":false,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
+        if let Some(key) = self.key.as_deref().filter(|s| !s.trim().is_empty()) {
+            request = request.bearer_auth(key)
+        } else if !self.local {
+            return Err(transport_error());
+        }
+        let mut response = request
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| transport_error())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| transport_error())? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(invalid_response());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
+        let choice = &v["choices"][0];
+        if choice["finish_reason"] != "stop" {
+            return Err(invalid_response());
+        }
+        serde_json::from_str(
+            choice["message"]["content"]
+                .as_str()
+                .ok_or_else(invalid_response)?,
+        )
+        .map_err(|_| invalid_response())
+    }
     pub async fn generate<F>(
         &self,
         mut messages: Vec<Value>,
@@ -129,8 +164,9 @@ impl Provider {
             JSON_PROTOCOL
         };
         messages.insert(0, json!({"role": "system", "content": protocol}));
+        let has_file = messages.last().is_some_and(|v| v["content"].is_array());
         let mut body = json!({
-            "model": self.model,
+            "model": if has_file||skills.web{"deepseek-flash"}else{self.model.as_str()},
             "messages": messages,
             "temperature": 0.7,
             "max_tokens": if live { self.limits.stream_tokens } else { self.limits.batch_tokens },

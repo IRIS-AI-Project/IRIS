@@ -37,6 +37,20 @@ impl Drop for UploadGuard {
         uploads().lock().unwrap().remove(&self.key);
     }
 }
+struct RemoteLease {
+    id: Option<String>,
+    client: crate::files::DeepSeekFiles,
+}
+impl Drop for RemoteLease {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            let client = self.client.clone();
+            tokio::spawn(async move {
+                let _ = client.delete(&id).await;
+            });
+        }
+    }
+}
 fn error(status: StatusCode, detail: impl ToString) -> (StatusCode, Json<Value>) {
     (status, Json(json!({"detail": detail.to_string()})))
 }
@@ -72,6 +86,7 @@ async fn upload(State(core): State<Arc<Core>>, mut form: Multipart) -> Reply {
     let mut session = None;
     let mut id = None;
     let mut file = None;
+    let mut processing: Option<String> = None;
     while let Some(mut field) = form
         .next_field()
         .await
@@ -101,6 +116,14 @@ async fn upload(State(core): State<Arc<Core>>, mut form: Multipart) -> Reply {
                     String::from_utf8(bytes)
                         .map_err(|_| invalid("Некорректный идентификатор загрузки."))?,
                 )
+            }
+            "processing" if processing.is_none() => {
+                let mode = String::from_utf8(bytes)
+                    .map_err(|_| invalid("Некорректный режим обработки."))?;
+                if !matches!(mode.as_str(), "local" | "cloud") {
+                    return Err(invalid("Некорректный режим обработки."));
+                }
+                processing = Some(mode);
             }
             "file" if file.is_none() => file = Some((filename, bytes)),
             _ => return Err(invalid("Некорректные поля загрузки.")),
@@ -133,15 +156,28 @@ async fn upload(State(core): State<Arc<Core>>, mut form: Multipart) -> Reply {
         key,
         cancelled: cancelled.clone(),
     };
-    let token = cancelled.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        extract_document(&filename, &bytes, || token.load(Ordering::Relaxed))
-    })
-    .await;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(error(StatusCode::CONFLICT, "Загрузка отменена."));
+    let purpose = crate::documents::remote_purpose(&filename)
+        .ok_or_else(|| invalid("Неподдерживаемый формат документа."))?;
+    if bytes.is_empty() {
+        return Err(invalid("Выберите непустой документ."));
     }
-    let (name, units) = result
+    let extension = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Text and PDF with a text layer stay local. Other formats require the explicit upload.
+    let local = match processing.as_deref() {
+        Some("local") => true,
+        Some("cloud") => false,
+        _ => matches!(extension.as_str(), "txt" | "md" | "pdf"),
+    };
+    let (name, units, mut remote) = if local {
+        let token = cancelled.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            extract_document(&filename, &bytes, || token.load(Ordering::Relaxed))
+        })
+        .await
         .map_err(|_| {
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -149,13 +185,57 @@ async fn upload(State(core): State<Arc<Core>>, mut form: Multipart) -> Reply {
             )
         })?
         .map_err(invalid)?;
+        (result.0, result.1, None)
+    } else {
+        let name = filename
+            .split(['/', '\\'])
+            .next_back()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect::<String>();
+        let client = core.files.clone();
+        let upload_name = name.clone();
+        // Keep the request alive until its ID is known, even if the HTTP caller disconnects.
+        // The lease deletes a remote file when its receiver or session has disappeared.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = client
+                .upload(&upload_name, &bytes, purpose)
+                .await
+                .map(|id| RemoteLease {
+                    id: Some(id),
+                    client,
+                });
+            let _ = tx.send(result);
+        });
+        let lease = rx
+            .await
+            .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "Ошибка загрузки файла."))?
+            .map_err(invalid)?;
+        (name, Vec::new(), Some(lease))
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(error(StatusCode::CONFLICT, "Загрузка отменена."));
+    }
     check(&core, &session).await?;
     let doc = core
         .documents
         .lock()
         .unwrap()
-        .put(&session, &id, name, units, None)
+        .put(
+            &session,
+            &id,
+            name,
+            units,
+            remote.as_ref().and_then(|r| r.id.clone()),
+        )
         .map_err(invalid)?;
+    if let Some(lease) = remote.as_mut() {
+        lease.id.take();
+    }
+    core.flush_files().await;
     Ok(Json(doc.metadata()))
 }
 
@@ -182,6 +262,7 @@ async fn remove(
         .lock()
         .unwrap()
         .cancel(&query.session_id, &id);
+    core.flush_files().await;
     Ok(Json(json!({"removed":true})))
 }
 

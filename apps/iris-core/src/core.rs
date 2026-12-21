@@ -117,6 +117,7 @@ pub struct Core {
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
+    pub(crate) files: crate::files::DeepSeekFiles,
     key_configured: bool,
     shutdown: CancellationToken,
     submissions: Arc<Semaphore>,
@@ -171,6 +172,8 @@ impl Core {
         let store = Storage::open(&config, &credentials)?;
         let key = credentials.deepseek_api_key.take();
         let key_configured = key.is_some();
+        let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
+            .map_err(anyhow::Error::msg)?;
         let provider = Provider::new(
             &config.provider_url,
             config.model.clone(),
@@ -182,6 +185,7 @@ impl Core {
             store,
             documents: Default::default(),
             provider,
+            files,
             key_configured,
             shutdown: CancellationToken::new(),
             submissions: Arc::new(Semaphore::new(16)),
@@ -209,10 +213,24 @@ impl Core {
         self.shutdown.clone()
     }
 
+    pub(crate) async fn flush_files(&self) {
+        let ids = self.documents.lock().unwrap().take_retired();
+        for id in ids {
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(3), self.files.delete(&id))
+                    .await,
+                Ok(Ok(()))
+            ) {
+                self.documents.lock().unwrap().retry_retired(id);
+            }
+        }
+    }
     pub async fn close(&self) -> anyhow::Result<()> {
         self.shutdown.cancel();
         self.submissions.close();
         let generation = Self::end_active(&mut *self.active.lock().await).await;
+        self.documents.lock().unwrap().retire_all();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), self.flush_files()).await;
         self.store.close().await?;
         generation?;
         Ok(())
@@ -277,6 +295,12 @@ impl Core {
         Ok(output)
     }
 
+    pub(crate) async fn structured(&self, messages: Vec<Value>, max_tokens: u32) -> Result<Value> {
+        self.provider
+            .structured(messages, max_tokens)
+            .await
+            .map_err(Error::from)
+    }
     pub async fn settings(&self) -> Result<Value> {
         self.store
             .call(|profile| Ok(profile.settings.public()))
@@ -284,6 +308,9 @@ impl Core {
     }
 
     pub async fn patch_settings(&self, patch: Map<String, Value>) -> Result<Value> {
+        if patch.keys().any(|k| k.starts_with("text_editor_")) {
+            return Err(Error::invalid("Use the editor settings endpoint"));
+        }
         let settings = self
             .store
             .call(|profile| {
@@ -573,10 +600,14 @@ impl Core {
         let budget = self.config.history_chars;
         let mut prefix = String::new();
         let mut metadata_sent = false;
-        let document = self.documents.lock().unwrap().current_context(
-            turn.user.session_id.as_deref().unwrap_or_default(),
-            &turn.user.content,
-        );
+        let (document, file_id) = {
+            let session = turn.user.session_id.as_deref().unwrap_or_default();
+            let mut docs = self.documents.lock().unwrap();
+            (
+                docs.current_context(session, &turn.user.content),
+                docs.current_file_id(session),
+            )
+        };
         let document_meta = document.as_ref().map(|(_, m)| m.clone());
         let recall_cancel = cancel.clone();
         let mut candidates = Value::Null;
@@ -590,7 +621,12 @@ impl Core {
             })
             .await;
         let result = match context {
-            Ok((messages, memory, settings)) => {
+            Ok((mut messages, memory, settings)) => {
+                if let Some(file) = file_id {
+                    if let Some(last) = messages.last_mut() {
+                        last["content"] = json!([{"type":"file","file_id":file},{"type":"text","text":turn.user.content}]);
+                    }
+                }
                 let skills = crate::skills::Skills::new(
                     self,
                     turn,
