@@ -96,8 +96,12 @@ fn audit(
 pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Result<Value> {
     let tx = db.transaction()?;
     let before = get(&tx, key)?;
+    tx.execute(
+        "DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?",
+        [key],
+    )?;
     match action {
-        "deleted" => {
+        "deleted" | "purged" => {
             for source in before["source_message_ids"]
                 .as_array()
                 .into_iter()
@@ -122,6 +126,23 @@ pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Res
                     .map(|s| digest(&s.chars().take(6).collect::<String>()))
                     .collect::<Vec<_>>();
                 tx.execute("INSERT OR IGNORE INTO memory_suppressions(source_message_id,slot_key,value_digest,fingerprint_json,created_at) VALUES(?,?,?,?,?)",params![source,before["slot_key"].as_str().unwrap_or_default(),hash,json!({"value":hash,"units":[],"terms":terms}).to_string(),now()])?;
+            }
+            if action == "purged" {
+                for sql in [
+                    "DELETE FROM memory_fts WHERE memory_id=?1",
+                    "DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?1",
+                    "DELETE FROM memory_evidence WHERE entity_type='fact' AND entity_id=?1",
+                    "DELETE FROM memory_audit WHERE memory_id=?1",
+                    "DELETE FROM memory_conflicts WHERE existing_entity_id=?1 OR proposed_entity_id=?1",
+                    "DELETE FROM memory_topic_links WHERE entity_type='fact' AND entity_id=?1",
+                    "UPDATE memory_items SET supersedes_id=NULL WHERE supersedes_id=?1",
+                    "UPDATE memory_items SET superseded_by_id=NULL WHERE superseded_by_id=?1",
+                    "DELETE FROM memory_items WHERE id=?1",
+                ] {
+                    tx.execute(sql, [key])?;
+                }
+                tx.commit()?;
+                return Ok(json!({"memory":{"id":key,"purged":true}}));
             }
             tx.execute(
                 "UPDATE memory_items SET status='deleted',updated_at=? WHERE id=?",
@@ -231,4 +252,60 @@ impl Profile {
         tx.commit()?;
         Ok(())
     }
+}
+
+pub fn related(
+    db: &Connection,
+    topic: bool,
+    status: Option<&str>,
+    q: &str,
+    limit: u32,
+) -> Result<Vec<Value>> {
+    let kind = if topic { "topic" } else { "commitment" };
+    let fts = recall::fts(q);
+    let (join, rank) = if fts.is_empty() {
+        ("WHERE ?2 IS NOT NULL".to_owned(), String::new())
+    } else {
+        (
+            format!(
+                "JOIN memory_{kind}_fts f ON f.{kind}_id=t.id WHERE memory_{kind}_fts MATCH ?2"
+            ),
+            format!("bm25(memory_{kind}_fts),"),
+        )
+    };
+    let order = if topic { "" } else { "t.importance DESC," };
+    let mut stmt=db.prepare(&format!("SELECT t.* FROM memory_{kind}s t {join} AND t.relationship_id='primary' AND (?1 IS NULL OR t.status=?1) ORDER BY {rank}{order}t.updated_at DESC LIMIT ?3"))?;
+    let mut list = stmt
+        .query_map(params![status, fts, limit], object)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut evidence = db.prepare(
+        "SELECT * FROM memory_evidence WHERE entity_type=? AND entity_id=? ORDER BY created_at,id",
+    )?;
+    for item in &mut list {
+        let id = item["id"].as_str().unwrap_or_default().to_owned();
+        item["evidence"] = Value::Array(
+            evidence
+                .query_map([kind, &id], object)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        if topic {
+            for (key, sql) in [
+                (
+                    "links",
+                    "SELECT entity_type,entity_id FROM memory_topic_links WHERE topic_id=?",
+                ),
+                (
+                    "versions",
+                    "SELECT id,version,title,summary_text,reason,created_at FROM memory_topic_versions WHERE topic_id=? ORDER BY version DESC",
+                ),
+            ] {
+                item[key] = Value::Array(
+                    db.prepare_cached(sql)?
+                        .query_map([&id], object)?
+                        .collect::<rusqlite::Result<Vec<_>>>()?,
+                );
+            }
+        }
+    }
+    Ok(list)
 }

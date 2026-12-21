@@ -136,6 +136,12 @@ def run(bench):
                         recall(query)
                     print("after", (i+1)*12, base.resource_sample(process), flush=True)
 
+            assert api("GET", "/memory/profile")["facts"]
+            assert "items" in api("GET", "/memory/topics?q=пример")
+            assert "items" in api("GET", "/memory/commitments")
+            extra = "/memory/extra-999"
+            assert api("DELETE", extra + "/purge")["memory"]["purged"]
+            assert client.delete(extra).status_code == 404
             task = "/coding/tasks/" + coding["id"]
             assert api("GET", "/coding/tasks")[0]["id"] == coding["id"]
             assert api("POST", task + "/cancel")["status"] == "cancelled"
@@ -178,6 +184,8 @@ def run(bench):
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
             assert not conn.execute("SELECT 1 FROM conversation_messages WHERE content LIKE '%7722413%'").fetchall()
+            assert not conn.execute("SELECT id FROM iris_recall WHERE id='extra-999'").fetchall()
+            assert conn.execute("SELECT COUNT(*) FROM iris_recall").fetchone()[0] >= 1011
             for text, blob in conn.execute("SELECT search_text,vector FROM memory_items JOIN iris_recall USING(id)"):
                 assert max(abs(x-y) for x,y in zip(model.embed(text), struct.unpack("<256f", blob))) < 1e-6
 

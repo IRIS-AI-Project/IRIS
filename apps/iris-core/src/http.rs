@@ -74,18 +74,22 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/settings/runtime", patch(patch_settings))
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
-        .route("/coding/tasks",get(coding_list))
-.route("/coding/tasks/{key}",get(coding_detail))
-.route("/coding/tasks/{key}/cancel",post(coding_cancel))
-.route("/timeline", get(timeline))
-.route("/timeline/journal",get(journal))
-.route("/timeline/journal/overview",get(overview))
-.route("/memory",get(memories).post(||async{(StatusCode::GONE,Json(json!({"detail":{"code":"memory_autonomous","message":"Memory is managed by Iris through conversation"}})))}))
-.route("/memory/retrieval/explain",get(explain))
-.route("/memory/reindex",post(reindex))
-.route("/memory/{key}",patch(edit_memory).delete(delete_memory))
-.route("/memory/{key}/restore",post(restore_memory))
-.route("/memory/{key}/audit",get(audit_memory))
+        .route("/coding/tasks", get(coding_list))
+        .route("/coding/tasks/{key}", get(coding_detail))
+        .route("/coding/tasks/{key}/cancel", post(coding_cancel))
+        .route("/timeline", get(timeline))
+        .route("/timeline/journal", get(journal))
+        .route("/timeline/journal/overview", get(overview))
+        .route("/memory", get(memories).post(autonomous_only))
+        .route("/memory/retrieval/explain", get(explain))
+        .route("/memory/reindex", post(reindex))
+        .route("/memory/{key}", patch(edit_memory).delete(delete_memory))
+        .route("/memory/{key}/restore", post(restore_memory))
+        .route("/memory/{key}/purge", axum::routing::delete(purge_memory))
+        .route("/memory/topics", get(topics))
+        .route("/memory/commitments", get(commitments))
+        .route("/memory/profile", get(memory_profile))
+        .route("/memory/{key}/audit", get(audit_memory))
         .route("/timeline/messages", get(messages))
         .route("/timeline/search", get(search))
         .route("/chat", post(chat))
@@ -530,10 +534,16 @@ async fn audit_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> Ht
         c.store
             .call(move |p| {
                 let mut st = p.db.prepare(
-                    "SELECT * FROM memory_audit WHERE memory_id=? ORDER BY created_at DESC",
+                    "SELECT * FROM memory_audit WHERE memory_id=? ORDER BY created_at,id",
                 )?;
                 let items = st
-                    .query_map([key], crate::memory::object)?
+                    .query_map([key], |r| {
+                        let mut v = crate::memory::object(r)?;
+                        for name in ["before_json", "after_json", "source_message_ids_json"] {
+                            v[name] = json!(r.get::<_, Option<String>>(name)?);
+                        }
+                        Ok(v)
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(json!({"items":items}))
             })
@@ -556,4 +566,36 @@ async fn coding_detail(State(c): State<Arc<Core>>, Path(key): Path<String>) -> H
 }
 async fn coding_cancel(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
     coding(c, Some(key), 1, true).await
+}
+
+async fn autonomous_only() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        Json(
+            json!({"detail":{"code":"memory_autonomous","message":"Memory is managed by Iris through conversation"}}),
+        ),
+    )
+}
+async fn purge_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    modify(c, key, "purged", Value::Null).await
+}
+async fn topics(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    related(c, q, true).await
+}
+async fn commitments(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    related(c, q, false).await
+}
+async fn related(c: Arc<Core>, q: MemoryQuery, topic: bool) -> HttpResult {
+    let query = q.q.unwrap_or_default();
+    if query.chars().count() > 200 {
+        return Err(HttpError::invalid("Invalid query"));
+    }
+    Ok(Json(c.store.call(move|p|Ok(json!({"items":crate::memory::related(&p.db,topic,q.status.as_deref(),&query,100)?}))).await?))
+}
+async fn memory_profile(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(c.store.call(|p|{
+ let mut st=p.db.prepare("SELECT * FROM (SELECT * FROM memory_items WHERE relationship_id='primary' AND status='active' ORDER BY importance DESC, updated_at DESC,id DESC LIMIT 250) WHERE kind IN ('identity','goal','relationship','shared_milestone','decision','preference') ORDER BY importance DESC,confidence DESC,updated_at LIMIT 20")?;
+ let facts=st.query_map([],crate::memory::object)?.collect::<rusqlite::Result<Vec<_>>>()?;
+ Ok(json!({"facts":facts,"topics":crate::memory::related(&p.db,true,Some("active"),"",8)?,"commitments":crate::memory::related(&p.db,false,Some("open"),"",10)?}))
+ }).await?))
 }
