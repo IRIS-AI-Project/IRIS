@@ -54,6 +54,7 @@ from apps.backend.app.runtime.game_mode import GameModeController, GameModeTarge
 from apps.backend.app.model_manager.service import ModelManager
 from apps.backend.app.model_manager.location import model_root
 from apps.backend.app.storage.backups import BackupService
+from apps.backend.app.storage.profile_writer import profile_writer
 from apps.backend.app.storage.sqlite_history import SQLiteMessageHistory
 from apps.backend.app.storage.timeline import (
     LATEST_SCHEMA_VERSION,
@@ -157,6 +158,12 @@ async def _supervise_worker(
 
 
 def create_app() -> FastAPI:
+    # Service constructors can write to the profile before ASGI startup.
+    with profile_writer(get_settings().app_data_path):
+        return _create_app()
+
+
+def _create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings)
     safe_mode = os.getenv("NEUROASIST_SAFE_MODE") == "1"
@@ -1766,6 +1773,12 @@ def create_app() -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        with profile_writer(settings.app_data_path):
+            async with application_lifespan(_app):
+                yield
+
+    @asynccontextmanager
+    async def application_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             await startup()
         except BaseException:

@@ -1,0 +1,457 @@
+use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
+use reqwest::{Client, Url, redirect::Policy};
+use serde_json::{Value, json};
+use std::{fmt, time::Duration};
+
+use crate::{config::ProviderLimits, core::ErrorKind};
+
+const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EVENT_BYTES: usize = 256 * 1024;
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+// The default persona and continuity guidance from the Python core (persona v18).
+const PERSONA: &str = include_str!("persona.txt");
+const JSON_PROTOCOL: &str = "Верни один JSON Character Protocol v3 без markdown. Формат {\"protocol_version\":3,\"reply\":\"видимый ответ\",\"intent\":\"casual_chat|question|task_request|unknown\",\"affect\":{\"emotion\":\"neutral\",\"intensity\":1.0,\"valence\":0.0,\"arousal\":0.0},\"gesture\":{\"name\":\"auto\",\"intensity\":1.0,\"interrupt\":true}}. Метаданные не включай в reply. Допустимые emotion: neutral,happy,sad,angry,annoyed,smirk,thinking,surprised,embarrassed,concerned,playful,pouting,wink,wink_left,skeptical,proud,sleepy,excited,shocked,touched,teasing,relaxed,curious,confused,hurt,affection,grateful,bored,fatigued,indignant,disappointed,fear.";
+const LIVE_PROTOCOL: &str = "Отвечай обычным текстом без JSON. Начни с [[avatar emotion=neutral gesture=auto intensity=1.0]], выбрав подходящие emotion, gesture и intensity. Тег скрыт от пользователя. Не добавляй скобочные ремарки действий. Пиши естественно и по существу.";
+
+#[derive(Clone)]
+pub struct Provider {
+    client: Client,
+    endpoint: Url,
+    model: String,
+    key: Option<String>,
+    local: bool,
+    limits: ProviderLimits,
+}
+
+pub struct Reply {
+    pub text: String,
+    pub companion: Value,
+    pub usage: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderError {
+    pub kind: ErrorKind,
+    pub message: &'static str,
+}
+
+impl fmt::Display for ProviderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+fn invalid_response() -> ProviderError {
+    ProviderError {
+        kind: ErrorKind::Provider,
+        message: "Некорректный ответ модели",
+    }
+}
+
+fn transport_error() -> ProviderError {
+    ProviderError {
+        kind: ErrorKind::Provider,
+        message: "Не удалось связаться с моделью",
+    }
+}
+
+impl Provider {
+    pub fn new(
+        base_url: &str,
+        model: String,
+        key: Option<String>,
+        limits: ProviderLimits,
+    ) -> Result<Self> {
+        let mut endpoint = Url::parse(base_url).context("Invalid model endpoint")?;
+        let local = matches!(
+            endpoint.host_str(),
+            Some("localhost" | "127.0.0.1" | "[::1]")
+        );
+        if (endpoint.scheme() != "https" && !(endpoint.scheme() == "http" && local))
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            bail!(
+                "Model endpoint must be HTTPS or a local HTTP endpoint without credentials or query"
+            );
+        }
+        let path = format!("{}/chat/completions", endpoint.path().trim_end_matches('/'));
+        endpoint.set_path(&path);
+        let mut client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(limits.timeout_seconds))
+            .connect_timeout(Duration::from_secs(15));
+        if local {
+            client = client.no_proxy();
+        }
+        let client = client
+            .build()
+            .context("Could not initialize model client")?;
+        Ok(Self {
+            client,
+            endpoint,
+            model,
+            key,
+            local,
+            limits,
+        })
+    }
+
+    pub async fn generate<F>(
+        &self,
+        mut messages: Vec<Value>,
+        live: bool,
+        mut on_delta: F,
+    ) -> std::result::Result<Reply, ProviderError>
+    where
+        F: FnMut(&str, &Value) + Send,
+    {
+        if !self.local && self.key.as_deref().unwrap_or_default().trim().is_empty() {
+            return Err(ProviderError {
+                kind: ErrorKind::Provider,
+                message: "API-ключ модели не настроен",
+            });
+        }
+        let protocol = if live { LIVE_PROTOCOL } else { JSON_PROTOCOL };
+        messages.insert(
+            0,
+            json!({"role": "system", "content": format!("{PERSONA}\n\n{protocol}")}),
+        );
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": if live { self.limits.stream_tokens } else { self.limits.batch_tokens },
+            "thinking": {"type": "disabled"},
+            "stream": live,
+        });
+        if live {
+            body["stream_options"] = json!({"include_usage": true});
+        } else {
+            body["response_format"] = json!({"type": "json_object"});
+        }
+        let mut request = self.client.post(self.endpoint.clone()).json(&body);
+        if let Some(key) = self.key.as_deref().filter(|key| !key.trim().is_empty()) {
+            request = request.bearer_auth(key);
+        }
+        let response = request.send().await.map_err(|_| transport_error())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError {
+                kind: ErrorKind::Provider,
+                message: "Модель отклонила запрос",
+            });
+        }
+        let mut stream = response.bytes_stream();
+        if live {
+            let mut parser = SseParser::default();
+            let mut directives = DirectiveFilter::default();
+            let mut text = String::new();
+            let mut usage = None;
+            let mut finished = false;
+            let mut total_bytes = 0;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| transport_error())?;
+                total_bytes += chunk.len();
+                if total_bytes > MAX_RESPONSE_BYTES {
+                    return Err(invalid_response());
+                }
+                for event in parser.feed(&chunk)? {
+                    if event == "[DONE]" {
+                        if !finished {
+                            return Err(invalid_response());
+                        }
+                        let tail = directives.finish();
+                        append_visible(&mut text, &tail, &directives.companion(), &mut on_delta)?;
+                        if text.trim().is_empty() {
+                            return Err(invalid_response());
+                        }
+                        return Ok(Reply {
+                            text,
+                            companion: directives.companion(),
+                            usage,
+                        });
+                    }
+                    let value: Value =
+                        serde_json::from_str(&event).map_err(|_| invalid_response())?;
+                    if value.get("error").is_some() {
+                        return Err(invalid_response());
+                    }
+                    if let Some(value) = value.get("usage").filter(|value| !value.is_null()) {
+                        usage = Some(value.clone());
+                    }
+                    if let Some(choice) =
+                        value["choices"].as_array().and_then(|items| items.first())
+                    {
+                        if choice["delta"]
+                            .get("tool_calls")
+                            .is_some_and(|value| !value.is_null())
+                        {
+                            return Err(ProviderError {
+                                kind: ErrorKind::UnsupportedFeature,
+                                message: "Вызовы инструментов пока недоступны",
+                            });
+                        }
+                        if let Some(content) = choice["delta"]["content"].as_str() {
+                            let visible = directives.feed(content);
+                            append_visible(
+                                &mut text,
+                                &visible,
+                                &directives.companion(),
+                                &mut on_delta,
+                            )?;
+                        }
+                        if let Some(reason) = choice["finish_reason"].as_str() {
+                            if reason != "stop" {
+                                return Err(invalid_response());
+                            }
+                            finished = true;
+                        }
+                    }
+                }
+            }
+            Err(invalid_response())
+        } else {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| transport_error())?;
+                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                    return Err(invalid_response());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
+            let choice = value["choices"]
+                .as_array()
+                .and_then(|items| items.first())
+                .ok_or_else(invalid_response)?;
+            if choice["message"]
+                .get("tool_calls")
+                .is_some_and(|value| !value.is_null())
+            {
+                return Err(ProviderError {
+                    kind: ErrorKind::UnsupportedFeature,
+                    message: "Вызовы инструментов пока недоступны",
+                });
+            }
+            if choice["finish_reason"]
+                .as_str()
+                .is_some_and(|reason| reason != "stop")
+            {
+                return Err(invalid_response());
+            }
+            let content = choice["message"]["content"]
+                .as_str()
+                .ok_or_else(invalid_response)?;
+            let turn: Value = serde_json::from_str(content).map_err(|_| invalid_response())?;
+            let reply = turn["reply"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .ok_or_else(invalid_response)?;
+            if reply.len() > MAX_REPLY_BYTES {
+                return Err(invalid_response());
+            }
+            let companion = json!({
+                "emotion": turn["affect"]["emotion"].as_str().or_else(|| turn["emotion"].as_str()).unwrap_or("neutral"),
+                "intent": turn["intent"].as_str().unwrap_or("unknown"),
+                "gesture": turn["gesture"]["name"].as_str().or_else(|| turn["gesture"].as_str()).unwrap_or("auto"),
+                "intensity": turn["affect"]["intensity"].as_f64().unwrap_or(1.0),
+            });
+            Ok(Reply {
+                text: reply.trim().to_owned(),
+                companion,
+                usage: value.get("usage").filter(|value| !value.is_null()).cloned(),
+            })
+        }
+    }
+}
+
+fn append_visible(
+    text: &mut String,
+    addition: &str,
+    metadata: &Value,
+    on_delta: &mut impl FnMut(&str, &Value),
+) -> std::result::Result<(), ProviderError> {
+    if text.len() + addition.len() > MAX_REPLY_BYTES {
+        return Err(invalid_response());
+    }
+    if !addition.is_empty() {
+        text.push_str(addition);
+        on_delta(addition, metadata);
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SseParser {
+    buffer: Vec<u8>,
+    data: String,
+}
+
+impl SseParser {
+    fn feed(&mut self, bytes: &[u8]) -> std::result::Result<Vec<String>, ProviderError> {
+        self.buffer.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        while let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            if end > MAX_EVENT_BYTES {
+                return Err(invalid_response());
+            }
+            let line: Vec<u8> = self.buffer.drain(..=end).collect();
+            let line = std::str::from_utf8(&line)
+                .map_err(|_| invalid_response())?
+                .trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    events.push(std::mem::take(&mut self.data));
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
+                if self.data.len() > MAX_EVENT_BYTES {
+                    return Err(invalid_response());
+                }
+            }
+        }
+        if self.buffer.len() > MAX_EVENT_BYTES {
+            return Err(invalid_response());
+        }
+        Ok(events)
+    }
+}
+
+struct DirectiveFilter {
+    pending: String,
+    emotion: String,
+    gesture: String,
+    intensity: f64,
+}
+
+impl Default for DirectiveFilter {
+    fn default() -> Self {
+        Self {
+            pending: String::new(),
+            emotion: "neutral".into(),
+            gesture: "auto".into(),
+            intensity: 1.0,
+        }
+    }
+}
+
+impl DirectiveFilter {
+    fn feed(&mut self, content: &str) -> String {
+        self.pending.push_str(content);
+        let mut visible = String::new();
+        loop {
+            let Some(start) = self.pending.find("[[") else {
+                let keep = usize::from(self.pending.ends_with('['));
+                let end = self.pending.len() - keep;
+                visible.push_str(&self.pending[..end]);
+                self.pending.drain(..end);
+                break;
+            };
+            visible.push_str(&self.pending[..start]);
+            self.pending.drain(..start);
+            if let Some(end) = self.pending.find("]]") {
+                let tag = self.pending[2..end].to_owned();
+                if tag.starts_with("avatar ") || tag.starts_with("voice ") {
+                    if tag.starts_with("avatar ") {
+                        self.apply_avatar(&tag);
+                    }
+                    self.pending.drain(..end + 2);
+                } else {
+                    visible.push_str("[[");
+                    self.pending.drain(..2);
+                }
+            } else if self.pending.len() > 192 {
+                visible.push_str("[[");
+                self.pending.drain(..2);
+            } else {
+                break;
+            }
+        }
+        visible
+    }
+
+    fn apply_avatar(&mut self, tag: &str) {
+        for attribute in tag.split_whitespace().skip(1) {
+            let Some((name, value)) = attribute.split_once('=') else {
+                continue;
+            };
+            let value = value.trim_matches(['\'', '"']);
+            if name == "intensity" {
+                if let Ok(intensity) = value.parse::<f64>()
+                    && intensity.is_finite()
+                {
+                    self.intensity = intensity.clamp(0.0, 1.0);
+                }
+                continue;
+            }
+            if value.len() > 64 || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            match name {
+                "emotion" => self.emotion = value.to_owned(),
+                "gesture" => self.gesture = value.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.starts_with("[[avatar ") || pending.starts_with("[[voice ") {
+            String::new()
+        } else {
+            pending
+        }
+    }
+
+    fn companion(&self) -> Value {
+        json!({"emotion": self.emotion, "gesture": self.gesture, "intensity": self.intensity, "intent": "casual_chat"})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirectiveFilter, SseParser};
+
+    #[test]
+    fn parses_split_sse_lines_and_utf8() {
+        let wire =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Привет\"}}]}\r\n\r\ndata: [DONE]\n\n";
+        let mut parser = SseParser::default();
+        let mut events = Vec::new();
+        for byte in wire.as_bytes() {
+            events.extend(parser.feed(&[*byte]).unwrap());
+        }
+        assert_eq!(events.len(), 2);
+        assert!(events[0].contains("Привет"));
+        assert_eq!(events[1], "[DONE]");
+    }
+
+    #[test]
+    fn hides_directives_across_delta_boundaries() {
+        let mut filter = DirectiveFilter::default();
+        let mut text = String::new();
+        for part in [
+            "[[ava",
+            "tar emotion=happy gesture=nod intensity=0.7]]При",
+            "вет [[voice pace=slow]]!",
+        ] {
+            text.push_str(&filter.feed(part));
+        }
+        text.push_str(&filter.finish());
+        assert_eq!(text, "Привет !");
+        assert_eq!(filter.companion()["emotion"], "happy");
+        assert_eq!(filter.companion()["gesture"], "nod");
+        assert_eq!(filter.companion()["intensity"], 0.7);
+    }
+}

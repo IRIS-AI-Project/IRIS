@@ -1,0 +1,428 @@
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path, Query, Request, State,
+        rejection::JsonRejection,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::sync::broadcast;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use crate::core::{Chat, Core, Error, ErrorKind};
+
+type Result<T> = std::result::Result<T, HttpError>;
+type HttpResult = Result<Json<Value>>;
+
+struct HttpError {
+    status: StatusCode,
+    detail: &'static str,
+}
+
+impl HttpError {
+    fn new(status: StatusCode, detail: &'static str) -> Self {
+        Self { status, detail }
+    }
+
+    fn invalid(detail: &'static str) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, detail)
+    }
+
+    fn unavailable(detail: &'static str) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, detail)
+    }
+}
+
+impl From<Error> for HttpError {
+    fn from(error: Error) -> Self {
+        let status = match error.kind {
+            ErrorKind::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorKind::UnsupportedValue => StatusCode::BAD_REQUEST,
+            ErrorKind::Conflict => StatusCode::CONFLICT,
+            ErrorKind::Busy => StatusCode::TOO_MANY_REQUESTS,
+            ErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorKind::Provider => StatusCode::BAD_GATEWAY,
+            ErrorKind::UnsupportedFeature => StatusCode::NOT_IMPLEMENTED,
+        };
+        Self::new(status, error.detail)
+    }
+}
+
+impl IntoResponse for HttpError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({"detail":self.detail}))).into_response()
+    }
+}
+
+pub fn router(core: Arc<Core>) -> Router {
+    let rest = Router::new()
+        .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .route("/status", get(status))
+        .route("/readiness", get(readiness))
+        .route("/settings/public", get(settings))
+        .route("/settings/runtime", patch(patch_settings))
+        .route("/conversation/session", post(open_session))
+        .route("/conversation/session/reset", post(reset_session))
+        .route("/timeline", get(timeline))
+        .route("/timeline/messages", get(messages))
+        .route("/timeline/search", get(search))
+        .route("/chat", post(chat))
+        .route("/chat/live", post(live_chat))
+        .route("/voice/interrupt", post(cancel))
+        .route("/events", get(events))
+        .route("/backups", get(list_backups).post(create_backup))
+        .route("/models", get(models))
+        .route("/internal/shutdown", post(shutdown))
+        .fallback(unsupported)
+        .layer(middleware::from_fn_with_state(core.clone(), rest_auth));
+    rest.route("/ws/events", get(events_socket))
+        .route("/ws/voice/{session_id}", get(voice_socket))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::predicate(|origin, _| allowed_origin(origin)))
+                .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+                .allow_headers([
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderName::from_static("x-neuroasist-token"),
+                ]),
+        )
+        .with_state(core)
+}
+
+fn allowed_origin(origin: &HeaderValue) -> bool {
+    let Ok(value) = origin.to_str() else {
+        return false;
+    };
+    if matches!(
+        value,
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    reqwest::Url::parse(value).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+async fn rest_auth(State(core): State<Arc<Core>>, request: Request, next: Next) -> Response {
+    let token = request
+        .headers()
+        .get("x-neuroasist-token")
+        .and_then(|value| value.to_str().ok());
+    if !core.config.authorized(token) {
+        return HttpError::new(
+            StatusCode::UNAUTHORIZED,
+            "Desktop core authentication required",
+        )
+        .into_response();
+    }
+    if core.shutdown_token().is_cancelled() {
+        return HttpError::unavailable("Core is stopping").into_response();
+    }
+    next.run(request).await
+}
+
+async fn unsupported() -> HttpError {
+    HttpError::new(StatusCode::NOT_FOUND, "Route unavailable in Rust text mode")
+}
+
+async fn status(State(core): State<Arc<Core>>) -> Json<Value> {
+    Json(core.status().await)
+}
+
+#[derive(Deserialize)]
+struct Readiness {
+    include_models: Option<bool>,
+}
+
+async fn readiness(State(core): State<Arc<Core>>, Query(query): Query<Readiness>) -> HttpResult {
+    Ok(Json(
+        core.readiness(query.include_models.unwrap_or(true)).await?,
+    ))
+}
+
+async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
+    Json(json!({"models":[],"directory":core.config.profile.join("models")}))
+}
+
+async fn settings(State(core): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(core.settings().await?))
+}
+
+async fn patch_settings(
+    State(core): State<Arc<Core>>,
+    body: std::result::Result<Json<Map<String, Value>>, JsonRejection>,
+) -> HttpResult {
+    Ok(Json(core.patch_settings(read_json(body)?).await?))
+}
+
+async fn open_session(State(core): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(core.session(None).await?))
+}
+
+#[derive(Deserialize)]
+struct SessionReset {
+    boundary_reason: Option<String>,
+}
+
+async fn reset_session(
+    State(core): State<Arc<Core>>,
+    payload: std::result::Result<Option<Json<SessionReset>>, JsonRejection>,
+) -> HttpResult {
+    let reason = payload
+        .map_err(json_error)?
+        .and_then(|v| v.0.boundary_reason)
+        .unwrap_or_else(|| "new_dialog".to_owned());
+    if !matches!(reason.as_str(), "new_dialog" | "manual_reset") {
+        return Err(HttpError::invalid("Invalid boundary reason"));
+    }
+    Ok(Json(core.session(Some(reason)).await?))
+}
+
+async fn timeline(State(core): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(core.timeline().await?))
+}
+
+#[derive(Deserialize)]
+struct History {
+    limit: Option<u32>,
+    offset: Option<u64>,
+    session_id: Option<String>,
+    episode_id: Option<String>,
+}
+
+async fn messages(State(core): State<Arc<Core>>, Query(query): Query<History>) -> HttpResult {
+    let limit = checked_limit(query.limit, 50, 200)?;
+    let offset = query.offset.unwrap_or_default();
+    if offset > i64::MAX as u64
+        || [&query.session_id, &query.episode_id]
+            .into_iter()
+            .flatten()
+            .any(|key| key.is_empty() || key.chars().count() > 128)
+    {
+        return Err(HttpError::invalid("Invalid history filter"));
+    }
+    Ok(Json(
+        core.messages(limit, offset, query.session_id, query.episode_id)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    q: String,
+    limit: Option<u32>,
+}
+
+async fn search(State(core): State<Arc<Core>>, Query(query): Query<Search>) -> HttpResult {
+    let limit = checked_limit(query.limit, 20, 100)?;
+    if query.q.is_empty() || query.q.chars().count() > 200 {
+        return Err(HttpError::invalid("Invalid search query"));
+    }
+    Ok(Json(core.search(query.q, limit).await?))
+}
+
+async fn chat(
+    State(core): State<Arc<Core>>,
+    body: std::result::Result<Json<Chat>, JsonRejection>,
+) -> HttpResult {
+    Ok(Json(core.chat(read_json(body)?, false).await?))
+}
+
+async fn live_chat(
+    State(core): State<Arc<Core>>,
+    body: std::result::Result<Json<Chat>, JsonRejection>,
+) -> HttpResult {
+    Ok(Json(core.chat(read_json(body)?, true).await?))
+}
+
+#[derive(Deserialize)]
+struct Cancel {
+    session_id: Option<String>,
+    utterance_id: Option<String>,
+}
+
+async fn cancel(
+    State(core): State<Arc<Core>>,
+    body: std::result::Result<Json<Cancel>, JsonRejection>,
+) -> HttpResult {
+    let cancel = read_json(body)?;
+    let session = cancel.session_id.as_deref().unwrap_or("default");
+    let utterance = cancel.utterance_id.as_deref();
+    if session.is_empty()
+        || session.chars().count() > 200
+        || utterance.is_some_and(|id| id.chars().count() > 200)
+    {
+        return Err(HttpError::invalid("Invalid interruption target"));
+    }
+    core.cancel(session, utterance).await?;
+    Ok(Json(
+        json!({"status":"cancelled", "session_id":session, "cancelled":{"batch":0}}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    limit: Option<u32>,
+}
+
+async fn events(State(core): State<Arc<Core>>, Query(query): Query<EventQuery>) -> HttpResult {
+    Ok(Json(core.recent_events(
+        checked_limit(query.limit, 100, 500)? as usize,
+    )))
+}
+
+async fn list_backups(State(core): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(core.list_backups().await?))
+}
+
+async fn create_backup(State(core): State<Arc<Core>>) -> Result<(StatusCode, Json<Value>)> {
+    Ok((StatusCode::CREATED, Json(core.create_backup().await?)))
+}
+
+async fn shutdown(State(core): State<Arc<Core>>) -> Json<Value> {
+    core.shutdown_token().cancel();
+    Json(json!({"status":"stopping"}))
+}
+
+fn checked_limit(input: Option<u32>, default: u32, max: u32) -> Result<u32> {
+    let limit = input.unwrap_or(default);
+    (1..=max)
+        .contains(&limit)
+        .then_some(limit)
+        .ok_or_else(|| HttpError::invalid("Invalid limit"))
+}
+
+fn read_json<T>(body: std::result::Result<Json<T>, JsonRejection>) -> Result<T> {
+    body.map(|json| json.0).map_err(json_error)
+}
+
+fn json_error(rejection: JsonRejection) -> HttpError {
+    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        HttpError::new(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
+    } else {
+        HttpError::invalid("Invalid JSON request")
+    }
+}
+
+#[derive(Deserialize)]
+struct SocketOptions {
+    token: Option<String>,
+    version: Option<u16>,
+}
+
+async fn events_socket(
+    State(core): State<Arc<Core>>,
+    Query(options): Query<SocketOptions>,
+    socket: WebSocketUpgrade,
+) -> Result<Response> {
+    authenticate_socket(&core, &options)?;
+    Ok(socket.max_message_size(4096).on_upgrade(move |mut socket| async move {
+        let mut messages = core.subscribe_events();
+        let shutdown = core.shutdown_token();
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                input = socket.recv() => {
+                    if !matches!(input, Some(Ok(frame)) if !matches!(frame, Message::Close(_))) {
+                        break;
+                    }
+                }
+                event = messages.recv() => match event {
+                    Ok(message) => if !send(&mut socket, message).await { break; },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }))
+}
+
+async fn voice_socket(
+    State(core): State<Arc<Core>>,
+    Path(session): Path<String>,
+    Query(options): Query<SocketOptions>,
+    socket: WebSocketUpgrade,
+) -> Result<Response> {
+    authenticate_socket(&core, &options)?;
+    if options.version.unwrap_or(1) != 1 || session.is_empty() || session.chars().count() > 128 {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Unsupported WebSocket version or session",
+        ));
+    }
+    core.check_session(&session)
+        .await
+        .map_err(|_| HttpError::new(StatusCode::FORBIDDEN, "Session is no longer active"))?;
+    let mut subscription = core.subscribe_live(session.clone())?;
+    Ok(socket.max_message_size(4096).on_upgrade(move |mut socket| async move {
+        let shutdown = core.shutdown_token();
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                frame = socket.recv() => match frame {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text)
+                            && value["type"] == "voice.cancel"
+                            && (value["utterance_id"].is_null() || value["utterance_id"].is_string())
+                        {
+                            let _ = core.cancel(&session, value["utterance_id"].as_str()).await;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                },
+                event = subscription.rx.recv() => match event {
+                    Ok(message) if message["session_id"] == session => {
+                        if !send(&mut socket, message).await { break; }
+                    }
+                    Ok(_) => {}
+                    // The client must reload the canonical timeline after losing stream data.
+                    Err(_) => break,
+                }
+            }
+        }
+        drop(subscription);
+        core.live_disconnected(&session).await;
+    }))
+}
+
+fn authenticate_socket(core: &Core, options: &SocketOptions) -> Result<()> {
+    if !core.config.authorized(options.token.as_deref()) {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Desktop core authentication required",
+        ));
+    }
+    if core.shutdown_token().is_cancelled() {
+        return Err(HttpError::unavailable("Core is stopping"));
+    }
+    Ok(())
+}
+
+async fn send(socket: &mut WebSocket, message: Value) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            socket.send(Message::Text(message.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}

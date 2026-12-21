@@ -286,6 +286,18 @@ impl DesktopState {
 
     fn try_start_core(&self, app: &AppHandle) -> Result<(), String> {
         if self.closing_requested.load(Ordering::SeqCst) { return Err("Iris is closing".into()); }
+        let rust_core = env::var_os("NEUROASIST_RUST_CORE_EXECUTABLE");
+        if rust_core.is_some() {
+            let profile = env::var_os("NEUROASIST_APP_DATA_DIR")
+                .filter(|value| !value.is_empty())
+                .ok_or("Rust Core requires an explicit NEUROASIST_APP_DATA_DIR")?;
+            if !PathBuf::from(profile).is_absolute() {
+                return Err("Rust Core requires an absolute NEUROASIST_APP_DATA_DIR".into());
+            }
+            if env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
+                return Err("Select only one Core executable override".into());
+            }
+        }
         if self
             .core
             .lock()
@@ -314,8 +326,11 @@ impl DesktopState {
             && !self.avatar_suspended_for_game.load(Ordering::SeqCst)
             && (!cfg!(feature = "unity-avatar") || self.avatar_executable(app).is_some());
         let process =
-            if cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
-                let mut command = core_command(&self.root)?;
+            if rust_core.is_some() || cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
+                let mut command = match rust_core {
+                    Some(executable) => Command::new(executable),
+                    None => core_command(&self.root)?,
+                };
                 configure_core_command(
                     &mut command,
                     &self.root,

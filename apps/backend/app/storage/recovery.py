@@ -10,7 +10,8 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from .backups import ARCHIVE_FILES, BackupService
+from .backups import ARCHIVE_FILES, BackupService, check_database
+from .profile_writer import profile_writer
 
 
 def _checked_subtree(root: Path, path: Path) -> Path:
@@ -21,6 +22,11 @@ def _checked_subtree(root: Path, path: Path) -> Path:
 
 
 def recover_interrupted_restore(root: Path) -> bool:
+    with profile_writer(root):
+        return _recover_interrupted_restore(root)
+
+
+def _recover_interrupted_restore(root: Path) -> bool:
     transaction = _checked_subtree(root, root / ".restore-transaction")
     journal = transaction / "journal.json"
     if not journal.exists():
@@ -52,6 +58,11 @@ def recover_interrupted_restore(root: Path) -> bool:
 
 
 def restore_archive(root: Path, name: str) -> dict[str, object]:
+    with profile_writer(root):
+        return _restore_archive(root, name)
+
+
+def _restore_archive(root: Path, name: str) -> dict[str, object]:
     recover_interrupted_restore(root)
     service = BackupService(root / "backups", root / "data/neuroasist.sqlite3", root / "settings.json")
     archive = service.path_for(name)
@@ -130,6 +141,7 @@ def maintenance_main(arguments: list[str]) -> bool:
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--maintenance-restore")
+    group.add_argument("--maintenance-snapshot", action="store_true")
     group.add_argument("--maintenance-import", type=Path)
     group.add_argument("--maintenance-remove-model")
     group.add_argument("--maintenance-model-directory", type=Path)
@@ -138,7 +150,16 @@ def maintenance_main(arguments: list[str]) -> bool:
     root.mkdir(parents=True, exist_ok=True)
     service = BackupService(root / "backups", root / "data/neuroasist.sqlite3", root / "settings.json")
     try:
-        if args.maintenance_model_directory:
+        if args.maintenance_snapshot:
+            from apps.backend.app.storage.timeline import LATEST_SCHEMA_VERSION
+            with profile_writer(root):
+                if not service.database_path.is_file():
+                    raise ValueError("Профиль Iris ещё не инициализирован.")
+                version = check_database(service.database_path)
+                if version != LATEST_SCHEMA_VERSION:
+                    raise ValueError("Для снимка требуется актуальная схема профиля Iris.")
+                result = service.create()
+        elif args.maintenance_model_directory:
             from apps.backend.app.model_manager.location import set_model_directory
             result = set_model_directory(root, args.maintenance_model_directory)
         elif args.maintenance_remove_model:
@@ -148,7 +169,7 @@ def maintenance_main(arguments: list[str]) -> bool:
         else:
             result = restore_archive(root, args.maintenance_restore) if args.maintenance_restore else service.import_archive(args.maintenance_import)
         print(json.dumps(result, ensure_ascii=False))
-    except (OSError, ValueError, sqlite3.DatabaseError) as error:
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False))
         raise SystemExit(1) from error
     return True

@@ -32,6 +32,8 @@ def sync_mirrors(version: str, *, write: bool = False) -> list[str]:
         f"{DESKTOP}/tauri.conf.json": (JSON_VERSION,),
         f"{DESKTOP}/Cargo.toml": (r'^\[package\]\r?\nname = "neuroasist-desktop"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
         f"{DESKTOP}/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "neuroasist-desktop"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-core/Cargo.toml": (r'^\[package\]\r?\nname = "iris-core"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-core/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-core"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
         "apps/avatar-unity/ProjectSettings/ProjectSettings.asset": (r"^  bundleVersion: (?P<value>\S+)",),
     })
 

@@ -100,12 +100,19 @@ def create_desktop_app() -> FastAPI:
 
 def main() -> None:
     configure_standard_streams()
-    from pathlib import Path
-    from apps.backend.app.storage.recovery import maintenance_main, recover_interrupted_restore
+    from apps.backend.app.storage.profile_writer import default_profile_root, profile_writer
+    from apps.backend.app.storage.recovery import maintenance_main
     if maintenance_main(sys.argv[1:]):
         return
-    if root := os.getenv("NEUROASIST_APP_DATA_DIR"):
-        recover_interrupted_restore(Path(root))
+    # Recovery, graph construction and the server share one uninterrupted lease.
+    with profile_writer(default_profile_root()):
+        run_desktop_core()
+
+
+def run_desktop_core() -> None:
+    from apps.backend.app.storage.profile_writer import default_profile_root
+    from apps.backend.app.storage.recovery import recover_interrupted_restore
+    recover_interrupted_restore(default_profile_root())
     configure_safe_mode()
     load_runtime_credentials()
     port = int(os.getenv("NEUROASIST_PORT", "8000"))

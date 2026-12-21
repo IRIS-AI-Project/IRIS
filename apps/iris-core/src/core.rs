@@ -1,0 +1,729 @@
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as SyncMutex},
+    time::Instant,
+};
+
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use tokio::{
+    sync::{Mutex, Semaphore, broadcast, oneshot},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    VERSION, backup,
+    config::{Config, Credentials},
+    event::Events,
+    ipc,
+    provider::{Provider, ProviderError},
+    storage::{Message, Storage, Turn},
+};
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Copy)]
+pub enum ErrorKind {
+    Invalid,
+    UnsupportedValue,
+    Conflict,
+    Busy,
+    Unavailable,
+    Internal,
+    Provider,
+    UnsupportedFeature,
+}
+
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub kind: ErrorKind,
+    pub detail: &'static str,
+}
+
+impl Error {
+    pub const fn new(kind: ErrorKind, detail: &'static str) -> Self {
+        Self { kind, detail }
+    }
+
+    pub const fn unavailable(detail: &'static str) -> Self {
+        Self::new(ErrorKind::Unavailable, detail)
+    }
+
+    pub const fn conflict(detail: &'static str) -> Self {
+        Self::new(ErrorKind::Conflict, detail)
+    }
+
+    pub const fn invalid(detail: &'static str) -> Self {
+        Self::new(ErrorKind::Invalid, detail)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::new(ErrorKind::Internal, "Could not access conversation storage")
+    }
+}
+
+impl From<ProviderError> for Error {
+    fn from(error: ProviderError) -> Self {
+        Self::new(error.kind, error.message)
+    }
+}
+
+fn default_session() -> String {
+    "default".to_owned()
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Chat {
+    #[serde(default = "default_session")]
+    pub session_id: String,
+    pub message: String,
+    pub client_message_id: Option<String>,
+}
+
+impl Chat {
+    fn validate(&self) -> Result<()> {
+        if self.message.trim().is_empty() || self.message.chars().count() > 8000 {
+            return Err(Error::invalid(
+                "Message must contain between 1 and 8000 characters",
+            ));
+        }
+        if self.session_id.is_empty() || self.session_id.chars().count() > 128 {
+            return Err(Error::invalid("Invalid session_id"));
+        }
+        if self
+            .client_message_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.chars().count() > 200)
+        {
+            return Err(Error::invalid("Invalid client_message_id"));
+        }
+        Ok(())
+    }
+}
+
+pub struct Core {
+    pub config: Config,
+    store: Storage,
+    provider: Provider,
+    key_configured: bool,
+    shutdown: CancellationToken,
+    submissions: Arc<Semaphore>,
+    active: Mutex<Option<ActiveTurn>>,
+    live: broadcast::Sender<Value>,
+    live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
+    events: Events,
+    start_time: Instant,
+    generation: String,
+}
+
+struct ActiveTurn {
+    turn: Turn,
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl ActiveTurn {
+    fn matches(&self, session: &str, utterance: Option<&str>) -> bool {
+        self.turn.user.session_id.as_deref() == Some(session)
+            && utterance.is_none_or(|id| self.turn.assistant.utterance_id.as_deref() == Some(id))
+    }
+}
+
+pub(crate) struct LiveSubscription {
+    pub rx: broadcast::Receiver<Value>,
+    clients: Arc<SyncMutex<HashMap<String, usize>>>,
+    session: String,
+}
+
+impl Drop for LiveSubscription {
+    fn drop(&mut self) {
+        let mut clients = self.clients.lock().unwrap();
+        if let Some(count) = clients.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                clients.remove(&self.session);
+            }
+        }
+    }
+}
+
+enum Submission {
+    Accepted(Value),
+    Pending(oneshot::Receiver<Result<Value>>),
+}
+
+impl Core {
+    pub fn open(config: Config, mut credentials: Credentials) -> anyhow::Result<Arc<Self>> {
+        let store = Storage::open(&config, &credentials)?;
+        let key = credentials.deepseek_api_key.take();
+        let key_configured = key.is_some();
+        let provider = Provider::new(
+            &config.provider_url,
+            config.model.clone(),
+            key,
+            config.provider_limits,
+        )?;
+        let core = Arc::new(Self {
+            config,
+            store,
+            provider,
+            key_configured,
+            shutdown: CancellationToken::new(),
+            submissions: Arc::new(Semaphore::new(16)),
+            active: Mutex::new(None),
+            live: broadcast::channel(128).0,
+            live_clients: Arc::new(SyncMutex::new(HashMap::new())),
+            events: Events::new(),
+            start_time: Instant::now(),
+            generation: crate::id(),
+        });
+        core.events.publish(
+            "backend.status",
+            "info",
+            "Backend startup complete",
+            json!({"version": VERSION}),
+        );
+        Ok(core)
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    pub async fn close(&self) -> anyhow::Result<()> {
+        self.shutdown.cancel();
+        self.submissions.close();
+        let generation = Self::end_active(&mut *self.active.lock().await).await;
+        self.store.close().await?;
+        generation?;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self) -> ipc::Snapshot {
+        ipc::Snapshot {
+            protocol_version: ipc::VERSION,
+            core_generation: self.generation.clone(),
+            text_ready: !self.shutdown.is_cancelled(),
+            active_turn: self
+                .active
+                .lock()
+                .await
+                .as_ref()
+                .filter(|active| !active.task.is_finished())
+                .map(|active| identifiers(&active.turn)),
+        }
+    }
+
+    pub async fn dispatch(&self, command: ipc::Command) -> Result<Value> {
+        match command {
+            ipc::Command::Snapshot => Ok(json!(self.snapshot().await)),
+            ipc::Command::CancelText {
+                session_id,
+                utterance_id,
+            } => {
+                let interrupted = self.cancel(&session_id, utterance_id.as_deref()).await?;
+                Ok(json!({"cancelled": interrupted}))
+            }
+        }
+    }
+
+    pub async fn status(&self) -> Value {
+        let result = self
+            .store
+            .call(|profile| {
+                profile.db.query_row("SELECT 1", [], |_| Ok(()))?;
+                Ok(())
+            })
+            .await;
+        json!({
+            "app_name": self.config.app_name, "version": VERSION, "backend": "ok",
+            "llm_provider": "deepseek", "llm_model": self.config.model,
+            "api_key_configured": self.key_configured,
+            "database": if result.is_ok() { "ok" } else { "error" }
+        })
+    }
+
+    pub async fn readiness(&self, include_models: bool) -> Result<Value> {
+        let settings = self.settings().await?;
+        let mut output = json!({
+            "phase":"text_ready", "text_chat":"ready", "stt":"disabled", "tts":"disabled", "vad":"disabled",
+            "live_ready":false, "game_mode_voice_paused":false,"tts_paused":false,"game_mode_profile":null,
+            "game_mode_transitioning":false,"errors":[],"api_key_configured":self.key_configured,
+            "fast_startup_enabled":settings["fast_startup_enabled"],
+            "voice_preparation":{"phase":"disabled", "mode":settings["voice_preparation_mode"], "current":null, "completed":0, "total":0, "suspended":false, "error":null},
+        });
+        if include_models {
+            output["models"] = json!([]);
+        }
+        Ok(output)
+    }
+
+    pub async fn settings(&self) -> Result<Value> {
+        self.store
+            .call(|profile| Ok(profile.settings.public()))
+            .await
+    }
+
+    pub async fn patch_settings(&self, patch: Map<String, Value>) -> Result<Value> {
+        let settings = self
+            .store
+            .call(|profile| {
+                profile
+                    .settings
+                    .patch(patch)
+                    .map_err(|(kind, detail)| Error::new(kind, detail))
+            })
+            .await?;
+        self.events.publish("backend.status", "info", "Runtime settings updated", json!({
+            "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
+            "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
+        }));
+        Ok(settings)
+    }
+
+    pub async fn active_session(&self) -> Result<Option<String>> {
+        self.store.call(|profile| profile.active_session()).await
+    }
+
+    pub async fn check_session(&self, session: &str) -> Result<()> {
+        if self
+            .active_session()
+            .await?
+            .is_some_and(|active| active != session)
+        {
+            return Err(Error::conflict("Session is no longer active"));
+        }
+        Ok(())
+    }
+
+    pub async fn session(&self, reset: Option<String>) -> Result<Value> {
+        let mut active = self.active.lock().await;
+        if reset.is_some() {
+            Self::end_active(&mut active).await?;
+        }
+        let resetting = reset.is_some();
+        let response = self
+            .store
+            .call(move |profile| profile.open_session(reset.as_deref()))
+            .await?;
+        if resetting {
+            self.events.publish(
+                "conversation.session_reset",
+                "info",
+                "Conversation session reset",
+                response.clone(),
+            );
+        }
+        Ok(response)
+    }
+
+    pub async fn timeline(&self) -> Result<Value> {
+        self.store.call(|profile| profile.timeline()).await
+    }
+
+    pub async fn messages(
+        &self,
+        limit: u32,
+        offset: u64,
+        session: Option<String>,
+        episode: Option<String>,
+    ) -> Result<Value> {
+        self.store
+            .call(move |profile| profile.messages(limit, offset, session, episode))
+            .await
+    }
+
+    pub async fn search(&self, query: String, limit: u32) -> Result<Value> {
+        self.store
+            .call(move |profile| profile.search(&query, limit))
+            .await
+    }
+
+    pub async fn create_backup(&self) -> Result<Value> {
+        self.store.call(backup::create).await
+    }
+
+    pub async fn list_backups(&self) -> Result<Value> {
+        self.store.call(|profile| backup::list(&profile.root)).await
+    }
+
+    pub fn recent_events(&self, limit: usize) -> Value {
+        json!({"events":self.events.recent(limit)})
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Value> {
+        let receiver = self.events.subscribe();
+        self.events.publish(
+            "backend.status",
+            "info",
+            "WebSocket client connected",
+            json!({}),
+        );
+        receiver
+    }
+
+    pub(crate) fn subscribe_live(&self, session: String) -> Result<LiveSubscription> {
+        let mut clients = self.live_clients.lock().unwrap();
+        let count = clients.entry(session.clone()).or_default();
+        if *count >= 8 {
+            return Err(Error::new(
+                ErrorKind::Busy,
+                "Too many text stream connections",
+            ));
+        }
+        *count += 1;
+        Ok(LiveSubscription {
+            rx: self.live.subscribe(),
+            clients: self.live_clients.clone(),
+            session,
+        })
+    }
+
+    pub async fn chat(self: &Arc<Self>, request: Chat, live: bool) -> Result<Value> {
+        request.validate()?;
+        let permit = self
+            .submissions
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::new(ErrorKind::Busy, "Too many text requests"))?;
+        let core = self.clone();
+        // An HTTP disconnect cannot leave a durable accepted turn without its generation task.
+        let submission = tokio::spawn(async move {
+            let _permit = permit;
+            core.admit(request, live).await
+        })
+        .await
+        .map_err(|_| Error::unavailable("Could not start text request"))??;
+        match submission {
+            Submission::Accepted(response) => Ok(response),
+            Submission::Pending(receiver) => receiver
+                .await
+                .map_err(|_| Error::unavailable("Text generation stopped"))?,
+        }
+    }
+
+    async fn admit(self: &Arc<Self>, request: Chat, live: bool) -> Result<Submission> {
+        let mut active = self.active.lock().await;
+        if self.shutdown.is_cancelled() {
+            return Err(Error::unavailable("Core is stopping"));
+        }
+        if live
+            && !self
+                .live_clients
+                .lock()
+                .unwrap()
+                .contains_key(&request.session_id)
+        {
+            return Err(Error::conflict(
+                "Voice WebSocket must be connected before live request",
+            ));
+        }
+        let request_copy = request.clone();
+        let previous = self
+            .store
+            .call(move |profile| profile.prior_turn(&request_copy))
+            .await?;
+        if !live {
+            self.events.publish("chat.started", "info", "Chat request started",
+                json!({"session_id":request.session_id,"message_length":request.message.chars().count()}));
+        }
+        if let Some(previous) = previous {
+            self.events.publish(
+                "turn.deduplicated",
+                "info",
+                "turn.deduplicated",
+                user_event(&previous),
+            );
+            return if live {
+                Ok(Submission::Accepted(live_response(&previous)))
+            } else if previous.assistant.status == "streaming" {
+                Err(Error::conflict("This message is already being processed"))
+            } else {
+                Ok(Submission::Accepted(batch_response(
+                    &previous,
+                    &previous.assistant,
+                    true,
+                )))
+            };
+        }
+        Self::end_active(&mut active).await?;
+        let request_copy = request.clone();
+        let turn = self
+            .store
+            .call(move |profile| profile.begin(&request_copy, live))
+            .await?;
+        if let Some((episode, reason)) = &turn.episode_closed {
+            self.events.publish("episode.closed","info","Conversation episode closed",
+                json!({"timeline_id":"primary-timeline","episode_id":episode,"boundary_reason":reason}));
+        }
+        if turn.episode_started {
+            self.events.publish("episode.started","info","Conversation episode started",
+                json!({"timeline_id":"primary-timeline","episode_id":turn.user.episode_id,"boundary_reason":null}));
+        }
+        self.events
+            .publish("turn.accepted", "info", "turn.accepted", user_event(&turn));
+        if live {
+            self.events.publish("chat.live_started", "info", "Live text response started", json!({
+                "session_id":request.session_id,"utterance_id":turn.assistant.utterance_id,
+                "voice_request_id":turn.assistant.metadata["voice_request_id"],"message_length":request.message.chars().count()
+            }));
+        }
+        let cancel = self.shutdown.child_token();
+        let (sender, receiver) = oneshot::channel();
+        let run = self.clone();
+        let task_turn = turn.clone();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let result = run.generate(&task_turn, live, task_cancel).await;
+            let _ = sender.send(result);
+        });
+        let response = if live {
+            Submission::Accepted(live_response(&turn))
+        } else {
+            Submission::Pending(receiver)
+        };
+        *active = Some(ActiveTurn { turn, cancel, task });
+        Ok(response)
+    }
+
+    async fn end_active(active: &mut Option<ActiveTurn>) -> Result<()> {
+        if let Some(turn) = active.as_mut() {
+            turn.cancel.cancel();
+            let result = (&mut turn.task).await;
+            *active = None;
+            result.map_err(|_| {
+                Error::new(ErrorKind::Internal, "Text generation stopped unexpectedly")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub async fn cancel(&self, session: &str, utterance: Option<&str>) -> Result<bool> {
+        let mut active = self.active.lock().await;
+        self.check_session(session).await?;
+        if active
+            .as_ref()
+            .is_some_and(|turn| !turn.task.is_finished() && turn.matches(session, utterance))
+        {
+            Self::end_active(&mut active).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn live_disconnected(&self, session: &str) {
+        let mut active = self.active.lock().await;
+        if active.as_ref().is_some_and(|active| {
+            active.turn.assistant.utterance_id.is_some() && active.matches(session, None)
+        }) && !self.live_clients.lock().unwrap().contains_key(session)
+        {
+            let _ = Self::end_active(&mut active).await;
+        }
+    }
+
+    fn emit_live(&self, turn: &Turn, kind: &str, mut payload: Value) {
+        let frame = payload.as_object_mut().unwrap();
+        frame.insert("type".to_owned(), json!(kind));
+        frame.insert("version".to_owned(), json!(1));
+        frame.insert("session_id".to_owned(), json!(turn.user.session_id));
+        frame.insert(
+            "utterance_id".to_owned(),
+            json!(turn.assistant.utterance_id),
+        );
+        frame.insert("generation".to_owned(), json!(turn.user.generation));
+        frame.insert(
+            "timestamp_ms".to_owned(),
+            json!(self.start_time.elapsed().as_millis() as u64),
+        );
+        let _ = self.live.send(payload);
+    }
+
+    async fn generate(&self, turn: &Turn, live: bool, cancel: CancellationToken) -> Result<Value> {
+        if live {
+            self.emit_live(
+                turn,
+                "voice.utterance.started",
+                json!({"audio_enabled":false}),
+            );
+        }
+        let context_turn = turn.clone();
+        let max_history = self.config.history_limit;
+        let budget = self.config.history_chars;
+        let mut prefix = String::new();
+        let mut metadata_sent = false;
+        let context = self
+            .store
+            .call(move |profile| profile.context(&context_turn, max_history, budget))
+            .await;
+        let result = match context {
+            Ok(messages) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                result = self.provider.generate(messages, live, |delta, metadata| {
+                    if live {
+                        if !metadata_sent {
+                            self.emit_live(turn, "voice.metadata", metadata.clone());
+                            metadata_sent = true;
+                        }
+                        prefix.push_str(delta);
+                        self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
+                    }
+                }) => Some(result.map_err(Error::from)),
+            },
+            Err(error) => Some(Err(error)),
+        };
+
+        // Once the provider returns, persisting a terminal outcome is indivisible from
+        // publishing it. A later turn waits for this transaction before it is admitted.
+        let (status, content, usage, companion, error) = match result {
+            _ if cancel.is_cancelled() => {
+                ("interrupted", prefix.trim().to_owned(), None, None, None)
+            }
+            Some(Ok(mut reply)) => {
+                if let Some(usage) = reply.usage.as_mut().and_then(Value::as_object_mut) {
+                    usage.insert("model".into(), json!(self.config.model));
+                }
+                (
+                    "completed",
+                    reply.text.trim().to_owned(),
+                    reply.usage,
+                    Some(reply.companion),
+                    None,
+                )
+            }
+            Some(Err(error)) => ("failed", String::new(), None, None, Some(error)),
+            None => ("interrupted", prefix.trim().to_owned(), None, None, None),
+        };
+        let persisted_turn = turn.clone();
+        let assistant = self
+            .store
+            .call(move |profile| {
+                profile.finish(
+                    &persisted_turn,
+                    status,
+                    &content,
+                    usage.as_ref(),
+                    companion.as_ref(),
+                )
+            })
+            .await;
+        let assistant = match assistant {
+            Ok(assistant) => assistant,
+            Err(error) => {
+                if live {
+                    self.emit_live(
+                        turn,
+                        "voice.error",
+                        json!({"code":"internal_error","message":error.detail}),
+                    );
+                }
+                return Err(error);
+            }
+        };
+        if let Some(error) = error {
+            let details = json!({"session_id":turn.user.session_id, "message_length": turn.user.content.chars().count(),
+                "error_type":"LLMProviderError"});
+            self.events.publish(
+                "llm.error",
+                "error",
+                "LLM provider failed during chat request",
+                details.clone(),
+            );
+            self.events
+                .publish("chat.failed", "error", "Chat request failed", details);
+            if live {
+                self.emit_live(
+                    turn,
+                    "voice.error",
+                    json!({"code":"llm_error","message":error.detail}),
+                );
+            }
+            return Err(error);
+        }
+        match assistant.status.as_str() {
+            "interrupted" => {
+                self.events.publish(
+                    "assistant.interrupted",
+                    "info",
+                    "assistant.interrupted",
+                    identifiers(turn),
+                );
+                if live {
+                    self.emit_live(turn, "voice.utterance.cancelled", json!({}));
+                }
+            }
+            "completed" if live => {
+                self.emit_live(
+                    turn,
+                    "voice.text.completed",
+                    json!({"reply":assistant.content,
+                    "memory_updates":[],"usage":assistant.metadata["tokens"]}),
+                );
+                self.emit_live(turn, "voice.utterance.finished", json!({}));
+            }
+            "completed" => {
+                self.events.publish("chat.completed","info","Chat request completed",json!({
+                    "session_id":turn.user.session_id,"reply_length":assistant.content.chars().count(),
+                    "emotion":assistant.metadata["companion"]["emotion"],"intent":assistant.metadata["companion"]["intent"]
+                }));
+                self.events.publish("character.metadata", "info", "Character metadata resolved",
+                    json!({"session_id":turn.user.session_id,"metadata":assistant.metadata["companion"]}));
+            }
+            _ => {}
+        }
+        Ok(batch_response(turn, &assistant, false))
+    }
+}
+
+fn identifiers(turn: &Turn) -> Value {
+    json!({"session_id":turn.user.session_id, "message_id":turn.assistant.id,
+        "turn_id":turn.user.turn_id, "generation":turn.user.generation})
+}
+
+fn user_event(turn: &Turn) -> Value {
+    json!({"session_id":turn.user.session_id,"message_id":turn.user.id,"turn_id":turn.user.turn_id,
+        "generation":turn.user.generation,"turn_sequence":turn.user.sequence_no})
+}
+
+fn batch_response(turn: &Turn, assistant: &Message, replay: bool) -> Value {
+    let companion = if replay {
+        Value::Null
+    } else {
+        assistant.metadata["companion"].clone()
+    };
+    json!({
+        "reply":assistant.content, "status":assistant.status,
+        "emotion":companion["emotion"].as_str().unwrap_or("neutral"),
+        "intent":companion["intent"].as_str().unwrap_or("casual_chat"),
+        "editor_intent":null,"editor_revision":null,"voice_request_id":null,"reply_audio_url":null,"tts_status":null,
+        "memory_updates":[],"message_id":turn.user.id,"assistant_message_id":assistant.id,"turn_id":turn.user.turn_id,
+        "generation":turn.user.generation,"usage":if replay { Value::Null } else { assistant.metadata["tokens"].clone() }
+    })
+}
+
+fn live_response(turn: &Turn) -> Value {
+    let utterance = turn
+        .assistant
+        .utterance_id
+        .as_deref()
+        .unwrap_or(&turn.assistant.id);
+    json!({
+        "editor_intent":null,"editor_revision":null,"session_id":turn.user.session_id,"utterance_id":utterance,
+        "voice_request_id":turn.assistant.metadata["voice_request_id"].as_str().unwrap_or(utterance),
+        "transcript":turn.user.content,"raw_transcript":null,"corrections":[],
+        "message_id":turn.user.id,"turn_id":turn.user.turn_id,"status":turn.assistant.status,
+        "assistant_message_id":turn.assistant.id,
+        "reply":turn.replay.then_some(&turn.assistant.content),"replayed":turn.replay
+    })
+}

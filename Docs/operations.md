@@ -60,6 +60,47 @@ Credential Manager. Для запросов к пользовательским 
 `--ws websockets-sansio` выбирает тот же WebSocket-движок, что управляемое
 ядро, и исключает старый legacy-путь Uvicorn/websockets.
 
+### Rust Core для текстового режима
+
+Соберите ядро из рабочего дерева миграции и укажите отдельную копию профиля
+со стандартным путём `data/neuroasist.sqlite3` и схемой v22. Остановите
+оба ядра перед копированием. Профиль более ранней версии сначала откройте
+в Python Core этой ветки, чтобы применить существующие миграции на копии.
+
+```powershell
+cargo build --release --locked --manifest-path apps/iris-core/Cargo.toml
+$env:NEUROASIST_APP_DATA_DIR = 'D:\IrisQA\profile-copy'
+.\.venv\Scripts\python.exe -m apps.backend.desktop_entry --maintenance-snapshot
+$env:NEUROASIST_RUST_CORE_EXECUTABLE = (Resolve-Path 'apps/iris-core/target/release/iris-core.exe').Path
+npm --prefix apps/desktop run dev
+```
+
+Команда снимка выводит имя ZIP для отката. Оболочка использует прежний
+канал Credential Manager → stdin и прежний токен доступа на loopback.
+Rust читает несекретные переопределения провайдера и лимитов из окружения
+запуска. Для пробы с отдельным провайдером задайте `DEEPSEEK_BASE_URL` и
+`DEEPSEEK_MODEL` в PowerShell. Настройки профиля читаются из `settings.json`.
+Для переключения обратно завершите Iris, удалите переменную
+`NEUROASIST_RUST_CORE_EXECUTABLE` из окружения и запустите оболочку с тем
+же каталогом копии. Python читает новые текстовые записи напрямую.
+
+Python этой ветки, Rust и остановленное обслуживание удерживают
+`.core-writer.sqlite3` до завершения работы. Rust также удерживает
+SQLite базы монопольно. Ранее выпущенный Python-бинарник использует
+другой механизм запуска, поэтому открывайте Rust на отдельной копии и
+завершайте прежнюю версию перед переносом данных между ядрами.
+
+Если требуется отменить изменения после снимка, остановите ядро и
+выполните `python -m apps.backend.desktop_entry --maintenance-restore <имя ZIP>`
+для той же копии профиля, подставив интерпретатор из `.venv`. Штатное
+восстановление создаёт снимок прежних файлов и сбрасывает привязки
+аудиоустройств и Coding-проекта. Незавершённое восстановление требуется
+закончить через Python до запуска Rust.
+
+Воспроизводимая проверка на копии исторической фикстуры и локальном
+провайдере запускается командой
+`..venvScriptspython.exe scripts/check_iris_rust_core.py --rust-binary apps/iris-core/target/release/iris-core.exe`.
+
 ## Где находятся данные
 
 При управляемом запуске Tauri задаёт `%LOCALAPPDATA%\NeuroAsist`:
