@@ -114,7 +114,8 @@ impl Chat {
 
 pub struct Core {
     pub config: Config,
-    store: Storage,
+    pub(crate) store: Storage,
+    pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
     key_configured: bool,
     shutdown: CancellationToken,
@@ -122,7 +123,8 @@ pub struct Core {
     active: Mutex<Option<ActiveTurn>>,
     live: broadcast::Sender<Value>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
-    events: Events,
+    pub(crate) events: Events,
+    pub(crate) reminder_wake: tokio::sync::Notify,
     start_time: Instant,
     generation: String,
 }
@@ -177,6 +179,7 @@ impl Core {
         let core = Arc::new(Self {
             config,
             store,
+            documents: Default::default(),
             provider,
             key_configured,
             shutdown: CancellationToken::new(),
@@ -185,6 +188,7 @@ impl Core {
             live: broadcast::channel(128).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
             events: Events::new(),
+            reminder_wake: Default::default(),
             start_time: Instant::now(),
             generation: crate::id(),
         });
@@ -194,6 +198,7 @@ impl Core {
             "Backend startup complete",
             json!({"version": VERSION}),
         );
+        tokio::spawn(crate::reminders::schedule(core.clone()));
         Ok(core)
     }
 
@@ -289,6 +294,7 @@ impl Core {
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
             "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
         }));
+        self.reminder_wake.notify_one();
         Ok(settings)
     }
 
@@ -562,9 +568,13 @@ impl Core {
         let budget = self.config.history_chars;
         let mut prefix = String::new();
         let mut metadata_sent = false;
+        let document = self.documents.lock().unwrap().current_context(
+            turn.user.session_id.as_deref().unwrap_or_default(),
+            &turn.user.content,
+        );
         let context = self
             .store
-            .call(move |profile| profile.context(&context_turn, max_history, budget))
+            .call(move |profile| profile.context(&context_turn, max_history, budget, document))
             .await;
         let result = match context {
             Ok(messages) => tokio::select! {

@@ -1,10 +1,14 @@
 mod backup;
 pub mod config;
 pub mod core;
+mod document_http;
+mod documents;
 mod event;
 pub mod http;
 pub mod ipc;
 mod provider;
+mod reminder_http;
+mod reminders;
 mod storage;
 
 use chrono::{SecondsFormat, Utc};

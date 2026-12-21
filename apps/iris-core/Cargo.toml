@@ -5,10 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
+blake2b_simd = "1"
 anyhow = "1"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws","multipart"] }
 chrono = { version = "0.4", default-features = false, features = ["now", "std"] }
+encoding_rs = "0.8"
 futures-util = "0.3"
+lopdf = "0.34"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
@@ -19,5 +22,5 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "net", "time"] }
 tokio-util = "0.7"
 tower-http = { version = "0.6", features = ["cors"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4","v5"] }
 zip = { version = "2.6", default-features = false, features = ["deflate"] }

@@ -409,7 +409,19 @@ impl Profile {
         Ok(message)
     }
 
-    pub fn context(&self, turn: &Turn, max: u32, mut budget: usize) -> Result<Vec<Value>> {
+    pub fn context(
+        &self,
+        turn: &Turn,
+        max: u32,
+        mut budget: usize,
+        document: Option<(String, Value)>,
+    ) -> Result<Vec<Value>> {
+        let mut extra = Vec::new();
+        if let Some((text, _)) = document {
+            let text: String = text.chars().take(budget).collect();
+            budget -= text.chars().count();
+            extra.push(json!({"role":"user","content":text}));
+        }
         let mut statement = self.db.prepare(
             "SELECT role,COALESCE(NULLIF(corrected_content,''),content) FROM conversation_messages
              WHERE timeline_id=?1 AND session_id=?2 AND sequence_no<?3 AND status='completed'
@@ -430,6 +442,7 @@ impl Profile {
             messages.push(json!({"role": role, "content": content}));
         }
         messages.reverse();
+        messages.extend(extra);
         messages.push(json!({"role": "user", "content": turn.user.content}));
         Ok(messages)
     }

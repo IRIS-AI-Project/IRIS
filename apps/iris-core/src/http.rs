@@ -66,6 +66,8 @@ impl IntoResponse for HttpError {
 pub fn router(core: Arc<Core>) -> Router {
     let rest = Router::new()
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .merge(crate::document_http::routes())
+        .merge(crate::reminder_http::routes())
         .route("/status", get(status))
         .route("/readiness", get(readiness))
         .route("/settings/public", get(settings))
@@ -90,7 +92,13 @@ pub fn router(core: Arc<Core>) -> Router {
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::predicate(|origin, _| allowed_origin(origin)))
-                .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
                 .allow_headers([
                     axum::http::header::CONTENT_TYPE,
                     axum::http::HeaderName::from_static("x-neuroasist-token"),
