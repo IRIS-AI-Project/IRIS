@@ -88,7 +88,8 @@ Rust принимает авторизованные `/health`, `/status`, `/rea
 | Напоминания | GET и POST `/reminders`, PATCH `/reminders/{id}`, POST `/reminders/{id}/ack`. Подтверждение относится к конкретному `delivery_token`. |
 | Вложения | POST `/documents` с multipart-полями `session_id`, `upload_id`, `file`. GET `/documents/current`, GET `/documents/{id}/sources/{source_id}`, DELETE `/documents/{id}` с параметром `session_id`. Локально TXT, MD, PDF с текстовым слоем. Остальные поддерживаемые форматы через Files. Поле multipart `processing` принимает `local` или `cloud`. |
 | Навыки | GET `/skills`, PATCH `/skills/reminders` и `/skills/text-editor`, PUT и DELETE `/skills/text-editor/presence/{id}`, POST `/skills/text-editor/edit` с согласием и ревизией. |
-| Coding Agent | При включённом плагине GET `/coding/tasks`, GET `/coding/tasks/{id}` и POST `/coding/tasks/{id}/cancel`. Создание, исполнение и применение патча недоступны. |
+| Поиск и погода | GET `/environment/status`, PATCH `/skills/external-web-search` с provider off, free или tavily. |
+| Coding Agent | PATCH `/skills/plugins/coding-agent`, GET `/coding/status`, POST `/coding/projects`, GET и POST `/coding/tasks`, GET `/coding/tasks/{id}`, POST `instructions`, `cancel`, `retry` и `apply` относительно задания. Изменения требуют успешной команды в песочнице и отдельного подтверждения через apply. |
 
 Возможности вызова навыков ограничены. Границы переноса и проверенные сценарии
 описаны в [передаче по миграции](iris-rust-migration.md). Голос, аватары и
