@@ -45,7 +45,7 @@ pub(crate) struct Message {
     role: String,
     pub content: String,
     original_content: String,
-    corrected_content: Option<String>,
+    pub corrected_content: Option<String>,
     client_message_id: Option<String>,
     pub utterance_id: Option<String>,
     pub generation: Option<i64>,
@@ -411,6 +411,12 @@ impl Profile {
         if turn.assistant.metadata.get("document_context").is_some() {
             tx.execute("UPDATE conversation_messages SET metadata_json=json_set(metadata_json,'$.memory_excluded',1) WHERE id=?",[&turn.user.id])?;
         }
+        if status == "completed"
+            && turn.user.metadata["memory_excluded"] != true
+            && turn.assistant.metadata.get("document_context").is_none()
+        {
+            crate::extraction::enqueue(&tx, turn, &at)?;
+        }
         let message = get_message(&tx, &turn.assistant.id)?;
         tx.commit()?;
         Ok(message)
@@ -637,7 +643,7 @@ pub(crate) fn check_db(db: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn get_message(db: &Connection, id: &str) -> rusqlite::Result<Message> {
+pub(crate) fn get_message(db: &Connection, id: &str) -> rusqlite::Result<Message> {
     db.query_row(
         "SELECT * FROM conversation_messages WHERE id=?1",
         [id],

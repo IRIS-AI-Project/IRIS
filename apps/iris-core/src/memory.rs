@@ -202,74 +202,104 @@ impl Profile {
         if !self.enabled() {
             return Ok(());
         }
-        let source = turn.user.content.to_lowercase();
-        if [
-            "пароль",
-            "секрет",
-            "токен",
-            "ключ api",
-            "password",
-            "secret",
-            "api key",
-            "sk-",
-            "не запоминай",
-            "не сохраняй",
-            "@",
-        ]
-        .iter()
-        .any(|w| source.contains(w))
-        {
-            return Ok(());
-        }
         let tx = self.db.unchecked_transaction()?;
-        for v in candidates.as_array().into_iter().flatten().take(3) {
-            let text = v["value_text"].as_str().unwrap_or_default().trim();
-            let pred = v["predicate"].as_str().unwrap_or_default().trim();
-            let kind = v["kind"].as_str().unwrap_or_default();
-            let confidence = v["confidence"].as_f64().unwrap_or_default();
-            let importance = v["importance"].as_f64().unwrap_or_default();
-            if !matches!(kind, "identity" | "goal" | "preference" | "skill")
-                || v["subject"] != "user"
-                || v["sensitivity"] != "normal"
-                || !(0.85..=1.).contains(&confidence)
-                || !(0.6..=1.).contains(&importance)
-                || !(2..=400).contains(&text.chars().count())
-                || !source.contains(&text.to_lowercase())
-                || pred.is_empty()
-                || pred.len() > 120
-                || text.chars().filter(char::is_ascii_digit).count() > 5
-            {
-                continue;
-            }
-            if tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?)",
-                [&turn.user.id],
-                |r| r.get::<_, bool>(0),
-            )? {
-                continue;
-            }
-            let prior=tx.query_row("SELECT id,value_text FROM memory_items WHERE relationship_id='primary' AND subject='user' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active' ORDER BY value_text=?2 DESC,updated_at DESC LIMIT 1",params![pred,text],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-            if let Some((existing, value)) = prior {
-                if value == text {
-                    let added=tx.execute("INSERT OR IGNORE INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) SELECT ?1,'fact',?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM memory_evidence WHERE entity_type='fact' AND entity_id=?2 AND message_id=?3)",params![id(),existing,turn.user.id,turn.user.episode_id,now()])?;
-                    if added > 0 {
-                        tx.execute("UPDATE memory_items SET source_message_ids_json=json_insert(source_message_ids_json,'$[#]',?1) WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(source_message_ids_json) WHERE value=?1)",params![turn.user.id,existing])?;
-                    }
-                } else {
-                    tx.execute("INSERT INTO memory_conflicts(id,relationship_id,existing_entity_type,existing_entity_id,proposed_entity_type,proposed_entity_id,reason,status,created_at) SELECT ?1,'primary','fact',?2,'message',?3,'single_slot_conflict','open',?4 WHERE NOT EXISTS(SELECT 1 FROM memory_conflicts WHERE existing_entity_id=?2 AND proposed_entity_id=?3)",params![id(),existing,turn.user.id,now()])?;
-                }
-                continue;
-            }
-            let key = id();
-            let at = now();
-            let canonical = format!("user {pred} {text}");
-            tx.execute("INSERT INTO memory_items(id,relationship_id,scope,kind,subject,predicate,value_text,canonical_text,search_text,importance,confidence,source_episode_id,source_message_ids_json,extractor_version,created_at,updated_at) VALUES(?1,'primary','user_profile',?2,'user',?3,?4,?5,?5,?6,?7,?8,?9,'character-v3',?10,?10)",params![key,kind,pred,text,canonical,importance,confidence,turn.user.episode_id,json!([turn.user.id]).to_string(),at])?;
-            tx.execute("INSERT INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) VALUES(?,'fact',?,?,?,?)",params![id(),key,turn.user.id,turn.user.episode_id,at])?;
-            audit(&tx, &key, "autonomous_accepted", "assistant", None)?;
-        }
+        consolidate(&tx, &turn.user, candidates)?;
         tx.commit()?;
         Ok(())
     }
+}
+pub fn consolidate(
+    tx: &Connection,
+    user: &crate::storage::Message,
+    candidates: &Value,
+) -> Result<()> {
+    let source = user.content.to_lowercase();
+    if [
+        "пароль",
+        "секрет",
+        "токен",
+        "ключ api",
+        "password",
+        "secret",
+        "api key",
+        "sk-",
+        "не запоминай",
+        "не сохраняй",
+        "@",
+    ]
+    .iter()
+    .any(|w| source.contains(w))
+    {
+        return Ok(());
+    }
+
+    for v in candidates.as_array().into_iter().flatten().take(3) {
+        let text = v["value_text"].as_str().unwrap_or_default().trim();
+        let pred = v["predicate"].as_str().unwrap_or_default().trim();
+        let kind = v["kind"].as_str().unwrap_or_default();
+        let confidence = v["confidence"].as_f64().unwrap_or_default();
+        let importance = v["importance"].as_f64().unwrap_or_default();
+        if !matches!(kind, "identity" | "goal" | "preference" | "skill")
+            || v["subject"] != "user"
+            || v["sensitivity"] != "normal"
+            || !(0.85..=1.).contains(&confidence)
+            || !(0.6..=1.).contains(&importance)
+            || !(2..=400).contains(&text.chars().count())
+            || !source.contains(&text.to_lowercase())
+            || pred.is_empty()
+            || pred.len() > 120
+            || text.chars().filter(char::is_ascii_digit).count() > 5
+        {
+            continue;
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?)",
+            [&user.id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            continue;
+        }
+        let prior=tx.query_row("SELECT id,value_text FROM memory_items WHERE relationship_id='primary' AND subject='user' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active' ORDER BY value_text=?2 DESC,updated_at DESC LIMIT 1",params![pred,text],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let mut supersedes = None;
+        if let Some((existing, value)) = prior {
+            if value == text {
+                let added=tx.execute("INSERT OR IGNORE INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) SELECT ?1,'fact',?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM memory_evidence WHERE entity_type='fact' AND entity_id=?2 AND message_id=?3)",params![id(),existing,user.id,user.episode_id,now()])?;
+                if added > 0 {
+                    tx.execute("UPDATE memory_items SET source_message_ids_json=json_insert(source_message_ids_json,'$[#]',?1) WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(source_message_ids_json) WHERE value=?1)",params![user.id,existing])?;
+                }
+            } else if v["supersedes_id"].as_str()==Some(existing.as_str()) && ["теперь","больше не","исправ","вместо","переехал","actually","instead"].iter().any(|w|source.contains(w)) && tx.execute("UPDATE memory_items SET status='superseded',valid_to=?1,updated_at=?1 WHERE id=?2 AND user_locked=0 AND cardinality='single' AND sensitivity='normal'",params![now(),existing])?==1{
+ tx.execute("DELETE FROM memory_fts WHERE memory_id=?",[&existing])?;
+ tx.execute("DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?",[&existing])?;
+ supersedes=Some(existing);
+            } else {
+                tx.execute("INSERT INTO memory_conflicts(id,relationship_id,existing_entity_type,existing_entity_id,proposed_entity_type,proposed_entity_id,reason,status,created_at) SELECT ?1,'primary','fact',?2,'message',?3,'single_slot_conflict','open',?4 WHERE NOT EXISTS(SELECT 1 FROM memory_conflicts WHERE existing_entity_id=?2 AND proposed_entity_id=?3)",params![id(),existing,user.id,now()])?;
+            }
+            if supersedes.is_none() {
+                continue;
+            }
+        }
+        let key = id();
+        let at = now();
+        let canonical = format!("user {pred} {text}");
+        tx.execute("INSERT INTO memory_items(id,relationship_id,scope,kind,subject,predicate,value_text,canonical_text,search_text,importance,confidence,source_episode_id,source_message_ids_json,extractor_version,created_at,updated_at) VALUES(?1,'primary','user_profile',?2,'user',?3,?4,?5,?5,?6,?7,?8,?9,'character-v3',?10,?10)",params![key,kind,pred,text,canonical,importance,confidence,user.episode_id,json!([user.id]).to_string(),at])?;
+        tx.execute("INSERT INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) VALUES(?,'fact',?,?,?,?)",params![id(),key,user.id,user.episode_id,at])?;
+        if let Some(previous) = supersedes {
+            tx.execute(
+                "UPDATE memory_items SET superseded_by_id=? WHERE id=?",
+                params![key, previous],
+            )?;
+            tx.execute("UPDATE memory_items SET supersedes_id=?1,cardinality='single',slot_key=(SELECT slot_key FROM memory_items WHERE id=?1) WHERE id=?2",params![previous,key])?;
+            tx.execute("UPDATE memory_conflicts SET status='resolved',resolution='superseded',resolved_at=? WHERE existing_entity_id=? AND status='open'",params![at,previous])?;
+        } else if v["cardinality"] == "single" {
+            tx.execute(
+                "UPDATE memory_items SET cardinality='single' WHERE id=?",
+                [&key],
+            )?;
+        }
+        audit(tx, &key, "autonomous_accepted", "assistant", None)?;
+    }
+
+    Ok(())
 }
 
 pub fn related(

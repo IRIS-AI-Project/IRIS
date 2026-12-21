@@ -10,6 +10,7 @@ mod files;
 pub mod http;
 pub mod ipc;
 mod jobs;
+mod extraction;
 mod memory;
 mod provider;
 mod recall;

@@ -125,6 +125,7 @@ pub struct Core {
     live: broadcast::Sender<Value>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
     pub(crate) events: Events,
+    pub(crate) extraction_wake: tokio::sync::Notify,
     pub(crate) summary_wake: tokio::sync::Notify,
     pub(crate) reminder_wake: tokio::sync::Notify,
     start_time: Instant,
@@ -193,6 +194,7 @@ impl Core {
             live: broadcast::channel(128).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
             events: Events::new(),
+            extraction_wake: Default::default(),
             summary_wake: Default::default(),
             reminder_wake: Default::default(),
             start_time: Instant::now(),
@@ -205,6 +207,9 @@ impl Core {
             json!({"version": VERSION}),
         );
         tokio::spawn(crate::jobs::run(core.clone()));
+        if key_configured {
+            tokio::spawn(crate::extraction::run(core.clone()));
+        }
         tokio::spawn(crate::reminders::schedule(core.clone()));
         Ok(core)
     }
@@ -324,6 +329,7 @@ impl Core {
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
             "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
         }));
+        self.extraction_wake.notify_one();
         self.reminder_wake.notify_one();
         Ok(settings)
     }
@@ -690,6 +696,9 @@ impl Core {
                 )
             })
             .await;
+        if assistant.is_ok() {
+            self.extraction_wake.notify_one();
+        }
         if assistant.is_ok() && !candidates.is_null() {
             let saved = turn.clone();
             if self
