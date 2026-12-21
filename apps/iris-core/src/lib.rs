@@ -6,6 +6,7 @@ mod documents;
 mod event;
 pub mod http;
 pub mod ipc;
+mod jobs;
 mod memory;
 mod provider;
 mod recall;

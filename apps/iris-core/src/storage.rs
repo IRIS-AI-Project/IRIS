@@ -246,6 +246,7 @@ impl Profile {
     }
 
     pub fn begin(&mut self, request: &Chat, live: bool) -> Result<Turn> {
+        let excluded = !self.enabled();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -311,7 +312,7 @@ impl Profile {
                 generation,sequence_no,turn_id,status,input_mode,created_at,completed_at,metadata_json)
              VALUES (?1,?2,?3,?4,'user',?5,?6,?7,?8,?9,?10,'completed','text',?11,?11,?12)",
             params![user, TIMELINE, session, episode, request.message, request.client_message_id, utterance,
-                generation, sequence, turn, at, json!({"legacy_session_id": session}).to_string()])?;
+                generation, sequence, turn, at, json!({"legacy_session_id": session,"memory_excluded":excluded}).to_string()])?;
         let mut metadata = json!({"legacy_session_id": session});
         if let Some(voice_request) = voice_request {
             metadata["voice_request_id"] = json!(voice_request);
@@ -403,6 +404,9 @@ impl Profile {
                     checkpoint(&tx, episode, turn.assistant.sequence_no, &at)?;
                 }
             }
+        }
+        if turn.assistant.metadata.get("document_context").is_some() {
+            tx.execute("UPDATE conversation_messages SET metadata_json=json_set(metadata_json,'$.memory_excluded',1) WHERE id=?",[&turn.user.id])?;
         }
         let message = get_message(&tx, &turn.assistant.id)?;
         tx.commit()?;
@@ -713,7 +717,7 @@ fn close_episode(
         "UPDATE conversation_timelines SET current_episode_id=NULL, updated_at=?1 WHERE id=?2",
         params![at, TIMELINE],
     )?;
-    // The existing Python summary worker can resume this durable job on rollback.
+    // The native and Python workers share this job format on rollback.
     db.execute("INSERT INTO background_jobs(id,type,status,payload_json,available_at,created_at,updated_at)
         VALUES(?1,'episode_summary','pending',?2,?3,?3,?3)", params![id(), json!({"episode_id":episode}).to_string(), at])?;
     Ok(())

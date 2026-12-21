@@ -124,6 +124,7 @@ pub struct Core {
     live: broadcast::Sender<Value>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
     pub(crate) events: Events,
+    pub(crate) summary_wake: tokio::sync::Notify,
     pub(crate) reminder_wake: tokio::sync::Notify,
     start_time: Instant,
     generation: String,
@@ -188,6 +189,7 @@ impl Core {
             live: broadcast::channel(128).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
             events: Events::new(),
+            summary_wake: Default::default(),
             reminder_wake: Default::default(),
             start_time: Instant::now(),
             generation: crate::id(),
@@ -198,6 +200,7 @@ impl Core {
             "Backend startup complete",
             json!({"version": VERSION}),
         );
+        tokio::spawn(crate::jobs::run(core.clone()));
         tokio::spawn(crate::reminders::schedule(core.clone()));
         Ok(core)
     }
@@ -324,6 +327,7 @@ impl Core {
             .call(move |profile| profile.open_session(reset.as_deref()))
             .await?;
         if resetting {
+            self.summary_wake.notify_one();
             self.events.publish(
                 "conversation.session_reset",
                 "info",
@@ -470,6 +474,7 @@ impl Core {
             .call(move |profile| profile.begin(&request_copy, live))
             .await?;
         if let Some((episode, reason)) = &turn.episode_closed {
+            self.summary_wake.notify_one();
             self.events.publish("episode.closed","info","Conversation episode closed",
                 json!({"timeline_id":"primary-timeline","episode_id":episode,"boundary_reason":reason}));
         }
@@ -572,6 +577,7 @@ impl Core {
             turn.user.session_id.as_deref().unwrap_or_default(),
             &turn.user.content,
         );
+        let document_meta = document.as_ref().map(|(_, m)| m.clone());
         let recall_cancel = cancel.clone();
         let mut candidates = Value::Null;
         let context = self
@@ -620,7 +626,10 @@ impl Core {
             Some(Err(error)) => ("failed", String::new(), None, None, Some(error)),
             None => ("interrupted", prefix.trim().to_owned(), None, None, None),
         };
-        let persisted_turn = turn.clone();
+        let mut persisted_turn = turn.clone();
+        if let Some(meta) = document_meta {
+            persisted_turn.assistant.metadata["document_context"] = meta;
+        }
         let assistant = self
             .store
             .call(move |profile| {

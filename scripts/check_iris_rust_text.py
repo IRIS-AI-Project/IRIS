@@ -133,6 +133,16 @@ def run(bench):
                         recall(query)
                     print("after", (i+1)*12, base.resource_sample(process), flush=True)
 
+            previous = api("GET", "/timeline/journal/overview")["latest"]["id"]
+            api("POST", "/conversation/session/reset", json={"boundary_reason": "manual_reset"})
+            for _ in range(60):
+                if any(e["id"] == previous and e["summary_status"] == "summarized"
+                       for e in api("GET", "/timeline/journal")["items"]):
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("Summary worker did not finish")
+
             def reminder(seconds):
                 due = datetime.now(timezone.utc) + timedelta(seconds=seconds)
                 return api("POST", "/reminders", json={"title": "fixture", "due_at": due.isoformat()})
@@ -149,6 +159,8 @@ def run(bench):
         store.init_db()
         assert store.list_memories(query="брусника")[0]["value_text"] == "брусника"
         with closing(sqlite3.connect(db)) as conn:
+            rows = conn.execute("SELECT summary_text FROM episode_summaries WHERE episode_id=?", (previous,)).fetchall()
+            assert len(rows) == 1 and "Какой код?" not in rows[0][0], rows
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
             assert not conn.execute("SELECT 1 FROM conversation_messages WHERE content LIKE '%7722413%'").fetchall()
