@@ -13,7 +13,9 @@ pub fn object(r: &Row<'_>) -> rusqlite::Result<Value> {
     for (i, key) in r.as_ref().column_names().iter().copied().enumerate() {
         let v = match r.get_ref(i)? {
             ValueRef::Null => Value::Null,
-            ValueRef::Integer(n) if key == "user_locked" => json!(n != 0),
+            ValueRef::Integer(n) if matches!(key, "user_locked" | "cancellation_requested") => {
+                json!(n != 0)
+            }
             ValueRef::Integer(n) => json!(n),
             ValueRef::Real(n) => json!(n),
             ValueRef::Text(s) if key.ends_with("_json") => {

@@ -292,6 +292,13 @@ impl Settings {
         })
     }
 
+    pub fn coding_enabled(&self) -> bool {
+        let s = &self.document["settings"];
+        s["skill_plugins"]["coding-agent"]
+            .as_bool()
+            .or_else(|| s["coding_agent_enabled"].as_bool())
+            .unwrap_or(false)
+    }
     pub fn semantic(&self) -> bool {
         self.semantic && self.document["settings"]["semantic_retrieval_enabled"] != false
     }
@@ -408,6 +415,7 @@ fn is_public_preference(name: &str) -> bool {
             name,
             "game_mode"
                 | "reminders_enabled"
+                | "web_search_free_only"
                 | "voice_language"
                 | "voice_microphone_profile"
                 | "voice_tts_voice"

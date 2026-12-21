@@ -181,6 +181,19 @@ class FixtureProvider(BaseHTTPRequestHandler):
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
             }).encode()
+            tools = request.get("tools", [])
+            if tools and tools[0].get("type") == "function":
+                spec = tools[0]["function"]
+                params = {name: field["enum"][0] for name, field in spec["parameters"]["properties"].items()}
+                call = {"id": "test-call", "type": "function",
+                        "function": {"name": spec["name"], "arguments": json.dumps(params)}}
+                body = json.dumps({"choices": [{"message": {"role": "assistant", "content": None,
+                                   "tool_calls": [call]}, "finish_reason": "tool_calls"}]}).encode()
+            if tools and tools[0].get("type") == "deepseek_web_search":
+                body = json.dumps({"choices": [{"message": {"role": "assistant",
+                    "content": "[[avatar emotion=happy gesture=auto intensity=1.0]] Local result.",
+                    "annotations": [{"type": "url_citation", "url_citation": {"url": "https://example.invalid/"}}]},
+                    "finish_reason": "stop"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

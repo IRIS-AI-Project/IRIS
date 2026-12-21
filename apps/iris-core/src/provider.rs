@@ -109,6 +109,7 @@ impl Provider {
         mut messages: Vec<Value>,
         live: bool,
         memory: bool,
+        skills: &crate::skills::Skills<'_>,
         mut on_delta: F,
     ) -> std::result::Result<Reply, ProviderError>
     where
@@ -141,144 +142,183 @@ impl Provider {
         } else {
             body["response_format"] = json!({"type": "json_object"});
         }
-        let mut request = self.client.post(self.endpoint.clone()).json(&body);
-        if let Some(key) = self.key.as_deref().filter(|key| !key.trim().is_empty()) {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().await.map_err(|_| transport_error())?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(ProviderError {
-                kind: ErrorKind::Provider,
-                message: "Модель отклонила запрос",
-            });
-        }
-        let mut stream = response.bytes_stream();
-        if live {
-            let mut parser = SseParser::default();
-            let mut directives = DirectiveFilter::default();
-            let mut text = String::new();
-            let mut usage = None;
-            let mut finished = false;
-            let mut total_bytes = 0;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|_| transport_error())?;
-                total_bytes += chunk.len();
-                if total_bytes > MAX_RESPONSE_BYTES {
-                    return Err(invalid_response());
-                }
-                for event in parser.feed(&chunk)? {
-                    if event == "[DONE]" {
-                        if !finished {
-                            return Err(invalid_response());
-                        }
-                        let tail = directives.finish();
-                        append_visible(&mut text, &tail, &directives.companion(), &mut on_delta)?;
-                        if text.trim().is_empty() {
-                            return Err(invalid_response());
-                        }
-                        return Ok(Reply {
-                            text,
-                            candidates: Value::Null,
-                            companion: directives.companion(),
-                            usage,
-                        });
-                    }
-                    let value: Value =
-                        serde_json::from_str(&event).map_err(|_| invalid_response())?;
-                    if value.get("error").is_some() {
+        skills.register(&mut body, live);
+        let mut invoked = false;
+        loop {
+            let mut request = self.client.post(self.endpoint.clone()).json(&body);
+            if let Some(key) = self.key.as_deref().filter(|key| !key.trim().is_empty()) {
+                request = request.bearer_auth(key);
+            }
+            let response = request.send().await.map_err(|_| transport_error())?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(ProviderError {
+                    kind: ErrorKind::Provider,
+                    message: "Модель отклонила запрос",
+                });
+            }
+            let mut stream = response.bytes_stream();
+            if live {
+                let mut parser = SseParser::default();
+                let mut directives = DirectiveFilter::default();
+                let mut text = String::new();
+                let mut usage = None;
+                let mut finished = false;
+                let mut total_bytes = 0;
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|_| transport_error())?;
+                    total_bytes += chunk.len();
+                    if total_bytes > MAX_RESPONSE_BYTES {
                         return Err(invalid_response());
                     }
-                    if let Some(value) = value.get("usage").filter(|value| !value.is_null()) {
-                        usage = Some(value.clone());
-                    }
-                    if let Some(choice) =
-                        value["choices"].as_array().and_then(|items| items.first())
-                    {
-                        if choice["delta"]
-                            .get("tool_calls")
-                            .is_some_and(|value| !value.is_null())
-                        {
-                            return Err(ProviderError {
-                                kind: ErrorKind::UnsupportedFeature,
-                                message: "Вызовы инструментов пока недоступны",
-                            });
-                        }
-                        if let Some(content) = choice["delta"]["content"].as_str() {
-                            let visible = directives.feed(content);
+                    for event in parser.feed(&chunk)? {
+                        if event == "[DONE]" {
+                            if !finished {
+                                return Err(invalid_response());
+                            }
+                            let tail = directives.finish();
                             append_visible(
                                 &mut text,
-                                &visible,
+                                &tail,
                                 &directives.companion(),
                                 &mut on_delta,
                             )?;
-                        }
-                        if let Some(reason) = choice["finish_reason"].as_str() {
-                            if reason != "stop" {
+                            if text.trim().is_empty() {
                                 return Err(invalid_response());
                             }
-                            finished = true;
+                            return Ok(Reply {
+                                text,
+                                candidates: Value::Null,
+                                companion: directives.companion(),
+                                usage,
+                            });
+                        }
+                        let value: Value =
+                            serde_json::from_str(&event).map_err(|_| invalid_response())?;
+                        if value.get("error").is_some() {
+                            return Err(invalid_response());
+                        }
+                        if let Some(value) = value.get("usage").filter(|value| !value.is_null()) {
+                            usage = Some(value.clone());
+                        }
+                        if let Some(choice) =
+                            value["choices"].as_array().and_then(|items| items.first())
+                        {
+                            if choice["delta"]
+                                .get("tool_calls")
+                                .is_some_and(|value| !value.is_null())
+                            {
+                                return Err(ProviderError {
+                                    kind: ErrorKind::UnsupportedFeature,
+                                    message: "Вызовы инструментов пока недоступны",
+                                });
+                            }
+                            if let Some(content) = choice["delta"]["content"].as_str() {
+                                let visible = directives.feed(content);
+                                append_visible(
+                                    &mut text,
+                                    &visible,
+                                    &directives.companion(),
+                                    &mut on_delta,
+                                )?;
+                            }
+                            if let Some(reason) = choice["finish_reason"].as_str() {
+                                if reason != "stop" {
+                                    return Err(invalid_response());
+                                }
+                                finished = true;
+                            }
                         }
                     }
                 }
-            }
-            Err(invalid_response())
-        } else {
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|_| transport_error())?;
-                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(invalid_response());
+            } else {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|_| transport_error())?;
+                    if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                        return Err(invalid_response());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let value: Value =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
+                let choice = value["choices"]
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .ok_or_else(invalid_response)?;
+                if let Some(calls) = choice["message"]["tool_calls"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                {
+                    if invoked || calls.len() != 1 || choice["finish_reason"] != "tool_calls" {
+                        return Err(invalid_response());
+                    }
+                    let call = &calls[0];
+                    let call_id = call["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.len() <= 128)
+                        .ok_or_else(invalid_response)?;
+                    let result = skills.invoke(call).await.ok_or_else(invalid_response)?;
+                    let history = body["messages"].as_array_mut().unwrap();
+                    history.push(choice["message"].clone());
+                    history.push(
+                        json!({"role":"tool","tool_call_id":call_id,"content":result.to_string()}),
+                    );
+                    let map = body.as_object_mut().unwrap();
+                    map.remove("tool_choice");
+                    map.remove("tools");
+                    body["response_format"] = json!({"type":"json_object"});
+                    invoked = true;
+                    continue;
+                }
+                if choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason != "stop")
+                {
                     return Err(invalid_response());
                 }
-                bytes.extend_from_slice(&chunk);
-            }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
-            let choice = value["choices"]
-                .as_array()
-                .and_then(|items| items.first())
-                .ok_or_else(invalid_response)?;
-            if choice["message"]
-                .get("tool_calls")
-                .is_some_and(|value| !value.is_null())
-            {
-                return Err(ProviderError {
-                    kind: ErrorKind::UnsupportedFeature,
-                    message: "Вызовы инструментов пока недоступны",
+                let content = choice["message"]["content"]
+                    .as_str()
+                    .ok_or_else(invalid_response)?;
+                let turn: Value = match serde_json::from_str(content) {
+                    Ok(v) => v,
+                    Err(_) if skills.web => {
+                        let mut filter = DirectiveFilter::default();
+                        let text = filter.feed(content) + &filter.finish();
+                        let mut v = filter.companion();
+                        v["reply"] = json!(text);
+                        v
+                    }
+                    Err(_) => return Err(invalid_response()),
+                };
+                let reply = turn["reply"]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .ok_or_else(invalid_response)?;
+                if reply.len() > MAX_REPLY_BYTES {
+                    return Err(invalid_response());
+                }
+                let mut companion = json!({
+                    "emotion": turn["affect"]["emotion"].as_str().or_else(|| turn["emotion"].as_str()).unwrap_or("neutral"),
+                    "intent": turn["intent"].as_str().unwrap_or("unknown"),
+                    "gesture": turn["gesture"]["name"].as_str().or_else(|| turn["gesture"].as_str()).unwrap_or("auto"),
+                    "intensity": turn["affect"]["intensity"].as_f64().unwrap_or(1.0),
+                });
+                if skills.web {
+                    companion["web_search"] = crate::skills::sources(&choice["message"]);
+                }
+                return Ok(Reply {
+                    candidates: if memory && !invoked && !skills.web {
+                        turn["memory_candidates"].clone()
+                    } else {
+                        Value::Null
+                    },
+                    text: reply.trim().to_owned(),
+                    companion,
+                    usage: value.get("usage").filter(|value| !value.is_null()).cloned(),
                 });
             }
-            if choice["finish_reason"]
-                .as_str()
-                .is_some_and(|reason| reason != "stop")
-            {
-                return Err(invalid_response());
-            }
-            let content = choice["message"]["content"]
-                .as_str()
-                .ok_or_else(invalid_response)?;
-            let turn: Value = serde_json::from_str(content).map_err(|_| invalid_response())?;
-            let reply = turn["reply"]
-                .as_str()
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(invalid_response)?;
-            if reply.len() > MAX_REPLY_BYTES {
-                return Err(invalid_response());
-            }
-            let companion = json!({
-                "emotion": turn["affect"]["emotion"].as_str().or_else(|| turn["emotion"].as_str()).unwrap_or("neutral"),
-                "intent": turn["intent"].as_str().unwrap_or("unknown"),
-                "gesture": turn["gesture"]["name"].as_str().or_else(|| turn["gesture"].as_str()).unwrap_or("auto"),
-                "intensity": turn["affect"]["intensity"].as_f64().unwrap_or(1.0),
-            });
-            Ok(Reply {
-                candidates: if memory {
-                    turn["memory_candidates"].clone()
-                } else {
-                    Value::Null
-                },
-                text: reply.trim().to_owned(),
-                companion,
-                usage: value.get("usage").filter(|value| !value.is_null()).cloned(),
-            })
         }
     }
 }

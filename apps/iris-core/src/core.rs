@@ -583,24 +583,36 @@ impl Core {
         let context = self
             .store
             .call(move |profile| {
-                profile.context(&context_turn, max_history, budget, document, &recall_cancel)
+                let settings = profile.settings.public();
+                profile
+                    .context(&context_turn, max_history, budget, document, &recall_cancel)
+                    .map(|(messages, memory)| (messages, memory, settings))
             })
             .await;
         let result = match context {
-            Ok((messages, memory)) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                result = self.provider.generate(messages, live,memory, |delta, metadata| {
-                    if live {
-                        if !metadata_sent {
-                            self.emit_live(turn, "voice.metadata", metadata.clone());
-                            metadata_sent = true;
+            Ok((messages, memory, settings)) => {
+                let skills = crate::skills::Skills::new(
+                    self,
+                    turn,
+                    &cancel,
+                    &settings,
+                    document_meta.is_some(),
+                );
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    result = self.provider.generate(messages, live,memory,&skills, |delta, metadata| {
+                        if live {
+                            if !metadata_sent {
+                                self.emit_live(turn, "voice.metadata", metadata.clone());
+                                metadata_sent = true;
+                            }
+                            prefix.push_str(delta);
+                            self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
                         }
-                        prefix.push_str(delta);
-                        self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
-                    }
-                }) => Some(result.map_err(Error::from)),
-            },
+                    }) => Some(result.map_err(Error::from)),
+                }
+            }
             Err(error) => Some(Err(error)),
         };
 

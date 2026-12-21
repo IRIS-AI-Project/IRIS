@@ -366,6 +366,9 @@ impl Profile {
         if status == "completed" {
             metadata["tokens"] = json!(usage);
             metadata["companion"] = json!(companion);
+            if let Some(web) = companion.and_then(|v| v.get("web_search")) {
+                metadata["web_search"] = web.clone();
+            }
             metadata["memory_updates"] = json!([]);
         }
         let changed = tx.execute(

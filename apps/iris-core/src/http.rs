@@ -74,7 +74,10 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/settings/runtime", patch(patch_settings))
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
-        .route("/timeline", get(timeline))
+        .route("/coding/tasks",get(coding_list))
+.route("/coding/tasks/{key}",get(coding_detail))
+.route("/coding/tasks/{key}/cancel",post(coding_cancel))
+.route("/timeline", get(timeline))
 .route("/timeline/journal",get(journal))
 .route("/timeline/journal/overview",get(overview))
 .route("/memory",get(memories).post(||async{(StatusCode::GONE,Json(json!({"detail":{"code":"memory_autonomous","message":"Memory is managed by Iris through conversation"}})))}))
@@ -536,4 +539,21 @@ async fn audit_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> Ht
             })
             .await?,
     ))
+}
+
+async fn coding(c: Arc<Core>, key: Option<String>, limit: u32, cancel: bool) -> HttpResult {
+    c.store
+        .call(move |p| crate::coding_history::tasks(p, key, limit, cancel))
+        .await?
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Coding task not found"))
+}
+async fn coding_list(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {
+    coding(c, None, q.limit.unwrap_or(100), false).await
+}
+async fn coding_detail(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    coding(c, Some(key), 1, false).await
+}
+async fn coding_cancel(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
+    coding(c, Some(key), 1, true).await
 }

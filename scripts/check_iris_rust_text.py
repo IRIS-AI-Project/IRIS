@@ -42,6 +42,7 @@ def fixture(profile, size):
     settings = profile / "settings.json"
     data = json.loads(settings.read_text())
     data["settings"]["memory_enabled"] = True
+    data["settings"]["skill_plugins"] = {"coding-agent": True}
     settings.write_text(json.dumps(data))
     store = TimelineStore(db)
     for i, (text, _) in enumerate(CASES):
@@ -75,6 +76,8 @@ def run(bench):
         url = f"http://127.0.0.1:{server.server_port}"
         profile = Path(d) / "profile"
         db, store = fixture(profile, 1000)
+        coding = store.create_coding_task(objective="test only", model="fixture",
+                                          project_root=str(profile), workspace_name="fixture")
         model = HashEmbeddingProvider()
         index = SqliteVecIndex(db, model, store.semantic_index_items)
         index.rebuild_sync("memory")
@@ -133,6 +136,17 @@ def run(bench):
                         recall(query)
                     print("after", (i+1)*12, base.resource_sample(process), flush=True)
 
+            task = "/coding/tasks/" + coding["id"]
+            assert api("GET", "/coding/tasks")[0]["id"] == coding["id"]
+            assert api("POST", task + "/cancel")["status"] == "cancelled"
+            assert api("GET", task)["cancellation_requested"] is True
+            chat("Напомни мне через 20 минут полить цветы")
+            result = server.last_messages[-1]
+            assert result["role"] == "tool" and json.loads(result["content"])["status"] == "scheduled", result
+            assert len(api("GET", "/reminders")["items"]) == 1
+            api("PATCH", "/settings/runtime", json={"web_search_enabled": True, "news_enabled": True})
+            assert chat("Поищи новости")["reply"] == "Local result."
+            api("PATCH", "/settings/runtime", json={"web_search_enabled": False})
             previous = api("GET", "/timeline/journal/overview")["latest"]["id"]
             api("POST", "/conversation/session/reset", json={"boundary_reason": "manual_reset"})
             for _ in range(60):
