@@ -75,6 +75,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/settings/runtime", patch(patch_settings))
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
+        .merge(crate::coding::routes())
         .route("/coding/tasks", get(coding_list))
         .route("/coding/tasks/{key}", get(coding_detail))
         .route("/coding/tasks/{key}/cancel", post(coding_cancel))
@@ -569,7 +570,9 @@ async fn coding_detail(State(c): State<Arc<Core>>, Path(key): Path<String>) -> H
     coding(c, Some(key), 1, false).await
 }
 async fn coding_cancel(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
-    coding(c, Some(key), 1, true).await
+    let response = coding(c.clone(), Some(key.clone()), 1, true).await;
+    c.coding.cancel(&key);
+    response
 }
 
 async fn autonomous_only() -> impl IntoResponse {

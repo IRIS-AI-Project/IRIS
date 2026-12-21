@@ -1,5 +1,7 @@
 mod backup;
+mod coding;
 mod coding_history;
+mod coding_sandbox;
 pub mod config;
 pub mod core;
 mod document_http;

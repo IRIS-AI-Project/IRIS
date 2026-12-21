@@ -117,6 +117,7 @@ pub struct Core {
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
+    pub(crate) coding: crate::coding::Agent,
     pub(crate) environment: crate::environment::Environment,
     pub(crate) tavily: Option<String>,
     pub(crate) files: crate::files::DeepSeekFiles,
@@ -188,6 +189,7 @@ impl Core {
                 config.profile.join("data/search_budget.sqlite3"),
             ),
             tavily: credentials.tavily_api_key.take(),
+            coding: crate::coding::Agent::new(credentials.coding_api_key.take()),
             config,
             store,
             documents: Default::default(),
@@ -217,6 +219,7 @@ impl Core {
             tokio::spawn(crate::extraction::run(core.clone()));
         }
         tokio::spawn(crate::reminders::schedule(core.clone()));
+        crate::coding::start(&core);
         Ok(core)
     }
 
@@ -242,6 +245,7 @@ impl Core {
         let generation = Self::end_active(&mut *self.active.lock().await).await;
         self.documents.lock().unwrap().retire_all();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(4), self.flush_files()).await;
+        self.coding.stop().await;
         self.store.close().await?;
         generation?;
         Ok(())

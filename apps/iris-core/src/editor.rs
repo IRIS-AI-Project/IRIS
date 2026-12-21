@@ -274,7 +274,7 @@ async fn skills(State(core): State<Arc<Core>>) -> Reply {
     };
     let available = core.status().await["api_key_configured"] == true;
     ok(
-        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":s["external_search_provider"],"tavily_configured":core.tavily.is_some()},"plugins":{}}),
+        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":s["external_search_provider"],"tavily_configured":core.tavily.is_some()},"plugins":{"coding-agent":crate::coding::plugin(crate::coding::enabled(&core).await)}}),
     )
 }
 #[derive(Deserialize)]

@@ -44,7 +44,7 @@ pub(crate) struct ProviderLimits {
 #[derive(Default, Deserialize)]
 pub struct Credentials {
     pub deepseek_api_key: Option<String>,
-    coding_api_key: Option<String>,
+    pub(crate) coding_api_key: Option<String>,
     brave_api_key: Option<String>,
     pub(crate) tavily_api_key: Option<String>,
     serper_api_key: Option<String>,
@@ -293,6 +293,11 @@ impl Settings {
     }
 
     pub fn coding_enabled(&self) -> bool {
+        if !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false)
+            || self.document["settings"]["skill_plugin_disabling"]["coding-agent"] == true
+        {
+            return false;
+        }
         let s = &self.document["settings"];
         s["skill_plugins"]["coding-agent"]
             .as_bool()
@@ -361,6 +366,27 @@ impl Settings {
             }
             stored.insert(name.clone(), validate(&name, &value)?);
         }
+        self.persist(staged)
+    }
+    pub fn set_coding(&mut self, enabled: bool) -> Result<Value, (ErrorKind, &'static str)> {
+        if enabled && !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false) {
+            return Err((
+                ErrorKind::Conflict,
+                "Coding Agent disabled by configuration",
+            ));
+        }
+        let mut staged = self.document.clone();
+        let s = &mut staged["settings"];
+        if !s["skill_plugins"].is_object() {
+            s["skill_plugins"] = json!({});
+        }
+        s["skill_plugins"]["coding-agent"] = json!(enabled);
+        if let Some(obj) = s["skill_plugin_disabling"].as_object_mut() {
+            obj.remove("coding-agent");
+        }
+        self.persist(staged)
+    }
+    fn persist(&mut self, staged: Value) -> Result<Value, (ErrorKind, &'static str)> {
         if staged != self.document {
             // Save a complete candidate before making it visible to dialogue tasks.
             let write = || -> Result<()> {
