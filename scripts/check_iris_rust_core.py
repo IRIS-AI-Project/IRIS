@@ -260,11 +260,14 @@ def database_state(database):
 
 
 @contextmanager
-def running_core(kind, profile, provider, binary=None, allow_crash=False, semantic=False):
+def running_core(kind, profile, provider, binary=None, allow_crash=False, semantic=False, coding_fixture=None):
     port = free_port()
     token = "local-contract-fixture"
     env = isolated_environment(profile)
     env.update({"NEUROASIST_DESKTOP_TOKEN": token, "DEEPSEEK_BASE_URL": provider})
+    if coding_fixture:
+        env["PATH"] = str(coding_fixture)
+        env["CODING_ALLOWED_PROJECT_ROOTS"] = ""
     if semantic:
         env["SEMANTIC_RETRIEVAL_ENABLED"] = "true"
     if kind == "rust":
@@ -275,7 +278,10 @@ def running_core(kind, profile, provider, binary=None, allow_crash=False, semant
     process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if kind == "rust":
-        process.stdin.write(b'{"deepseek_api_key":"fixture-key"}\n')
+        credentials = {"deepseek_api_key": "fixture-key"}
+        if coding_fixture:
+            credentials["coding_api_key"] = "coding-fixture"
+        process.stdin.write(json.dumps(credentials).encode() + b"\n")
         process.stdin.close()
     headers = {"x-neuroasist-token": token}
     url = f"http://127.0.0.1:{port}"
