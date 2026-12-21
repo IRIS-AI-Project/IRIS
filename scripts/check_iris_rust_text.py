@@ -127,6 +127,24 @@ def run(bench):
             chat("Какой код?")
             assert "7722413" in str(server.last_messages)
             api("DELETE", "/documents/" + upload, params={"session_id": session})
+            cloud = "fixture-cloud-1234567"
+            api("POST", "/documents", data={"session_id": session, "upload_id": cloud},
+                files={"file": ("sample.docx", b"test-file")})
+            chat("Опиши вложение")
+            assert server.last_messages[-1]["content"][0]["file_id"] == "file-test"
+            api("DELETE", "/documents/" + cloud, params={"session_id": session})
+            assert server.deleted_file == "/files/file-test"
+            assert api("GET", "/skills")["reminders_installed"]
+            for enabled in (False, True):
+                assert api("PATCH", "/skills/reminders", json={"enabled": enabled})["enabled"] == enabled
+            editor = "/skills/text-editor"
+            state = api("PATCH", editor, json={"enabled": True})
+            payload = {"revision": state["revision"], "instruction": "fix", "text": "editor-fixture",
+                       "cloud_consent": True}
+            assert api("POST", editor + "/edit", json=payload)["text"] == "edited"
+            api("PATCH", editor, json={"enabled": False})
+            assert client.post(editor + "/edit", json=payload).status_code == 409
+            assert "items" in api("GET", "/memory/conflicts")
             assert api("GET", "/timeline/journal")["items"]
             assert api("GET", "/timeline/journal/overview")["count"]
             if bench:
@@ -149,7 +167,10 @@ def run(bench):
             chat("Напомни мне через 20 минут полить цветы")
             result = server.last_messages[-1]
             assert result["role"] == "tool" and json.loads(result["content"])["status"] == "scheduled", result
-            assert len(api("GET", "/reminders")["items"]) == 1
+            reminders = api("GET", "/reminders")["items"]
+            assert len(reminders) == 1
+            close = "/memory/commitments/" + reminders[0]["id"] + "/close"
+            assert api("POST", close)["commitment"]["status"] == "completed"
             api("PATCH", "/settings/runtime", json={"web_search_enabled": True, "news_enabled": True})
             assert chat("Поищи новости")["reply"] == "Local result."
             assert "брусника" not in str(server.last_messages)
@@ -186,6 +207,7 @@ def run(bench):
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             assert not conn.execute("PRAGMA foreign_key_check").fetchall()
             assert not conn.execute("SELECT 1 FROM conversation_messages WHERE content LIKE '%7722413%'").fetchall()
+            assert conn.execute("SELECT count(*) FROM memory_evidence WHERE entity_id=?", (data[0]["id"],)).fetchone()[0] == 2
             assert not conn.execute("SELECT id FROM iris_recall WHERE id='extra-999'").fetchall()
             assert conn.execute("SELECT COUNT(*) FROM iris_recall").fetchone()[0] >= 1011
             for text, blob in conn.execute("SELECT search_text,vector FROM memory_items JOIN iris_recall USING(id)"):

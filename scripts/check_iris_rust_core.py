@@ -142,7 +142,20 @@ class FixtureProvider(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def do_DELETE(self):
+        self.server.deleted_file = self.path
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
+        if self.path == "/files":
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            assert b"rich_layout_recognition" in payload and b"test-file" in payload
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"id":"file-test"}')
+            return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request.get("messages", [])
         self.server.last_messages = messages
@@ -181,6 +194,9 @@ class FixtureProvider(BaseHTTPRequestHandler):
                              "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
             }).encode()
+            if "editor-fixture" in user:
+                body = json.dumps({"choices": [{"message": {"content": json.dumps({"text": "edited"})},
+                                               "finish_reason": "stop"}]}).encode()
             tools = request.get("tools", [])
             if tools and tools[0].get("type") == "function":
                 spec = tools[0]["function"]
