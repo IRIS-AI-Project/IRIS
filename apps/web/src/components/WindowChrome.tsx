@@ -22,6 +22,7 @@ export function WindowChrome({
   navigationButtonRef,
   compact = false,
   onClose,
+  closeTitle,
   onMinimize,
   onOpenSearch,
 }: {
@@ -31,6 +32,7 @@ export function WindowChrome({
   navigationButtonRef?: RefObject<HTMLButtonElement | null>;
   compact?: boolean;
   onClose?: () => void;
+  closeTitle?: string;
   onMinimize?: () => void;
   onOpenSearch?: () => void;
 }) {
@@ -115,6 +117,7 @@ export function WindowChrome({
                 }
               }}
               aria-label="Закрыть Iris"
+              title={closeTitle}
             >
               <X size={15} />
             </MaterialButton>

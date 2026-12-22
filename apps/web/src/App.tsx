@@ -340,6 +340,15 @@ function MainApp() {
     setIsClosing(true);
   }, []);
 
+  const handleHideToTray = useCallback(() => {
+    if (settingsDraftRef.current) { setConfirmDiscardSettings(true); return; }
+    if (isDesktopApp()) {
+      void getCurrentWindow().close();
+      return;
+    }
+    setIsClosing(true);
+  }, []);
+
   useEffect(() => {
     if (isClosing) void startGracefulShutdown();
   }, [isClosing]);
@@ -943,7 +952,8 @@ function MainApp() {
         navigationOpen={navigationOpen}
         navigationButtonRef={menuToggleRef}
         onOpenNavigation={toggleNavigation}
-        onClose={handleAppClose}
+        onClose={handleHideToTray}
+        closeTitle={isDesktopApp() ? "Свернуть в трей" : undefined}
       />
       <section className="app-content">
         <main className={`workspace workspace-${activeView}`}>
