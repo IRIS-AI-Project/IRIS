@@ -1,0 +1,28 @@
+Iris third-party notices
+
+ONNX Runtime 1.23.2
+Copyright Microsoft Corporation. MIT.
+See licenses/native/ONNXRuntime-LICENSE.txt and
+licenses/native/ONNXRuntime-ThirdPartyNotices.txt.
+https://github.com/microsoft/onnxruntime
+
+onnx-asr 0.12.0 (GigaAM frontend)
+Copyright Ilya Stupakov. MIT.
+See licenses/native/onnx-asr-LICENSE.txt.
+https://github.com/istupakov/onnx-asr
+
+GigaAM and Silero VAD
+See licenses/models/GigaAM-MIT.txt and licenses/models/Silero-VAD-MIT.txt.
+
+Geologica
+See licenses/fonts/Geologica-OFL.txt for the copyright and SIL Open Font
+License. https://github.com/google/fonts/tree/main/ofl/geologica
+
+Microsoft Visual C++ runtime
+Unmodified application-local redistributable DLLs are subject to the
+Microsoft Visual Studio software license terms and REDIST list.
+https://learn.microsoft.com/en-us/visualstudio/releases/2019/redistribution
+https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
+
+Optional model licenses are supplied with their respective components.
+See THIRD_PARTY_ASSETS.md for additional distribution information.
