@@ -159,14 +159,15 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def count_webview_processes() -> int:
+def count_webview_processes(profile: Path) -> int:
+    marker = str(profile).replace("'", "''")
     try:
         res = subprocess.run(
             [
                 "pwsh",
                 "-NoProfile",
                 "-Command",
-                "(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Measure-Object).Count",
+                f"(Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object {{ $_.CommandLine -like '*{marker}*' }} | Measure-Object).Count",
             ],
             capture_output=True,
             text=True,
@@ -177,14 +178,18 @@ def count_webview_processes() -> int:
         return -1
 
 
-def poll_webview_loop(stop_event: threading.Event, log_lock: threading.Lock) -> None:
+def poll_webview_loop(stop_event: threading.Event, log_lock: threading.Lock, profile: Path) -> None:
     last_count: int | None = None
     while not stop_event.is_set():
-        count = count_webview_processes()
+        count = count_webview_processes(profile)
         if count != last_count and count >= 0:
+            prev = last_count
             last_count = count
             with log_lock:
-                print(f"[{now_ts()}] [WEBVIEW2] msedgewebview2.exe count={count}", flush=True)
+                if prev is not None and prev > 0 and count == 0:
+                    print(f"[{now_ts()}] [WEBVIEW2] Iris UI closed to tray (0 Iris WebView2 processes active)", flush=True)
+                else:
+                    print(f"[{now_ts()}] [WEBVIEW2] Iris msedgewebview2.exe count={count}", flush=True)
         stop_event.wait(2.0)
 
 
@@ -238,7 +243,7 @@ def main() -> int:
     profile = create_temp_profile(models_dir)
     stop_event = threading.Event()
     if args.poll_core:
-        threading.Thread(target=poll_webview_loop, args=(stop_event, log_lock), daemon=True).start()
+        threading.Thread(target=poll_webview_loop, args=(stop_event, log_lock, profile), daemon=True).start()
 
     env = os.environ.copy()
     env["NEUROASIST_APP_DATA_DIR"] = str(profile)
