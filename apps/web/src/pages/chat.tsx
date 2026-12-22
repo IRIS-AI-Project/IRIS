@@ -10,7 +10,28 @@ import { openEditor } from "../skills/api";
 import { FormEvent, KeyboardEvent as ReactKeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IconInterfaceCursorArrow2 as SendHorizontal, IconMailChatBubblePlus as MessageSquarePlus } from "../CustomIcons";
 import { FigmaStartFlowerIcon, FigmaMicIcon, FigmaHeadphonesIcon, FigmaSettingsIcon, FigmaExitIcon, FigmaNewChatIcon, FigmaDockBg, FigmaInputPlateFullBg } from "../FigmaIcons";
-import { controlVoicePreparation, getTimelineMessages, getCharacterState, getConversationDebug, getReadiness, getVoiceTtsStatus, interruptVoiceSession, resolveApiUrl, restoreVoiceModels, sendChatMessage, sendLiveTextMessage, voiceWebSocketUrl, voiceInputWebSocketUrl, type ConversationBoundaryReason } from "../api";
+import {
+  controlVoicePreparation,
+  getCharacterState,
+  getConversationDebug,
+  getNativeVoiceState,
+  getReadiness,
+  getTimelineMessages,
+  getVoiceTtsStatus,
+  interruptVoiceSession,
+  isDesktopManaged,
+  resolveApiUrl,
+  restoreVoiceModels,
+  sendChatMessage,
+  sendLiveTextMessage,
+  setNativeVoiceMute,
+  setNativeVoiceVolume,
+  startNativeVoice,
+  stopNativeVoice,
+  voiceInputWebSocketUrl,
+  voiceWebSocketUrl,
+  type ConversationBoundaryReason,
+} from "../api";
 import type { BackendEvent, AvatarStatusResponse, ChatMessage, PublicSettings, ReadinessResponse, VoiceTtsStatusResponse, MemoryUpdate, ConversationDebug, VoiceState } from "../types";
 import type { VoiceServerEvent } from "../types";
 import { PlaybackCoordinator, TTSStreamPlayer, VoiceSocketClient } from "../voice-live";
@@ -234,6 +255,9 @@ export function ChatPage({
   const outputDisconnectRevisionRef = useRef(0);
   const handledCodingReviewEventIdsRef = useRef<Set<string>>(new Set());
   const handledCodingSpeechRequestIdsRef = useRef<Set<string>>(new Set());
+  const processedNativeEventIdsRef = useRef<Set<string>>(new Set());
+  const nativeVoiceActiveRef = useRef(false);
+  const lastNativeVolumeRef = useRef(1.0);
   messagesRef.current = messages;
 
   const clearLiveSttTranscript = useCallback(() => {
@@ -654,10 +678,20 @@ export function ChatPage({
     };
   }, [liveConversation, sessionId, settings?.conversation_diagnostics_enabled]);
 
-  const liveVoiceSupported =
+  const useNativeVoice = isDesktopManaged() && Boolean(readiness?.native_audio);
+  const useNativeVoiceRef = useRef(useNativeVoice);
+  useNativeVoiceRef.current = useNativeVoice;
+  useEffect(() => {
+    if (typeof settings?.voice_volume === "number" && settings.voice_volume > 0.001) {
+      lastNativeVolumeRef.current = settings.voice_volume;
+    }
+  }, [settings?.voice_volume]);
+
+  const liveVoiceSupported = useNativeVoice || (
     typeof navigator !== "undefined"
     && Boolean(navigator.mediaDevices?.getUserMedia)
-    && typeof AudioWorkletNode !== "undefined";
+    && typeof AudioWorkletNode !== "undefined"
+  );
   const preparationPhase = readiness?.voice_preparation?.phase;
   const voicePaused = gameModeVoicePaused || Boolean(readiness?.game_mode_voice_paused);
   const ttsPaused = voicePaused || gameModeTtsPaused || Boolean(readiness?.tts_paused);
@@ -728,6 +762,10 @@ export function ChatPage({
 
   const activeInputDeviceRef = useRef(selectedInputDeviceId);
   useEffect(() => {
+    if (useNativeVoice) {
+      activeInputDeviceRef.current = selectedInputDeviceId;
+      return;
+    }
     if (activeInputDeviceRef.current === selectedInputDeviceId) return;
     activeInputDeviceRef.current = selectedInputDeviceId;
     if (!liveConversation || !vadRecorderRef.current || !pcmInputRef.current || voicePausedRef.current || liveConnectingRef.current) {
@@ -774,7 +812,7 @@ export function ChatPage({
     };
     void switchInputDevice();
     return () => { cancelled = true; };
-  }, [cancelPendingBargeIn, liveConversation, selectedInputDeviceId, settings?.voice_language, updateConversationStatus]);
+  }, [cancelPendingBargeIn, liveConversation, selectedInputDeviceId, settings?.voice_language, updateConversationStatus, useNativeVoice]);
 
   const stopVoicePlayback = useCallback((except?: HTMLAudioElement) => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
@@ -794,6 +832,10 @@ export function ChatPage({
     if (!voicePaused) return;
     voicePauseRevision.current++;
     cancelPendingBargeIn();
+    if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+      nativeVoiceActiveRef.current = false;
+      void stopNativeVoice().catch(() => undefined);
+    }
     vadRecorderRef.current?.stop();
     pcmInputRef.current?.close(false);
     vadRecorderRef.current = null;
@@ -829,7 +871,9 @@ export function ChatPage({
     setVoiceState("idle");
     // A live socket normally carries the cancellation.  REST covers a batch
     // fallback (or a temporarily disconnected socket), including Unity audio.
-    if (!sentOverLiveSocket && sessionId) {
+    if (useNativeVoiceRef.current && sessionId) {
+      void interruptVoiceSession(sessionId, utteranceId).catch(() => undefined);
+    } else if (!sentOverLiveSocket && sessionId) {
       void interruptVoiceSession(sessionId, utteranceId).catch(() => undefined);
     }
   }, [sessionId, stopVoicePlayback]);
@@ -931,6 +975,9 @@ export function ChatPage({
       if (activeAudioRef.current) activeAudioRef.current.muted = next;
       livePlayerRef.current?.setMuted(next);
       if (next && typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
+      if (useNativeVoiceRef.current) {
+        void setNativeVoiceVolume(next ? 0 : lastNativeVolumeRef.current).catch(() => undefined);
+      }
       return next;
     });
   }, []);
@@ -1636,10 +1683,110 @@ export function ChatPage({
     event.currentTarget.form?.requestSubmit();
   };
 
+  useEffect(() => {
+    if (!useNativeVoice || !sessionId) return;
+    let cancelled = false;
+    void getNativeVoiceState()
+      .then((state) => {
+        if (cancelled) return;
+        if (state.volume > 0.001) {
+          lastNativeVolumeRef.current = state.volume;
+        }
+        setSoundMuted(state.volume <= 0.001);
+        if (state.active) {
+          nativeVoiceActiveRef.current = true;
+          setIsStarted(true);
+          setLiveConversation(true);
+          setMicrophoneMuted(state.muted);
+          setVoiceState(state.iris_speaking ? "speaking" : "idle");
+          updateConversationStatus(state.muted ? "Микрофон выключен" : "Микрофон включён");
+          void ensureLiveOutput(false).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [ensureLiveOutput, sessionId, updateConversationStatus, useNativeVoice]);
+
+  useEffect(() => {
+    if (!useNativeVoice || !sessionId) return;
+    for (const event of events) {
+      if (processedNativeEventIdsRef.current.has(event.id)) continue;
+      if (!event.type.startsWith("voice.")) continue;
+      processedNativeEventIdsRef.current.add(event.id);
+      const eventSession = getStringMetadata(event, "session_id");
+      if (eventSession && eventSession !== sessionId && event.type !== "voice.state") {
+        continue;
+      }
+      if (event.type === "voice.state") {
+        const active = event.metadata?.active === true;
+        const muted = event.metadata?.muted === true;
+        nativeVoiceActiveRef.current = active;
+        setLiveConversation(active);
+        setMicrophoneMuted(active ? muted : false);
+        if (active) {
+          setIsStarted(true);
+          void ensureLiveOutput(false).catch(() => undefined);
+          updateConversationStatus(muted ? "Микрофон выключен" : "Микрофон включён");
+        } else {
+          setVoiceState("idle");
+          updateConversationStatus("Live выключен");
+        }
+      } else if (event.type === "voice.speech_started") {
+        clearLiveSttTranscript();
+        setVoiceState("recording");
+        updateConversationStatus("Слышу вас");
+      } else if (event.type === "voice.turn_candidate") {
+        updateConversationStatus("Проверяю конец фразы");
+      } else if (event.type === "voice.turn_pending") {
+        updateConversationStatus("Жду продолжения");
+      } else if (event.type === "voice.turn_completed" || event.type === "voice.finalizing") {
+        setVoiceState("transcribing");
+        updateConversationStatus("Распознаю");
+      } else if (event.type === "voice.transcript.final") {
+        const text = getStringMetadata(event, "text");
+        if (!text) continue;
+        updateLiveSttTranscript(text, 5000);
+        setMessages((current) => {
+          if (current.some((msg) => msg.id === event.id)) return current;
+          const tail = current[current.length - 1];
+          if (tail && tail.role === "user" && tail.content.trim() === text.trim()) {
+            return current;
+          }
+          return [
+            ...current,
+            { id: event.id, role: "user", content: text, speakerLabel: pendingSpeakerLabelRef.current },
+          ];
+        });
+        setVoiceState("thinking");
+        updateConversationStatus("Iris отвечает");
+      } else if (event.type === "voice.empty_transcript") {
+        setVoiceState("idle");
+        updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
+      } else if (event.type === "voice.playback_started") {
+        clearLiveSttTranscript();
+        setVoiceState("speaking");
+        updateConversationStatus("Iris отвечает");
+      } else if (event.type === "voice.playback_finished" || event.type === "voice.playback_interrupted") {
+        setLoading(false);
+        setVoiceState("idle");
+        updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
+      } else if (event.type === "voice.device_error" || event.type === "voice.error") {
+        setError(getStringMetadata(event, "message") ?? event.message ?? "Ошибка голосового тракта");
+        setVoiceState("idle");
+      }
+    }
+  }, [clearLiveSttTranscript, ensureLiveOutput, events, microphoneMuted, sessionId, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
+
   const toggleLive = async () => {
     if (!sessionId || liveConnectingRef.current || microphoneStarting || voicePausedRef.current) return;
     if (liveConversation) {
       cancelPendingBargeIn();
+      if (useNativeVoiceRef.current) {
+        nativeVoiceActiveRef.current = false;
+        await stopNativeVoice().catch(() => undefined);
+      }
       vadRecorderRef.current?.stop();
       pcmInputRef.current?.close();
       pcmInputRef.current = null;
@@ -1743,6 +1890,30 @@ export function ChatPage({
         "Запрашиваю доступ к устройству · 78%",
         { id: startupNotificationId, duration: "persistent", progress: 0.78 },
       );
+      if (useNativeVoiceRef.current) {
+        notify.info(
+          "Подготавливаю микрофон",
+          "Запускаю нативный аудиотракт · 85%",
+          { id: startupNotificationId, duration: "persistent", progress: 0.85 },
+        );
+        await ensureLiveOutput(false);
+        if (captureWasPaused()) return;
+        const nativeState = await startNativeVoice(sessionId);
+        if (captureWasPaused()) {
+          await stopNativeVoice().catch(() => undefined);
+          return;
+        }
+        nativeVoiceActiveRef.current = true;
+        setLiveConversation(true);
+        setMicrophoneMuted(Boolean(nativeState.muted));
+        updateConversationStatus(nativeState.muted ? "Микрофон выключен" : "Микрофон включён");
+        notify.success(
+          "Микрофон готов",
+          "Можно говорить — повторное нажатие не требуется.",
+          { id: startupNotificationId },
+        );
+        return;
+      }
       await ensureLiveOutput(true);
       if (captureWasPaused()) return;
       const input = new PcmInputClient(voiceInputWebSocketUrl(sessionId, 3), (event) => {
@@ -1929,10 +2100,17 @@ export function ChatPage({
   };
 
   const toggleMicrophoneMute = useCallback(() => {
-    if (voicePausedRef.current || !liveConversation || !vadRecorderRef.current) return;
+    if (voicePausedRef.current || !liveConversation) return;
+    if (!useNativeVoiceRef.current && !vadRecorderRef.current) return;
     const nextMuted = !microphoneMuted;
     if (nextMuted) cancelPendingBargeIn();
-    vadRecorderRef.current.setMuted(nextMuted);
+    if (useNativeVoiceRef.current) {
+      void setNativeVoiceMute(nextMuted).catch(() => {
+        setError("Не удалось переключить микрофон");
+      });
+    } else {
+      vadRecorderRef.current?.setMuted(nextMuted);
+    }
     setMicrophoneMuted(nextMuted);
     playMuteTone(nextMuted);
     updateConversationStatus(nextMuted ? "Микрофон выключен" : "Микрофон включён");
@@ -1940,7 +2118,7 @@ export function ChatPage({
 
   const shortcutBindings = useShortcutBindings();
   useShortcutCommands({
-    microphone: () => { if (!liveConversation || !vadRecorderRef.current) return false; toggleMicrophoneMute(); },
+    microphone: () => { if (!liveConversation || (!useNativeVoiceRef.current && !vadRecorderRef.current)) return false; toggleMicrophoneMute(); },
     sound: () => { if (!sessionId) return false; toggleSoundMute(); },
     stopSpeech: () => { if (voiceState !== "speaking") return false; interruptAssistantSpeech(); setVoiceState("idle"); },
     composer: () => { if (!isActive || !composerTextareaRef.current) return false; composerTextareaRef.current.focus(); },
@@ -1985,6 +2163,10 @@ export function ChatPage({
     submissionRef.current = null;
     clearLiveSttTranscript();
     cancelPendingBargeIn();
+    if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+      nativeVoiceActiveRef.current = false;
+      void stopNativeVoice().catch(() => undefined);
+    }
     vadRecorderRef.current?.stop();
     pcmInputRef.current?.close();
     pcmInputRef.current = null;
@@ -2018,6 +2200,10 @@ export function ChatPage({
       // A new session must not inherit a live microphone stream or an answer
       // that was still playing in the previous dialog.
       cancelPendingBargeIn();
+      if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+        nativeVoiceActiveRef.current = false;
+        void stopNativeVoice().catch(() => undefined);
+      }
       vadRecorderRef.current?.stop();
       pcmInputRef.current?.close();
       pcmInputRef.current = null;
