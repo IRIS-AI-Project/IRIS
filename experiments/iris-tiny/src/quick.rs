@@ -1,5 +1,5 @@
 //! Each online action starts one request for the current selection. No secrets or selected text on disk.
-use crate::{selection::Source, win};
+use crate::{ipc_client::{IpcClient, QuickOutcome}, selection::Source, win};
 use serde_json::{Value, json};
 use std::{
     ptr::{null, null_mut},
@@ -118,8 +118,82 @@ impl Feedback {
     }
 }
 impl Quick {
-    fn process(&mut self, captured: Result<Source, String>) -> Feedback {
-        self.process_with(captured, |text, action| generate(text, instruction(action)))
+    fn ipc_action_name(action: u32) -> &'static str {
+        match action {
+            FIRST => "fix",
+            SIMPLIFY => "simplify",
+            TRANSLATE => "translate",
+            TO_RU => "translate_ru",
+            TO_EN => "translate_en",
+            NATURAL => "natural",
+            FORMAL => "formal",
+            FRIENDLY => "friendly",
+            CASUAL => "casual",
+            SHORTEN => "shorten",
+            BULLETS => "bullets",
+            SUMMARY => "summary",
+            EXPLAIN => "explain",
+            DETAIL => "detail",
+            EXAMPLE => "example",
+            IDEAS => "ideas",
+            REVIEW => "review",
+            SPELLING => "spelling",
+            GRAMMAR => "grammar",
+            ONE_LINE => "one_line",
+            TASKS => "tasks",
+            IMPORTANT => "important",
+            STEPS => "steps",
+            REPLY => "reply",
+            BRIEF => "brief",
+            POLITE => "polite",
+            DECLINE => "decline",
+            ASK => "ask",
+            LANGUAGE => "language",
+            REPLY_FRIENDLY => "reply_friendly",
+            _ => "rewrite",
+        }
+    }
+
+    fn run_via_ipc_or_standalone(
+        outcome: QuickOutcome,
+        standalone: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        match outcome {
+            QuickOutcome::Result(res) => res,
+            QuickOutcome::DisconnectedAfterAccept => Err(
+                "Связь с ядром Iris прервалась после принятия действия. Повторите запрос вручную."
+                    .into(),
+            ),
+            QuickOutcome::Unavailable => standalone(),
+        }
+    }
+
+    fn process(&mut self, captured: Result<Source, String>, ipc: Option<&IpcClient>) -> Feedback {
+        let action = self.action;
+        let ipc_rx = if let Some(client) = ipc {
+            if let Ok(src) = &captured {
+                client.send_quick_action(
+                    Self::ipc_action_name(action),
+                    &src.text,
+                    Some(instruction(action).to_owned()),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.process_with(captured, move |text, act| {
+            let fallback = || generate(text, instruction(act));
+            if let Some(rx) = ipc_rx {
+                let outcome = rx
+                    .recv_timeout(std::time::Duration::from_secs(45))
+                    .unwrap_or(QuickOutcome::DisconnectedAfterAccept);
+                Self::run_via_ipc_or_standalone(outcome, fallback)
+            } else {
+                fallback()
+            }
+        })
     }
 
     fn process_with(
@@ -187,7 +261,7 @@ impl Quick {
         self.progress()
     }
 
-    fn captured(&mut self, result: Result<Source, String>) -> Feedback {
+    fn captured(&mut self, result: Result<Source, String>, ipc: Option<&IpcClient>) -> Feedback {
         if matches!(self.action, ASK | LANGUAGE)
             || !result.as_ref().is_ok_and(|s| !s.text.trim().is_empty())
         {
@@ -202,7 +276,7 @@ impl Quick {
             self.needs_input = true;
             return Feedback::default();
         }
-        let feedback = self.process(result);
+        let feedback = self.process(result, ipc);
         self.needs_input = feedback.buttons[1] == "Из буфера";
         feedback
     }
@@ -212,7 +286,7 @@ impl Quick {
             self.source.as_ref().map_or("", |s| s.text.as_str()),
         )
     }
-    pub fn submit(&mut self, text: String, task: String) -> Feedback {
+    pub fn submit(&mut self, text: String, task: String, ipc: Option<&IpcClient>) -> Feedback {
         if !self.needs_input || self.busy() {
             return Feedback::default();
         }
@@ -226,9 +300,20 @@ impl Quick {
             if task.trim().is_empty() || task.encode_utf16().count() > 12000 {
                 return Feedback::message("Запрос должен содержать от 1 до 12 000 символов.");
             }
-            self.process_with(Ok(source), move |text, _| generate(text, &task))
+            let ipc_rx = ipc.and_then(|c| c.send_quick_ask(&task, Some(source.text.clone())));
+            self.process_with(Ok(source), move |text, _| {
+                let fallback = || generate(text, &task);
+                if let Some(rx) = ipc_rx {
+                    let outcome = rx
+                        .recv_timeout(std::time::Duration::from_secs(45))
+                        .unwrap_or(QuickOutcome::DisconnectedAfterAccept);
+                    Self::run_via_ipc_or_standalone(outcome, fallback)
+                } else {
+                    fallback()
+                }
+            })
         } else {
-            self.process(Ok(source))
+            self.process(Ok(source), ipc)
         }
     }
 
@@ -244,7 +329,7 @@ impl Quick {
     pub fn busy(&self) -> bool {
         self.reading.is_some() || self.pending.is_some()
     }
-    pub fn poll(&mut self) -> Option<Feedback> {
+    pub fn poll(&mut self, ipc: Option<&IpcClient>) -> Option<Feedback> {
         if let Some(rx) = &self.reading {
             let result = match rx.try_recv() {
                 Err(TryRecvError::Empty) => return None,
@@ -252,7 +337,7 @@ impl Quick {
                 Ok(result) => result,
             };
             self.reading = None;
-            return Some(self.captured(result));
+            return Some(self.captured(result, ipc));
         }
         let response = match self.pending.as_ref()?.try_recv() {
             Err(TryRecvError::Empty) => return None,
@@ -286,7 +371,7 @@ impl Quick {
             ],
         }
     }
-    pub fn run(&mut self, cmd: u32, target: HWND, owner: HWND) -> Feedback {
+    pub fn run(&mut self, cmd: u32, target: HWND, owner: HWND, ipc: Option<&IpcClient>) -> Feedback {
         if cmd == RESET {
             *self = Self::default();
             return Feedback::default();
@@ -302,7 +387,7 @@ impl Quick {
             *self = Self::default();
             self.action = action;
             if cmd == CLIPBOARD {
-                return self.process(Source::clipboard());
+                return self.process(Source::clipboard(), ipc);
             }
             let (tx, rx) = mpsc::channel();
             let window = target as usize;
@@ -556,7 +641,7 @@ fn browser_objects_never_reach_translation() {
     assert!(quick.pending.is_some());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let output = loop {
-        if let Some(view) = quick.poll() {
+        if let Some(view) = quick.poll(None) {
             break view;
         }
         assert!(std::time::Instant::now() < deadline);
@@ -566,18 +651,46 @@ fn browser_objects_never_reach_translation() {
     assert_eq!(output.buttons, ["", "Копировать", "Закрыть"]);
     assert!(quick.pending.is_none());
 }
+
+#[test]
+fn ipc_disconnect_after_accept_never_duplicates_action() {
+    let mut called = false;
+    let res = Quick::run_via_ipc_or_standalone(QuickOutcome::DisconnectedAfterAccept, || {
+        called = true;
+        Ok("fallback".into())
+    });
+    assert!(!called, "must not fall back to standalone after IPC acceptance");
+    assert!(res.is_err());
+
+    let mut called_unavail = false;
+    let res_unavail = Quick::run_via_ipc_or_standalone(QuickOutcome::Unavailable, || {
+        called_unavail = true;
+        Ok("standalone-ok".into())
+    });
+    assert!(called_unavail);
+    assert_eq!(res_unavail.unwrap(), "standalone-ok");
+
+    let res_ok = Quick::run_via_ipc_or_standalone(
+        QuickOutcome::Result(Ok("ipc-ok".into())),
+        || Ok("standalone-unused".into()),
+    );
+    assert_eq!(res_ok.unwrap(), "ipc-ok");
+}
 #[test]
 fn object_only_and_single_fragment() {
     let mut quick = Quick {
         action: UPPER,
         ..Quick::default()
     };
-    let empty = quick.process(Ok(Source::fragment("\u{fffc} \u{fffc}".into(), false)));
+    let empty = quick.process(Ok(Source::fragment("\u{fffc} \u{fffc}".into(), false)), None);
     assert_eq!(empty.buttons[1], "Из буфера");
-    let single = quick.process(Ok(Source::fragment(
-        "\u{fffc}abc\nxyz\u{fffc}".into(),
-        false,
-    )));
+    let single = quick.process(
+        Ok(Source::fragment(
+            "\u{fffc}abc\nxyz\u{fffc}".into(),
+            false,
+        )),
+        None,
+    );
     assert_eq!(single.text, "ABC\nXYZ");
     assert_eq!(single.buttons[0], "");
 }
@@ -590,11 +703,11 @@ fn pending_action_cannot_double_submit_or_restore_closed_panel() {
         pending: Some(rx),
         ..Quick::default()
     };
-    assert_eq!(quick.run(42, null_mut(), null_mut()).text, "Перевожу…");
+    assert_eq!(quick.run(42, null_mut(), null_mut(), None).text, "Перевожу…");
     assert!(quick.reading.is_none());
-    assert!(quick.run(RESET, null_mut(), null_mut()).text.is_empty());
+    assert!(quick.run(RESET, null_mut(), null_mut(), None).text.is_empty());
     assert!(tx.send(Ok("late reply".into())).is_err());
-    assert!(quick.poll().is_none());
+    assert!(quick.poll(None).is_none());
 }
 #[test]
 fn capture_failure_does_not_trigger_implicit_fallback() {
@@ -602,11 +715,11 @@ fn capture_failure_does_not_trigger_implicit_fallback() {
         action: 42,
         ..Quick::default()
     };
-    let failed = quick.process(Err("Нет выделения".into()));
+    let failed = quick.process(Err("Нет выделения".into()), None);
     assert_eq!(failed.buttons[1], "Из буфера");
     assert!(quick.source.is_none() && quick.pending.is_none());
     quick.action = UPPER;
-    let local = quick.process(Ok(Source::fragment("abc\u{fffc}def".into(), true)));
+    let local = quick.process(Ok(Source::fragment("abc\u{fffc}def".into(), true)), None);
     assert_eq!(local.text, "ABC\nDEF");
     assert!(quick.pending.is_none());
 }
@@ -663,11 +776,11 @@ fn input_waits_for_explicit_submission() {
             action,
             ..Default::default()
         };
-        quick.captured(Err("Нет выделения".into()));
+        quick.captured(Err("Нет выделения".into()), None);
         assert!(quick.needs_input && !quick.busy());
         assert_eq!(quick.input(), (action, ""));
         if action == LAYOUT {
-            let view = quick.submit("ghbdtn".into(), String::new());
+            let view = quick.submit("ghbdtn".into(), String::new(), None);
             assert_eq!(view.text, "привет");
             assert_eq!(view.buttons[0], "");
             assert!(!quick.busy() && !quick.needs_input);
@@ -678,7 +791,7 @@ fn input_waits_for_explicit_submission() {
             action,
             ..Default::default()
         };
-        quick.captured(Ok(Source::fragment("контекст".into(), false)));
+        quick.captured(Ok(Source::fragment("контекст".into(), false)), None);
         assert_eq!(quick.input(), (action, "контекст"));
         assert!(quick.needs_input && !quick.busy());
     }

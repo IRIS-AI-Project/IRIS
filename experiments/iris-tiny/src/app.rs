@@ -329,7 +329,7 @@ impl App {
                         SetForegroundWindow(self.target);
                     }
                     self.prompt = None;
-                    let view = self.quick.submit(text, task);
+                    let view = self.quick.submit(text, task, Some(&self.ipc));
                     self.show_feedback(view);
                 }
                 None => {}
@@ -348,7 +348,7 @@ impl App {
             self.dismiss_tools();
             return;
         }
-        if let Some(feedback) = self.quick.poll() {
+        if let Some(feedback) = self.quick.poll(Some(&self.ipc)) {
             if self.quick.needs_input {
                 let (action, text) = self.quick.input();
                 match prompt::Prompt::show(self.palette.anchor, self.palette.dpi, action, text) {
@@ -388,7 +388,7 @@ impl App {
         if cmd == quick::RESET {
             self.dismiss_tools();
         } else if self.panel.open() || (self.palette.visible && !self.palette.closing) {
-            let feedback = self.quick.run(cmd, self.target, self.hwnd);
+            let feedback = self.quick.run(cmd, self.target, self.hwnd, Some(&self.ipc));
             self.show_feedback(feedback);
         }
     }
