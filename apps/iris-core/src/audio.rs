@@ -124,6 +124,103 @@ impl LinearResampler {
     }
 }
 
+/// Stateful streaming PCM16 normalizer converting arbitrary WebSocket input
+/// (`8_000..=96_000` Hz, mono or interleaved stereo `pcm_s16le`) into canonical
+/// 16 kHz mono `pcm_s16le` while preserving fractional phase across frame boundaries.
+pub struct StreamingPcm16Normalizer {
+    src_rate: u32,
+    channels: u16,
+    passthrough: bool,
+    lowpass: bool,
+    lp_prev1: f32,
+    lp_prev2: f32,
+    resampler: LinearResampler,
+    mono_f32: Vec<f32>,
+    out_i16: Vec<i16>,
+}
+
+impl StreamingPcm16Normalizer {
+    pub fn new(src_rate: u32, channels: u16) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            (8_000..=96_000).contains(&src_rate),
+            "PCM source sample rate must be between 8000 and 96000 Hz (got {src_rate})"
+        );
+        anyhow::ensure!(
+            matches!(channels, 1 | 2),
+            "PCM channel count must be 1 or 2 (got {channels})"
+        );
+        Ok(Self {
+            src_rate,
+            channels,
+            passthrough: src_rate == 16_000 && channels == 1,
+            lowpass: src_rate >= 32_000,
+            lp_prev1: 0.0,
+            lp_prev2: 0.0,
+            resampler: LinearResampler::new(src_rate, 16_000),
+            mono_f32: Vec::new(),
+            out_i16: Vec::new(),
+        })
+    }
+
+    pub fn source_sample_rate(&self) -> u32 {
+        self.src_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn resampled(&self) -> bool {
+        self.src_rate != 16_000
+    }
+
+    pub fn feed(&mut self, pcm16: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(pcm16.len() % 2 == 0, "PCM16 frame has an odd byte length");
+        let frame_bytes = 2 * usize::from(self.channels);
+        anyhow::ensure!(
+            pcm16.len() % frame_bytes == 0,
+            "PCM16 frame is not aligned to {frame_bytes}-byte frames"
+        );
+        if pcm16.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.passthrough {
+            return Ok(pcm16.to_vec());
+        }
+
+        let frames = pcm16.len() / frame_bytes;
+        self.mono_f32.clear();
+        self.mono_f32.reserve(frames);
+        for chunk in pcm16.chunks_exact(frame_bytes) {
+            let s = if self.channels == 1 {
+                i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0
+            } else {
+                let l = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+                let r = i16::from_le_bytes([chunk[2], chunk[3]]) as f32 / 32768.0;
+                0.5 * (l + r)
+            };
+            if self.lowpass {
+                // Lightweight stateful 3-tap anti-aliasing FIR [0.25, 0.5, 0.25]
+                let filtered = 0.25 * self.lp_prev2 + 0.5 * self.lp_prev1 + 0.25 * s;
+                self.lp_prev2 = self.lp_prev1;
+                self.lp_prev1 = s;
+                self.mono_f32.push(filtered);
+            } else {
+                self.mono_f32.push(s);
+            }
+        }
+
+        self.out_i16.clear();
+        self.resampler
+            .process_f32_to_i16(&self.mono_f32, &mut self.out_i16);
+        let mut out = Vec::with_capacity(self.out_i16.len() * 2);
+        for s in &self.out_i16 {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        Ok(out)
+    }
+}
+
 /// Bounded ring buffer for PCM16 chunks exchanged between capture/playback threads and Tokio.
 pub struct PcmRing {
     buf: Vec<i16>,
@@ -676,11 +773,26 @@ mod wasapi_impl {
         role: ERole,
         wanted_id: &str,
     ) -> Option<(IMMDevice, String)> {
-        if !wanted_id.trim().is_empty() {
-            let wide: Vec<u16> = wanted_id.encode_utf16().chain(Some(0)).collect();
+        let wanted = wanted_id.trim();
+        if !wanted.is_empty() {
+            let wide: Vec<u16> = wanted.encode_utf16().chain(Some(0)).collect();
             if let Ok(dev) = unsafe { enumerator.GetDevice(PCWSTR(wide.as_ptr())) } {
-                let id = device_id(&dev).unwrap_or_else(|| wanted_id.to_owned());
+                let id = device_id(&dev).unwrap_or_else(|| wanted.to_owned());
                 return Some((dev, id));
+            }
+            // Fallback: match active endpoint by case-insensitive friendly label.
+            let wanted_lc = wanted.to_lowercase();
+            if let Ok(col) = unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) } {
+                let count = unsafe { col.GetCount() }.unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(dev) = unsafe { col.Item(i) } {
+                        let label = device_label(&dev, "");
+                        if !label.is_empty() && label.to_lowercase() == wanted_lc {
+                            let id = device_id(&dev).unwrap_or_else(|| wanted.to_owned());
+                            return Some((dev, id));
+                        }
+                    }
+                }
             }
         }
         let dev = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role) }
@@ -694,14 +806,16 @@ mod wasapi_impl {
         shared: Arc<AudioShared>,
         stop: Arc<AtomicBool>,
         stop_event: Arc<EventHandle>,
-        reload_event: Arc<EventHandle>,
+        capture_reload_event: Arc<EventHandle>,
+        playback_reload_event: Arc<EventHandle>,
         capture_thread: Option<std::thread::JoinHandle<()>>,
         playback_thread: Option<std::thread::JoinHandle<()>>,
     }
 
     impl WasapiHandle {
         pub fn reload_devices(&self) {
-            self.reload_event.signal();
+            self.capture_reload_event.signal();
+            self.playback_reload_event.signal();
         }
 
         pub fn stop(mut self) {
@@ -740,7 +854,8 @@ mod wasapi_impl {
     ) -> Option<WasapiHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = Arc::new(EventHandle::new(true)?);
-        let reload_event = Arc::new(EventHandle::new(false)?);
+        let capture_reload_event = Arc::new(EventHandle::new(false)?);
+        let playback_reload_event = Arc::new(EventHandle::new(false)?);
         let playback_wake = Arc::new(EventHandle::new(false)?);
 
         let waker_ev = playback_wake.clone();
@@ -748,7 +863,7 @@ mod wasapi_impl {
 
         let cap_stop = stop.clone();
         let cap_stop_ev = stop_event.clone();
-        let cap_reload_ev = reload_event.clone();
+        let cap_reload_ev = capture_reload_event.clone();
         let cap_shared = shared.clone();
         let capture_thread = std::thread::Builder::new()
             .name("iris-wasapi-cap".into())
@@ -759,7 +874,7 @@ mod wasapi_impl {
 
         let play_stop = stop.clone();
         let play_stop_ev = stop_event.clone();
-        let play_reload_ev = reload_event.clone();
+        let play_reload_ev = playback_reload_event.clone();
         let play_shared = shared.clone();
         let playback_thread = std::thread::Builder::new()
             .name("iris-wasapi-play".into())
@@ -778,7 +893,8 @@ mod wasapi_impl {
             shared,
             stop,
             stop_event,
-            reload_event,
+            capture_reload_event,
+            playback_reload_event,
             capture_thread: Some(capture_thread),
             playback_thread: Some(playback_thread),
         })
@@ -835,45 +951,73 @@ mod wasapi_impl {
                 backoff = (backoff * 2).min(Duration::from_secs(2));
                 continue;
             };
-            let ok = (|| -> Option<()> {
-                let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-                if let Ok(client2) = windows::core::Interface::cast::<IAudioClient2>(&client) {
-                    let props = AudioClientProperties {
-                        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
-                        bIsOffload: false.into(),
-                        eCategory: if profile == "headset" {
-                            AudioCategory_Communications
-                        } else {
-                            AudioCategory_Communications
-                        },
-                        Options: if profile == "headset" {
-                            AUDCLNT_STREAMOPTIONS_RAW
-                        } else {
-                            Default::default()
-                        },
-                    };
-                    unsafe {
-                        let _ = client2.SetClientProperties(&props);
+            let ok = (|| -> Result<(), String> {
+                let try_init_capture = |use_raw: bool, buffer_hns: i64| -> Result<(IAudioClient, WaveFmt), String> {
+                    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| format!("WASAPI capture Activate failed: {e}"))?;
+                    if use_raw {
+                        if let Ok(client2) = windows::core::Interface::cast::<IAudioClient2>(&client) {
+                            let props = AudioClientProperties {
+                                cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                                bIsOffload: false.into(),
+                                eCategory: AudioCategory_Communications,
+                                Options: AUDCLNT_STREAMOPTIONS_RAW,
+                            };
+                            unsafe {
+                                let _ = client2.SetClientProperties(&props);
+                            }
+                        }
+                    } else if let Ok(client2) = windows::core::Interface::cast::<IAudioClient2>(&client) {
+                        let props = AudioClientProperties {
+                            cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                            bIsOffload: false.into(),
+                            eCategory: AudioCategory_Communications,
+                            Options: Default::default(),
+                        };
+                        unsafe {
+                            let _ = client2.SetClientProperties(&props);
+                        }
                     }
-                }
-                let wave = unsafe { client.GetMixFormat() }.ok()?;
-                let fmt = unsafe { WaveFmt::from_ptr(wave) };
-                let init = fmt.as_ref().map(|_| unsafe {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        400_000, // 40 ms shared buffer
-                        0,
-                        wave,
-                        None,
-                    )
-                });
-                unsafe { CoTaskMemFree(Some(wave.cast())) };
-                init?.ok()?;
-                unsafe { client.SetEventHandle(data_event.0) }.ok()?;
-                let capture: IAudioCaptureClient = unsafe { client.GetService() }.ok()?;
-                unsafe { client.Start() }.ok()?;
-                let fmt = fmt?;
+                    let wave = unsafe { client.GetMixFormat() }
+                        .map_err(|e| format!("WASAPI capture GetMixFormat failed: {e}"))?;
+                    let fmt = unsafe { WaveFmt::from_ptr(wave) };
+                    let init_res = match fmt {
+                        Some(_) => unsafe {
+                            client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                buffer_hns,
+                                0,
+                                wave,
+                                None,
+                            )
+                        },
+                        None => {
+                            unsafe { CoTaskMemFree(Some(wave.cast())) };
+                            return Err("WASAPI capture mix format unsupported".into());
+                        }
+                    };
+                    unsafe { CoTaskMemFree(Some(wave.cast())) };
+                    init_res.map_err(|e| format!("WASAPI capture Initialize(raw={use_raw}, buf={buffer_hns}) failed: {e}"))?;
+                    Ok((client, fmt.unwrap()))
+                };
+
+                let want_raw = profile == "headset";
+                let (client, fmt) = try_init_capture(want_raw, 400_000)
+                    .or_else(|_| try_init_capture(want_raw, 0))
+                    .or_else(|err| {
+                        if want_raw {
+                            try_init_capture(false, 400_000).or_else(|_| try_init_capture(false, 0))
+                        } else {
+                            Err(err)
+                        }
+                    })?;
+                unsafe { client.SetEventHandle(data_event.0) }
+                    .map_err(|e| format!("WASAPI capture SetEventHandle failed: {e}"))?;
+                let capture: IAudioCaptureClient = unsafe { client.GetService() }
+                    .map_err(|e| format!("WASAPI capture GetService failed: {e}"))?;
+                unsafe { client.Start() }
+                    .map_err(|e| format!("WASAPI capture Start failed: {e}"))?;
                 let mut resampler = LinearResampler::new(fmt.rate, 16_000);
                 backoff = Duration::from_millis(150);
                 let _ = shared.events.send(AudioEvent::DeviceChanged {
@@ -907,7 +1051,7 @@ mod wasapi_impl {
                     loop {
                         let next = match unsafe { capture.GetNextPacketSize() } {
                             Ok(n) => n,
-                            Err(_) => return None,
+                            Err(e) => return Err(format!("WASAPI capture GetNextPacketSize failed: {e}")),
                         };
                         if next == 0 {
                             break;
@@ -915,10 +1059,9 @@ mod wasapi_impl {
                         let mut ptr = std::ptr::null_mut();
                         let mut frames = 0u32;
                         let mut flags = 0u32;
-                        if unsafe { capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) }
-                            .is_err()
+                        if let Err(e) = unsafe { capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) }
                         {
-                            return None;
+                            return Err(format!("WASAPI capture GetBuffer failed: {e}"));
                         }
                         mono_f32.clear();
                         let silent =
@@ -944,19 +1087,19 @@ mod wasapi_impl {
                                 Ok(()) | Err(TrySendError::Full(_)) => {}
                                 Err(TrySendError::Closed(_)) => {
                                     let _ = unsafe { client.Stop() };
-                                    return Some(());
+                                    return Ok(());
                                 }
                             }
                         }
                     }
                 }
                 let _ = unsafe { client.Stop() };
-                Some(())
+                Ok(())
             })();
-            if ok.is_none() && !stop.load(Ordering::Acquire) {
+            if let Err(err_msg) = ok && !stop.load(Ordering::Acquire) {
                 let _ = shared.events.send(AudioEvent::DeviceError {
                     kind: "input",
-                    message: "Input device invalidated; reconnecting".into(),
+                    message: err_msg,
                 });
                 let wait = [stop_event.0];
                 unsafe {
@@ -1004,27 +1147,42 @@ mod wasapi_impl {
                 continue;
             };
             let _ = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) };
-            let ok = (|| -> Option<()> {
-                let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
-                let wave = unsafe { client.GetMixFormat() }.ok()?;
-                let fmt = unsafe { WaveFmt::from_ptr(wave) };
-                let init = fmt.as_ref().map(|_| unsafe {
-                    client.Initialize(
-                        AUDCLNT_SHAREMODE_SHARED,
-                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                        400_000, // 40 ms shared buffer
-                        0,
-                        wave,
-                        None,
-                    )
-                });
-                unsafe { CoTaskMemFree(Some(wave.cast())) };
-                init?.ok()?;
-                unsafe { client.SetEventHandle(data_event.0) }.ok()?;
-                let buffer_frames = unsafe { client.GetBufferSize() }.ok()? as usize;
-                let render: IAudioRenderClient = unsafe { client.GetService() }.ok()?;
-                unsafe { client.Start() }.ok()?;
-                let fmt = fmt?;
+            let ok = (|| -> Result<(), String> {
+                let try_init_render = |buffer_hns: i64| -> Result<(IAudioClient, WaveFmt), String> {
+                    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
+                        .map_err(|e| format!("WASAPI render Activate failed: {e}"))?;
+                    let wave = unsafe { client.GetMixFormat() }
+                        .map_err(|e| format!("WASAPI render GetMixFormat failed: {e}"))?;
+                    let fmt = unsafe { WaveFmt::from_ptr(wave) };
+                    let init_res = match fmt {
+                        Some(_) => unsafe {
+                            client.Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                buffer_hns,
+                                0,
+                                wave,
+                                None,
+                            )
+                        },
+                        None => {
+                            unsafe { CoTaskMemFree(Some(wave.cast())) };
+                            return Err("WASAPI render mix format unsupported".into());
+                        }
+                    };
+                    unsafe { CoTaskMemFree(Some(wave.cast())) };
+                    init_res.map_err(|e| format!("WASAPI render Initialize(buf={buffer_hns}) failed: {e}"))?;
+                    Ok((client, fmt.unwrap()))
+                };
+                let (client, fmt) = try_init_render(400_000).or_else(|_| try_init_render(0))?;
+                unsafe { client.SetEventHandle(data_event.0) }
+                    .map_err(|e| format!("WASAPI render SetEventHandle failed: {e}"))?;
+                let buffer_frames = unsafe { client.GetBufferSize() }
+                    .map_err(|e| format!("WASAPI render GetBufferSize failed: {e}"))? as usize;
+                let render: IAudioRenderClient = unsafe { client.GetService() }
+                    .map_err(|e| format!("WASAPI render GetService failed: {e}"))?;
+                unsafe { client.Start() }
+                    .map_err(|e| format!("WASAPI render Start failed: {e}"))?;
                 let mut resampler = LinearResampler::new(44_100, fmt.rate);
                 let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(fmt.rate as usize);
                 let mut current_utterance: Option<String> = None;
@@ -1100,7 +1258,7 @@ mod wasapi_impl {
 
                     let padding = match unsafe { client.GetCurrentPadding() } {
                         Ok(p) => p as usize,
-                        Err(_) => return None,
+                        Err(e) => return Err(format!("WASAPI render GetCurrentPadding failed: {e}")),
                     };
                     let avail = buffer_frames.saturating_sub(padding);
                     if avail == 0 {
@@ -1142,7 +1300,7 @@ mod wasapi_impl {
 
                     let ptr = match unsafe { render.GetBuffer(avail as u32) } {
                         Ok(p) => p,
-                        Err(_) => return None,
+                        Err(e) => return Err(format!("WASAPI render GetBuffer failed: {e}")),
                     };
                     let target_gain = shared.volume();
                     let mut energy_sq = 0.0f32;
@@ -1201,9 +1359,13 @@ mod wasapi_impl {
                     }
                 }
                 let _ = unsafe { client.Stop() };
-                Some(())
+                Ok(())
             })();
-            if ok.is_none() && !stop.load(Ordering::Acquire) {
+            if let Err(err_msg) = ok && !stop.load(Ordering::Acquire) {
+                let _ = shared.events.send(AudioEvent::DeviceError {
+                    kind: "output",
+                    message: err_msg,
+                });
                 let wait = [stop_event.0];
                 unsafe {
                     let _ = WaitForMultipleObjects(&wait, false, backoff.as_millis() as u32);
@@ -1233,6 +1395,58 @@ mod tests {
         let mut out = Vec::new();
         r.process_f32_to_i16(&input, &mut out);
         assert!((out.len() as i32 - 16_000).abs() <= 2);
+    }
+
+    #[test]
+    fn streaming_normalizer_passthrough_and_resampling() {
+        // 16 kHz mono passthrough
+        let mut n16 = StreamingPcm16Normalizer::new(16_000, 1).unwrap();
+        assert!(!n16.resampled());
+        let raw_16: Vec<u8> = (0..320i16).flat_map(|i| i.to_le_bytes()).collect();
+        assert_eq!(n16.feed(&raw_16).unwrap(), raw_16);
+
+        // Odd byte length rejected
+        assert!(n16.feed(&[0u8; 3]).is_err());
+
+        // 48 kHz mono -> 16 kHz across 20 ms split chunks (960 samples = 1920 bytes)
+        let mut n48 = StreamingPcm16Normalizer::new(48_000, 1).unwrap();
+        assert!(n48.resampled());
+        let freq = 440.0f32;
+        let samples_48: Vec<i16> = (0..48_000)
+            .map(|i| ((2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin() * 16_000.0) as i16)
+            .collect();
+        let bytes_48: Vec<u8> = samples_48.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut out_48 = Vec::new();
+        for chunk in bytes_48.chunks(1920) {
+            out_48.extend_from_slice(&n48.feed(chunk).unwrap());
+        }
+        let out_samples_48: Vec<i16> = out_48
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert!((out_samples_48.len() as i32 - 16_000).abs() <= 4);
+        // Zero-crossing count for 440 Hz over 1 s should be ~880.
+        let zc = out_samples_48
+            .windows(2)
+            .filter(|w| (w[0] < 0 && w[1] >= 0) || (w[0] >= 0 && w[1] < 0))
+            .count();
+        assert!((zc as i32 - 880).abs() <= 10, "unexpected zero crossings: {zc}");
+
+        // 44.1 kHz stereo -> 16 kHz mono
+        let mut n44 = StreamingPcm16Normalizer::new(44_100, 2).unwrap();
+        let bytes_44: Vec<u8> = (0..44_100)
+            .flat_map(|i| {
+                let s = ((i as f32 * 0.05).sin() * 12_000.0) as i16;
+                let b = s.to_le_bytes();
+                [b[0], b[1], b[0], b[1]]
+            })
+            .collect();
+        let mut out_44 = Vec::new();
+        for chunk in bytes_44.chunks(4000) {
+            out_44.extend_from_slice(&n44.feed(chunk).unwrap());
+        }
+        let out_len_44 = out_44.len() / 2;
+        assert!((out_len_44 as i32 - 16_000).abs() <= 8);
     }
 
     #[test]

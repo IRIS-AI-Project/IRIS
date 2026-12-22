@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex as SyncMutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -94,15 +94,53 @@ impl IncrementalSegmenter {
     }
 }
 
+/// Safe, privacy-preserving operational diagnostics for the voice pipeline.
+/// Never stores raw PCM samples, user audio recordings, or credentials.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct VoiceDiagnostics {
+    pub mode: Option<String>,
+    pub source_sample_rate: u32,
+    pub canonical_sample_rate: u32,
+    pub channels: u16,
+    pub resampled: bool,
+    pub input_frames: u64,
+    pub input_bytes: u64,
+    pub canonical_samples: u64,
+    pub non_silent_frames: u64,
+    pub last_rms: f32,
+    pub vad_provider: Option<String>,
+    pub vad_fallback_reason: Option<String>,
+    pub speech_starts: u64,
+    pub turn_candidates: u64,
+    pub turn_completions: u64,
+    pub transcripts: u64,
+    pub last_stt_ms: Option<u64>,
+    pub utterances_started: u64,
+    pub tts_segments_synthesized: u64,
+    pub tts_segments_sent: u64,
+    pub tts_errors: u64,
+    pub last_tts_ms: Option<u64>,
+    pub playback_started: u64,
+    pub playback_finished: u64,
+    pub playback_underruns: u64,
+    pub cancels: u64,
+    pub errors: u64,
+    pub last_stage: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Manages native audio I/O lifecycle, voice state transitions, latency metrics,
 /// and IPC state broadcasting for IrisTiny / Bloom.
 pub struct VoiceRuntime {
     pub shared: Arc<AudioShared>,
     pub active: Arc<AtomicBool>,
+    pub ws_input_sessions: Arc<AtomicUsize>,
+    pub browser_speaking: Arc<AtomicBool>,
     pub generation: AtomicU64,
     pub phase_tx: watch::Sender<IrisBloomState>,
     pub phase_rx: watch::Receiver<IrisBloomState>,
     pub last_error: SyncMutex<Option<String>>,
+    pub diagnostics: SyncMutex<VoiceDiagnostics>,
     pub latency: SyncMutex<VecDeque<LatencySample>>,
     session_id: SyncMutex<Option<String>>,
     cancel: SyncMutex<Option<CancellationToken>>,
@@ -124,10 +162,13 @@ impl VoiceRuntime {
         Self {
             shared: AudioShared::new(),
             active: Arc::new(AtomicBool::new(false)),
+            ws_input_sessions: Arc::new(AtomicUsize::new(0)),
+            browser_speaking: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
             phase_tx,
             phase_rx,
             last_error: SyncMutex::new(None),
+            diagnostics: SyncMutex::new(VoiceDiagnostics::default()),
             latency: SyncMutex::new(VecDeque::with_capacity(64)),
             session_id: SyncMutex::new(None),
             cancel: SyncMutex::new(None),
@@ -137,12 +178,45 @@ impl VoiceRuntime {
         }
     }
 
+    pub fn is_any_voice_active(&self) -> bool {
+        self.active.load(Ordering::Acquire) || self.ws_input_sessions.load(Ordering::Acquire) > 0
+    }
+
+    pub fn set_browser_speaking(&self, speaking: bool) {
+        self.browser_speaking.store(speaking, Ordering::Release);
+    }
+
+    pub fn is_browser_speaking(&self) -> bool {
+        self.browser_speaking.load(Ordering::Acquire)
+    }
+
+    pub fn update_diagnostics(&self, f: impl FnOnce(&mut VoiceDiagnostics)) {
+        if let Ok(mut d) = self.diagnostics.lock() {
+            f(&mut d);
+        }
+    }
+
+    pub fn diagnostics_json(&self) -> Value {
+        let d = self
+            .diagnostics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        json!({
+            "active_native": self.active.load(Ordering::Acquire),
+            "ws_input_sessions": self.ws_input_sessions.load(Ordering::Acquire),
+            "browser_speaking": self.browser_speaking.load(Ordering::Acquire),
+            "native_speaking": self.shared.is_speaking(),
+            "diagnostics": d,
+        })
+    }
+
     pub fn set_phase(&self, phase: IrisBloomPhase, iris_speaking: bool) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
         let state = IrisBloomState {
             phase,
             iris_speaking,
-            voice_active: self.active.load(Ordering::Acquire),
+            voice_active: self.is_any_voice_active(),
             muted: self.shared.is_muted(),
             speech_energy: self.shared.speech_energy(),
             generation,
@@ -152,9 +226,9 @@ impl VoiceRuntime {
 
     pub fn bloom_state(&self) -> IrisBloomState {
         let mut s = self.phase_rx.borrow().clone();
-        s.voice_active = self.active.load(Ordering::Acquire);
+        s.voice_active = self.is_any_voice_active();
         s.muted = self.shared.is_muted();
-        s.iris_speaking = self.shared.is_speaking();
+        s.iris_speaking = self.shared.is_speaking() || self.browser_speaking.load(Ordering::Acquire);
         s.speech_energy = self.shared.speech_energy();
         s
     }
@@ -176,6 +250,11 @@ impl VoiceRuntime {
 
     pub fn state_json(&self) -> Value {
         let state = self.bloom_state();
+        let diag = self
+            .diagnostics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         json!({
             "active": state.voice_active,
             "muted": state.muted,
@@ -187,6 +266,14 @@ impl VoiceRuntime {
             "output_device_id": self.shared.output_device.lock().map(|g| g.clone()).unwrap_or_default(),
             "session_id": self.session_id.lock().map(|g| g.clone()).unwrap_or_default(),
             "native_audio": cfg!(windows),
+            "ws_input_sessions": self.ws_input_sessions.load(Ordering::Acquire),
+            "diagnostics": {
+                "last_stage": diag.last_stage,
+                "vad_provider": diag.vad_provider,
+                "transcripts": diag.transcripts,
+                "tts_segments_sent": diag.tts_segments_sent,
+                "last_error": diag.last_error,
+            },
             "error": self.last_error.lock().map(|g| g.clone()).unwrap_or_default(),
         })
     }
@@ -360,14 +447,66 @@ impl Drop for VoiceInput {
         }
     }
 }
+#[derive(Clone, Debug)]
+pub enum FeedEvent {
+    SpeechStarted,
+    VadFallback { reason: String },
+    TurnCandidate,
+    TurnPending,
+    TurnCompleted { forced: bool, provider: &'static str },
+    Finalizing,
+    Transcript { raw: String, stt_ms: u64, audio_ms: u64 },
+}
+
 impl Models {
     pub fn input(self: &Arc<Self>) -> Result<VoiceInput> {
         let epoch = self.epoch(Kind::Stt)?;
+        let token = epoch.child_token();
+        let lease = self.input_lock.clone().try_acquire_owned()?;
+        if let Ok(mut slot) = self.input_cancel.lock() {
+            *slot = Some(token.clone());
+        }
         Ok(VoiceInput {
             gate: Gate::configured(),
             models: self.clone(),
-            _lease: self.input_lock.clone().try_acquire_owned()?,
-            epoch,
+            _lease: lease,
+            epoch: token,
+            pending: VecDeque::new(),
+            audio: Vec::new(),
+            speech: false,
+            onset: 0,
+            silence: 0,
+            checked: false,
+            energy: std::env::var("VOICE_VAD_PROVIDER").as_deref() == Ok("energy"),
+            first: true,
+            next_prefix: 28 * 32000,
+            prefix: None,
+        })
+    }
+
+    /// Acquires the single voice input lease, cancelling any stale WebSocket input
+    /// owner and waiting briefly for clean handoff on rapid reconnects.
+    pub async fn input_replaceable(self: &Arc<Self>) -> Result<VoiceInput> {
+        let epoch = self.epoch(Kind::Stt)?;
+        let prev = self.input_cancel.lock().ok().and_then(|mut g| g.take());
+        if let Some(tok) = prev {
+            tok.cancel();
+        }
+        let lease = tokio::time::timeout(
+            std::time::Duration::from_millis(750),
+            self.input_lock.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Voice input lease busy"))??;
+        let token = epoch.child_token();
+        if let Ok(mut slot) = self.input_cancel.lock() {
+            *slot = Some(token.clone());
+        }
+        Ok(VoiceInput {
+            gate: Gate::configured(),
+            models: self.clone(),
+            _lease: lease,
+            epoch: token,
             pending: VecDeque::new(),
             audio: Vec::new(),
             speech: false,
@@ -389,6 +528,9 @@ impl VoiceInput {
     pub fn energy_fallback(&self) -> bool {
         self.energy
     }
+    pub fn active_vad_provider(&self) -> &'static str {
+        if self.energy { "energy" } else { "silero" }
+    }
     pub fn speaking(&self) -> bool {
         self.speech
     }
@@ -401,7 +543,68 @@ impl VoiceInput {
         self.gate.end = end_ms * 16;
     }
 
+    pub async fn flush(&mut self) -> Result<Vec<FeedEvent>> {
+        self.valid()?;
+        let mut events = Vec::new();
+        if !self.speech || self.audio.len() < 8_000 {
+            self.audio.clear();
+            self.pending.clear();
+            self.speech = false;
+            self.onset = 0;
+            self.silence = 0;
+            self.checked = false;
+            return Ok(events);
+        }
+        let size = self.audio.len();
+        let tail = size.saturating_sub(self.silence.saturating_sub(self.gate.post) * 2);
+        if tail >= 320 {
+            events.push(FeedEvent::TurnCompleted {
+                forced: true,
+                provider: "stop-flush",
+            });
+            events.push(FeedEvent::Finalizing);
+            if let Some(t) = self.prefix.take() {
+                let _ = t.await;
+            }
+            self.valid()?;
+            let stt_started = Instant::now();
+            let (m, _) = self
+                .models
+                .request(Kind::Stt, json!({}), &self.audio[..tail])
+                .await?;
+            self.valid()?;
+            let stt_ms = stt_started.elapsed().as_millis() as u64;
+            let audio_ms = (tail / 32) as u64;
+            if let Some(text) = m["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                events.push(FeedEvent::Transcript {
+                    raw: text.to_owned(),
+                    stt_ms,
+                    audio_ms,
+                });
+            }
+        }
+        self.audio.clear();
+        self.pending.clear();
+        self.speech = false;
+        self.onset = 0;
+        self.silence = 0;
+        self.checked = false;
+        self.next_prefix = 28 * 32000;
+        Ok(events)
+    }
+
     pub async fn feed(&mut self, data: &[u8]) -> Result<Vec<String>> {
+        let events = self.feed_detailed(data).await?;
+        Ok(events
+            .into_iter()
+            .filter_map(|ev| match ev {
+                FeedEvent::Transcript { raw, .. } => Some(raw),
+                _ => None,
+            })
+            .collect())
+    }
+
+    pub async fn feed_detailed(&mut self, data: &[u8]) -> Result<Vec<FeedEvent>> {
         self.valid()?;
         ensure!(data.len() % 2 == 0 && data.len() <= 45 * 32000);
         self.pending.extend(data);
@@ -414,22 +617,40 @@ impl VoiceInput {
         let batch: Vec<u8> = self.pending.drain(..batch_bytes).collect();
         let mut scores: Vec<Option<f64>> = vec![None; ready_frames];
         if !self.energy {
-            if let Ok((m, _)) = self
+            let vad_res = self
                 .models
                 .request(Kind::Vad, json!({"reset": self.first}), &batch)
-                .await
-            {
-                if let Some(arr) = m["scores"].as_array() {
-                    if arr.len() == ready_frames {
-                        for (i, v) in arr.iter().enumerate() {
-                            scores[i] = v.as_f64();
+                .await;
+            self.valid()?;
+            let mut fallback_reason: Option<String> = None;
+            match vad_res {
+                Ok((m, _)) => {
+                    if let Some(arr) = m["scores"].as_array() {
+                        if arr.len() == ready_frames {
+                            for (i, v) in arr.iter().enumerate() {
+                                scores[i] = v.as_f64();
+                            }
+                        } else {
+                            fallback_reason = Some(format!(
+                                "Silero VAD returned {} scores for {} frames",
+                                arr.len(),
+                                ready_frames
+                            ));
                         }
+                    } else {
+                        fallback_reason = Some("Silero VAD returned invalid scores".into());
                     }
                 }
+                Err(err) => {
+                    fallback_reason = Some(err.to_string());
+                }
             }
-            self.valid()?;
             if scores.iter().all(Option::is_none) {
                 self.energy = true;
+                results.push(FeedEvent::VadFallback {
+                    reason: fallback_reason
+                        .unwrap_or_else(|| "Silero VAD unavailable; using energy VAD".into()),
+                });
             }
             self.first = false;
         }
@@ -447,11 +668,15 @@ impl VoiceInput {
                 (rms, self.gate.energy)
             };
             if !self.speech {
+                let was_speech = self.speech;
                 self.onset = if value >= start { self.onset + 512 } else { 0 };
                 if self.audio.len() > self.gate.pre {
                     self.audio.drain(..self.audio.len() - self.gate.pre);
                 }
                 self.speech = self.onset >= required.max(1);
+                if !was_speech && self.speech {
+                    results.push(FeedEvent::SpeechStarted);
+                }
             }
             self.audio.extend_from_slice(frame);
             if !self.speech {
@@ -475,6 +700,8 @@ impl VoiceInput {
             }
             let tail = size.saturating_sub(self.silence.saturating_sub(self.gate.post) * 2);
             let mut finish = size >= 45 * 32000 || self.silence >= 40000;
+            let mut forced_turn = finish;
+            let mut turn_provider: &'static str = if finish { "forced-timeout" } else { "smart-turn" };
             if !finish
                 && !self.checked
                 && self.silence
@@ -485,28 +712,50 @@ impl VoiceInput {
                     }
             {
                 self.checked = true;
+                results.push(FeedEvent::TurnCandidate);
                 finish = match self
                     .models
                     .request(Kind::Turn, json!({}), &self.audio[..tail])
                     .await
                 {
                     Ok((m, _)) => m["complete"] == true,
-                    Err(_) => true,
+                    Err(_) => {
+                        forced_turn = true;
+                        turn_provider = "silence-fallback";
+                        true
+                    }
                 };
                 self.valid()?;
+                if !finish {
+                    results.push(FeedEvent::TurnPending);
+                }
             }
             if finish {
                 if let Some(t) = self.prefix.take() {
                     let _ = t.await;
                 }
                 self.valid()?;
-                let (m, _) = self
-                    .models
-                    .request(Kind::Stt, json!({}), &self.audio[..tail])
-                    .await?;
-                self.valid()?;
-                if let Some(text) = m["text"].as_str().filter(|s| !s.is_empty()) {
-                    results.push(text.to_string())
+                if tail >= 320 {
+                    results.push(FeedEvent::TurnCompleted {
+                        forced: forced_turn,
+                        provider: turn_provider,
+                    });
+                    results.push(FeedEvent::Finalizing);
+                    let stt_started = Instant::now();
+                    let (m, _) = self
+                        .models
+                        .request(Kind::Stt, json!({}), &self.audio[..tail])
+                        .await?;
+                    self.valid()?;
+                    let stt_ms = stt_started.elapsed().as_millis() as u64;
+                    let audio_ms = (tail / 32) as u64;
+                    if let Some(text) = m["text"].as_str().filter(|s| !s.trim().is_empty()) {
+                        results.push(FeedEvent::Transcript {
+                            raw: text.to_string(),
+                            stt_ms,
+                            audio_ms,
+                        });
+                    }
                 }
                 self.audio.clear();
                 self.speech = false;

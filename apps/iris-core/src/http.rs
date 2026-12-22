@@ -155,6 +155,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/voice/volume", axum::routing::put(voice_volume))
         .route("/voice/preview", post(voice_preview))
         .route("/debug/voice/latency", get(voice_latency))
+        .route("/debug/voice/diagnostics", get(voice_diagnostics))
         .route("/ui/state", get(get_ui_state).put(put_ui_state))
         .route("/avatar/status", get(avatar_status))
         .route("/avatar/overlay", get(avatar_overlay_get).put(avatar_overlay_put))
@@ -476,6 +477,23 @@ async fn voice_latency(State(core): State<Arc<Core>>, Query(q): Query<EventQuery
     Json(core.voice.latency_snapshot(q.limit.unwrap_or(30) as usize))
 }
 
+async fn voice_diagnostics(State(core): State<Arc<Core>>) -> HttpResult {
+    let mut diag = core.voice.diagnostics_json();
+    diag["models_runtime"] = core.models.list();
+    if let Ok(rd) = core.readiness(false).await {
+        diag["readiness"] = json!({
+            "phase": rd["phase"],
+            "stt": rd["stt"],
+            "vad": rd["vad"],
+            "turn": rd["turn"],
+            "tts": rd["tts"],
+            "live_ready": rd["live_ready"],
+            "voice_preparation": rd["voice_preparation"],
+        });
+    }
+    Ok(Json(diag))
+}
+
 async fn voice_preview(State(core): State<Arc<Core>>) -> std::result::Result<Response, HttpError> {
     let settings = core.settings().await?;
     let epoch = core
@@ -690,6 +708,235 @@ async fn avatar_socket(
     }))
 }
 
+struct WsInputGuard(Arc<crate::voice::VoiceRuntime>);
+impl Drop for WsInputGuard {
+    fn drop(&mut self) {
+        self.0
+            .ws_input_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if !self.0.is_any_voice_active() && !self.0.is_browser_speaking() {
+            self.0.set_phase(iris_ipc::IrisBloomPhase::Idle, false);
+        }
+    }
+}
+
+fn pcm16_rms(bytes: &[u8]) -> f32 {
+    let n = bytes.len() / 2;
+    if n == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for pair in bytes.chunks_exact(2) {
+        let s = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+        sum += s * s;
+    }
+    (sum / n as f64).sqrt() as f32
+}
+
+async fn dispatch_feed_events(
+    socket: &mut WebSocket,
+    core: &Arc<Core>,
+    session: &str,
+    generation: u64,
+    events: Vec<crate::voice::FeedEvent>,
+) -> bool {
+    use crate::voice::FeedEvent;
+    for ev in events {
+        match ev {
+            FeedEvent::SpeechStarted => {
+                core.voice.update_diagnostics(|d| {
+                    d.speech_starts += 1;
+                    d.last_stage = Some("speech_started".into());
+                });
+                core.voice
+                    .set_phase(iris_ipc::IrisBloomPhase::Listening, false);
+                if !send(
+                    socket,
+                    json!({"type": "voice.input.speech_started", "generation": generation}),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::VadFallback { reason } => {
+                core.voice.update_diagnostics(|d| {
+                    d.vad_provider = Some("energy".into());
+                    d.vad_fallback_reason = Some(reason.clone());
+                    d.last_stage = Some("vad_fallback".into());
+                });
+                core.events.publish(
+                    "voice.vad_fallback",
+                    "warning",
+                    "Silero VAD unavailable; energy fallback active",
+                    json!({"session_id": session, "active_provider": "energy", "reason": reason}),
+                );
+                if !send(
+                    socket,
+                    json!({
+                        "type": "voice.input.vad_changed",
+                        "reason": reason,
+                        "vad": {
+                            "configured_provider": "silero",
+                            "active_provider": "energy",
+                            "ready": false,
+                            "fallback": true,
+                            "error": reason,
+                        }
+                    }),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::TurnCandidate => {
+                core.voice.update_diagnostics(|d| {
+                    d.turn_candidates += 1;
+                    d.last_stage = Some("turn_candidate".into());
+                });
+                if !send(
+                    socket,
+                    json!({"type": "conversation.turn_candidate", "generation": generation}),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::TurnPending => {
+                core.voice.update_diagnostics(|d| {
+                    d.last_stage = Some("endpoint_pending".into());
+                });
+                if !send(
+                    socket,
+                    json!({"type": "conversation.phase", "phase": "endpoint_pending", "generation": generation}),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::TurnCompleted { forced, provider } => {
+                core.voice.update_diagnostics(|d| {
+                    d.turn_completions += 1;
+                    d.last_stage = Some("turn_completed".into());
+                });
+                if !send(
+                    socket,
+                    json!({
+                        "type": "conversation.turn_completed",
+                        "generation": generation,
+                        "complete": true,
+                        "provider": provider,
+                        "fallback": forced,
+                        "phase": "transcribing",
+                    }),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::Finalizing => {
+                core.voice.update_diagnostics(|d| {
+                    d.last_stage = Some("finalizing".into());
+                });
+                if !send(
+                    socket,
+                    json!({"type": "voice.input.finalizing", "generation": generation}),
+                )
+                .await
+                {
+                    return false;
+                }
+            }
+            FeedEvent::Transcript {
+                raw,
+                stt_ms,
+                audio_ms,
+            } => {
+                let terms = crate::dictionaries::for_voice(&core.config.profile, true);
+                let text = crate::dictionaries::correct_stt(&raw, &terms);
+                if text.trim().is_empty() {
+                    continue;
+                }
+                core.voice.update_diagnostics(|d| {
+                    d.transcripts += 1;
+                    d.last_stt_ms = Some(stt_ms);
+                    d.last_stage = Some("transcript".into());
+                });
+                core.voice
+                    .set_phase(iris_ipc::IrisBloomPhase::Processing, false);
+                core.events.publish(
+                    "voice.transcript.final",
+                    "info",
+                    "Voice transcript finalized",
+                    json!({"session_id": session, "text": text, "stt_ms": stt_ms, "audio_ms": audio_ms}),
+                );
+                if !send(
+                    socket,
+                    json!({
+                        "type": "voice.input.transcript",
+                        "transcript": text,
+                        "raw_transcript": raw,
+                        "generation": generation,
+                        "stt_ms": stt_ms,
+                    }),
+                )
+                .await
+                {
+                    return false;
+                }
+                match core
+                    .chat(
+                        Chat {
+                            session_id: session.to_owned(),
+                            message: text,
+                            client_message_id: None,
+                        },
+                        true,
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        if resp["editor_intent"].is_object()
+                            && resp["editor_revision"].is_number()
+                            && !send(
+                                socket,
+                                json!({
+                                    "type": "text_editor.intent",
+                                    "editor_intent": resp["editor_intent"],
+                                    "editor_revision": resp["editor_revision"],
+                                }),
+                            )
+                            .await
+                        {
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        core.voice.update_diagnostics(|d| {
+                            d.errors += 1;
+                            d.last_stage = Some("chat_error".into());
+                            d.last_error = Some(err.detail.to_owned());
+                        });
+                        if !send(
+                            socket,
+                            json!({"type": "voice.input.error", "message": err.detail}),
+                        )
+                        .await
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 async fn voice_input_socket(
     State(core): State<Arc<Core>>,
     Path(session): Path<String>,
@@ -706,44 +953,195 @@ async fn voice_input_socket(
     core.check_session(&session)
         .await
         .map_err(|_| HttpError::new(StatusCode::FORBIDDEN, "Session is no longer active"))?;
+    if core.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+        core.stop_native_voice();
+    }
     let mut input = core
         .models
-        .input()
+        .input_replaceable()
+        .await
         .map_err(|_| HttpError::unavailable("Voice input unavailable or already active"))?;
+    core.voice
+        .ws_input_sessions
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _ws_guard = WsInputGuard(core.voice.clone());
     Ok(socket
         .max_message_size(256 * 1024)
         .on_upgrade(move |mut socket| async move {
+            let _guard = _ws_guard;
             let shutdown = core.shutdown_token();
             let mut started = false;
+            let mut normalizer: Option<crate::audio::StreamingPcm16Normalizer> = None;
+            let mut generation = 1u64;
+            core.voice
+                .set_phase(iris_ipc::IrisBloomPhase::Listening, false);
             loop {
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     frame = socket.recv() => match frame {
                         Some(Ok(Message::Binary(bytes))) if started => {
-                            if let Ok(texts) = input.feed(&bytes).await {
-                                for transcript in texts {
-                                    if !send(&mut socket, json!({
-                                        "type": "voice.transcript.final",
-                                        "transcript": transcript,
-                                    })).await {
-                                        return;
+                            if bytes.len() % 2 != 0 {
+                                core.voice.update_diagnostics(|d| {
+                                    d.errors += 1;
+                                    d.last_error = Some("PCM16 frame has an odd byte length".into());
+                                });
+                                if !send(&mut socket, json!({
+                                    "type": "voice.input.error",
+                                    "message": "PCM16 frame has an odd byte length",
+                                })).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            let canonical = match normalizer.as_mut() {
+                                Some(norm) => match norm.feed(&bytes) {
+                                    Ok(data) => data,
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        core.voice.update_diagnostics(|d| {
+                                            d.errors += 1;
+                                            d.last_error = Some(msg.clone());
+                                        });
+                                        if !send(&mut socket, json!({
+                                            "type": "voice.input.error",
+                                            "message": msg,
+                                        })).await {
+                                            break;
+                                        }
+                                        continue;
                                     }
-                                    let _ = core.chat(Chat {
-                                        session_id: session.clone(),
-                                        message: transcript,
-                                        client_message_id: None,
-                                    }, true).await;
+                                },
+                                None => {
+                                    if !send(&mut socket, json!({
+                                        "type": "voice.input.error",
+                                        "message": "PCM input session has not started",
+                                    })).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            };
+                            if canonical.is_empty() {
+                                continue;
+                            }
+                            let rms = pcm16_rms(&canonical);
+                            core.voice.update_diagnostics(|d| {
+                                d.input_frames += 1;
+                                d.input_bytes += bytes.len() as u64;
+                                d.canonical_samples += (canonical.len() / 2) as u64;
+                                d.last_rms = rms;
+                                if rms > 0.005 {
+                                    d.non_silent_frames += 1;
+                                }
+                            });
+                            match input.feed_detailed(&canonical).await {
+                                Ok(events) => {
+                                    if !events.is_empty() {
+                                        generation += 1;
+                                        if !dispatch_feed_events(&mut socket, &core, &session, generation, events).await {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    core.voice.update_diagnostics(|d| {
+                                        d.errors += 1;
+                                        d.last_stage = Some("feed_error".into());
+                                        d.last_error = Some(msg.clone());
+                                    });
+                                    let _ = send(&mut socket, json!({
+                                        "type": "voice.input.error",
+                                        "message": msg,
+                                    })).await;
+                                    if msg.contains("expired") || msg.contains("suspended") {
+                                        break;
+                                    }
                                 }
                             }
                         }
                         Some(Ok(Message::Text(text))) => {
                             if let Ok(v) = serde_json::from_str::<Value>(&text) {
                                 if v["type"] == "voice.input.start" {
-                                    started = true;
-                                    if !send(&mut socket, json!({"type": "voice.input.ready"})).await {
-                                        break;
+                                    let sample_rate = v["sample_rate"].as_u64().unwrap_or(16_000) as u32;
+                                    let channels = v["channels"].as_u64().unwrap_or(1) as u16;
+                                    let format = v["format"].as_str().unwrap_or("pcm_s16le");
+                                    let capture_profile = v["capture_profile"].as_str().unwrap_or("live");
+                                    if format != "pcm_s16le" {
+                                        let msg = format!("Unsupported PCM format: {format}");
+                                        core.voice.update_diagnostics(|d| {
+                                            d.errors += 1;
+                                            d.last_error = Some(msg.clone());
+                                        });
+                                        let _ = send(&mut socket, json!({"type": "voice.input.error", "message": msg})).await;
+                                        continue;
+                                    }
+                                    match crate::audio::StreamingPcm16Normalizer::new(sample_rate, channels) {
+                                        Ok(norm) => {
+                                            let resampled = norm.resampled();
+                                            normalizer = Some(norm);
+                                            if let Ok(settings) = core.settings().await {
+                                                let tol = settings["live_conversation_pause_tolerance"]
+                                                    .as_str()
+                                                    .unwrap_or("natural");
+                                                input.feed_with_pause_tolerance(tol);
+                                            }
+                                            let vad_provider = input.active_vad_provider();
+                                            let turn_ready = core.models.status(crate::models::Kind::Turn)["status"] == "ready";
+                                            core.voice.update_diagnostics(|d| {
+                                                d.mode = Some("websocket".into());
+                                                d.source_sample_rate = sample_rate;
+                                                d.canonical_sample_rate = 16_000;
+                                                d.channels = channels;
+                                                d.resampled = resampled;
+                                                d.vad_provider = Some(vad_provider.into());
+                                                d.last_stage = Some("ready".into());
+                                            });
+                                            started = true;
+                                            if !send(&mut socket, json!({
+                                                "type": "voice.input.ready",
+                                                "protocol_version": 3,
+                                                "source_sample_rate": sample_rate,
+                                                "canonical_sample_rate": 16_000,
+                                                "sample_rate": 16_000,
+                                                "channels": 1,
+                                                "format": "pcm_s16le",
+                                                "resampled": resampled,
+                                                "capture_profile": capture_profile,
+                                                "vad": {
+                                                    "configured_provider": "silero",
+                                                    "active_provider": vad_provider,
+                                                    "provider": vad_provider,
+                                                    "ready": vad_provider == "silero",
+                                                    "fallback": vad_provider != "silero",
+                                                },
+                                                "turn_detector": {
+                                                    "provider": "smart-turn",
+                                                    "ready": turn_ready,
+                                                    "fallback": !turn_ready,
+                                                },
+                                            })).await {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let msg = err.to_string();
+                                            core.voice.update_diagnostics(|d| {
+                                                d.errors += 1;
+                                                d.last_error = Some(msg.clone());
+                                            });
+                                            let _ = send(&mut socket, json!({"type": "voice.input.error", "message": msg})).await;
+                                        }
                                     }
                                 } else if v["type"] == "voice.input.stop" {
+                                    if started {
+                                        if let Ok(events) = input.flush().await {
+                                            if !events.is_empty() {
+                                                generation += 1;
+                                                let _ = dispatch_feed_events(&mut socket, &core, &session, generation, events).await;
+                                            }
+                                        }
+                                    }
                                     break;
                                 }
                             }

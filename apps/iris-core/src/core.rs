@@ -258,6 +258,7 @@ impl Core {
             core.models.clone(),
             core.shutdown.clone(),
             core.voice.active.clone(),
+            core.voice.ws_input_sessions.clone(),
         );
         crate::coding::start(&core);
         crate::pipe_ipc::spawn(core.clone());

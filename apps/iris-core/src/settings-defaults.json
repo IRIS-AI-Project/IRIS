@@ -25,9 +25,9 @@
   "voice_volume": 1.0,
   "voice_muted": false,
   "voice_vad": {
-    "configured_provider": "energy",
+    "configured_provider": "silero",
     "active_provider": null,
-    "provider": "energy",
+    "provider": "silero",
     "ready": false,
     "fallback": false,
     "fallback_reason": null,

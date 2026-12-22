@@ -180,6 +180,7 @@ pub struct Models {
     pub root: PathBuf,
     slots: [Slot; 6],
     pub(crate) input_lock: Arc<Semaphore>,
+    pub(crate) input_cancel: Mutex<Option<CancellationToken>>,
     budget: Semaphore,
     limit: usize,
     transition: AsyncMutex<()>,
@@ -224,6 +225,7 @@ impl Models {
             transition: AsyncMutex::new(()),
             budget: Semaphore::new(limit),
             input_lock: Arc::new(Semaphore::new(1)),
+            input_cancel: Mutex::new(None),
             slots: Default::default(),
             seq: AtomicU64::new(1),
             wake_reaper: Notify::new(),
@@ -273,18 +275,19 @@ impl Models {
         models: Arc<Self>,
         shutdown: CancellationToken,
         voice_active: Arc<AtomicBool>,
+        ws_input_sessions: Arc<std::sync::atomic::AtomicUsize>,
     ) {
         tokio::spawn(async move {
             loop {
                 let mut next_wait: Option<Duration> = None;
                 let now = Instant::now();
+                let any_voice = voice_active.load(Ordering::Acquire)
+                    || ws_input_sessions.load(Ordering::Acquire) > 0;
                 for k in [Kind::E5, Kind::Tts, Kind::Accent] {
                     let Some(ttl) = Self::idle_ttl(k) else {
                         continue;
                     };
-                    if matches!(k, Kind::Tts | Kind::Accent)
-                        && voice_active.load(Ordering::Acquire)
-                    {
+                    if matches!(k, Kind::Tts | Kind::Accent) && any_voice {
                         continue;
                     }
                     let slot = &models.slots[k as usize];
