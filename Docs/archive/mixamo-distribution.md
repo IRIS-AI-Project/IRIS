@@ -1,17 +1,17 @@
 <p>
-  <img align="right" src="media/guide/flight.png" height="84" alt="">
-  <a href="../README.md"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  <img align="right" src="../media/guide/flight.png" height="84" alt="">
+  <a href="../../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
   </picture></a>
 </p>
 
-[Документация](index.md) / [История](index.md#измерения-и-история) / Mixamo
+[Документация](../index.md) / [Архив](README.md) / Mixamo
 
 # Mixamo — схема публикации исходников и приложения
 
 > [!NOTE]
-> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../../CHANGELOG.md) · [Текущий статус](../MILESTONES.md)
 
 Решение владельца от 20 октября 2026 года: сохранить текущие анимации и
 разделить публичные исходники кода и поставку готового приложения.
@@ -32,7 +32,7 @@
    оригинальных или восстановленных ресурсов Mixamo. Отсутствие такой кнопки
    не является гарантией невозможности извлечения данных из Unity.
 
-Лицензия кода сейчас — [Apache-2.0](../LICENSE). MIT/GPL предложены как варианты;
+Лицензия кода сейчас — [Apache-2.0](../../LICENSE). MIT/GPL предложены как варианты;
 конкретное перелицензирование этим решением не выбрано. Ресурсы Mixamo
 не включаются в открытую лицензию кода независимо от её выбора.
 
@@ -72,7 +72,7 @@
 для обычного воспроизведения анимаций через Animator. Для создания, обучения,
 тестирования и улучшения AI/ML клипы и производные кривые не используются.
 Отдельной раздачи FBX или клипов нет. Состав итоговой установки нужно сверить
-с этой схемой поставки. [Путь клипов в Unity](../apps/avatar-unity/Assets/NeuroAsistAvatar/Editor/AvatarGestureLibrary.cs).
+с этой схемой поставки. [Путь клипов в Unity](../../archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Editor/AvatarGestureLibrary.cs).
 
 ## Приёмка перед публикацией
 
@@ -81,7 +81,7 @@
 - Release содержит приложение и notices, без самостоятельной библиотеки движений.
 - Проверены интерфейс и команды на отсутствие экспорта таких ресурсов.
 - Сценарий обычного воспроизведения и встроенной поставки зафиксирован в
-  [реестре компонентов](distribution-components.json).
+  [реестре компонентов](../distribution-components.json).
 
 До выполнения этих условий остаётся открытой приёмка бинарной поставки. Остальные материалы
-проверяются отдельно в [учёте поставки](../THIRD_PARTY_ASSETS.md).
+проверяются отдельно в [учёте поставки](../../THIRD_PARTY_ASSETS.md).

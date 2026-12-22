@@ -1,12 +1,12 @@
 <p>
-  <img align="right" src="media/guide/held.png" height="84" alt="">
-  <a href="../README.md"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  <img align="right" src="../media/guide/held.png" height="84" alt="">
+  <a href="../../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
   </picture></a>
 </p>
 
-[Документация](index.md) / [Выпуск](index.md#выпуск-и-сопровождение) / Unity
+[Документация](../index.md) / [Архив](README.md) / Unity
 
 # Раздельная сборка Iris и закрытого аватара
 
@@ -73,7 +73,7 @@ Unity или протокола требует новой сборки комп�
   архивом выпуска.
 
 Шаблон закрытого workflow открыт в
-[`build-support/avatar-private/build-unity.yml`](../build-support/avatar-private/build-unity.yml).
+[`archive/unity/build-support/avatar-private/build-unity.yml`](../../archive/unity/build-support/avatar-private/build-unity.yml).
 
 ## Локальные команды
 
@@ -121,7 +121,7 @@ commit, digest Unity, хеш архива и полный перечень фа�
 проверка сохранности остальных файлов и затем обновление существующих refs.
 Адрес, публичность, issues и stars репозитория сохраняются.
 
-[`prepare_avatar_history.py`](../scripts/prepare_avatar_history.py) не имеет
+[`prepare_avatar_history.py`](../../archive/unity/scripts/prepare_avatar_history.py) не имеет
 операций push. Он требует отдельный bare mirror, сохраняет Git bundle,
 old/new mapping и удаляет частные данные по blob ID и известным каталогам.
 Это охватывает переименованные копии модели. Глобальные фильтры `*.vrm` и
@@ -146,7 +146,7 @@ Support не обещает удалять любые материалы по п
 принят и не блокирует работу над установщиком или его выпуск. Обращение
 в Support и дополнительная очистка истории в текущий объём не входят.
 Сохраняется требование исключать исходные материалы из новых публичных файлов
-и поставки. Подготовка установщика описана в [порядке выпуска](release-runbook.md).
+и поставки. Подготовка установщика описана в [порядке выпуска](../release-runbook.md).
 
 ## Проверки и оставшийся этап
 
@@ -160,12 +160,12 @@ Support не обещает удалять любые материалы по п
   переименованные GLB. В установленную поставку входят notices и credit Kado.
 - Готовность всего установщика не следует из проверки Unity. Открытые условия
   TTS/FFmpeg, лицензии, установленный состав и поведение Windows принимаются
-  отдельно по [проверкам выпуска](release-checklist.md).
+  отдельно по [проверкам выпуска](../release-checklist.md).
 
 Автор модели указан как Kado / 柾木門 (@masakikado). По уточнению владельца
 возражение относится к раздаче исходного VRM. Apache-2.0 на код не заменяет
 условия модели. Упаковка усложняет извлечение; дополнительное шифрование
 и обещание абсолютной неизвлекаемости в эту основу не входят.
 
-<a href="../THIRD_PARTY_ASSETS.md"><img src="media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>
-<a href="release-runbook.md"><img src="media/guide/nav/release-runbook-66de4.png" width="153" alt="Порядок выпуска"></a>
+<a href="../../THIRD_PARTY_ASSETS.md"><img src="../media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>
+<a href="../release-runbook.md"><img src="../media/guide/nav/release-runbook-66de4.png" width="153" alt="Порядок выпуска"></a>

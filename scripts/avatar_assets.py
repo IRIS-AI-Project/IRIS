@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_TREES = (
     "apps/avatar-unity/Assets/NeuroAsistAvatar/Animations",
     "apps/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated",
+    "archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Animations",
+    "archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated",
     "apps/web/public/avatar/animations",
 )
 MODEL_SUFFIXES = {".vrm", ".glb", ".gltf"}
@@ -87,7 +89,7 @@ def public_findings(root: Path) -> list[str]:
 
 def source_record(root: Path) -> dict:
     names = [p for p in tracked(root) if not private_source(p) and
-             (p.startswith("apps/avatar-unity/") or p.startswith("apps/protocol/") or p in {"VERSION", "scripts/avatar_assets.py"})]
+             (p.startswith("apps/avatar-unity/") or p.startswith("archive/unity/avatar-unity/") or p.startswith("apps/protocol/") or p in {"VERSION", "scripts/avatar_assets.py"})]
     def source_hash(path: Path) -> str:
         data = path.read_bytes()
         # Git normalizes ordinary text. Different Windows/Linux autocrlf

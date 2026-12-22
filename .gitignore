@@ -241,6 +241,21 @@ output/
 
 # Private avatar inputs are imported only on the trusted Unity build machine.
 # Keep the UniVRM package directories and IRIS.vrm.meta (stable scene GUID).
+# Parallel rules cover both the archived path and the legacy active path.
+/archive/unity/avatar-unity/Assets/InitTestScene*.unity
+/archive/unity/avatar-unity/Assets/InitTestScene*.unity.meta
+/archive/unity/avatar-unity/*.csproj
+/archive/unity/avatar-unity/*.sln
+/archive/unity/avatar-unity/.vsconfig
+/archive/unity/avatar-unity/Builds/
+/archive/unity/avatar-unity/Assets/*.vrm
+/archive/unity/avatar-unity/Assets/**/*.vrm
+/archive/unity/avatar-unity/Assets/*.glb
+/archive/unity/avatar-unity/Assets/*.gltf
+/archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Animations/
+/archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Animations.meta
+/archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated/
+/archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Motion/Generated.meta
 /apps/avatar-unity/Assets/*.vrm
 /apps/avatar-unity/Assets/**/*.vrm
 /apps/avatar-unity/Assets/*.glb

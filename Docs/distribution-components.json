@@ -96,8 +96,8 @@
     {
       "id": "iris-vrm",
       "component": "Flow 2.1 / IRIS.vrm",
-      "status": "public_heads_cleaned_actions_pending",
-      "delivery": "NSIS is designed to include the avatar as compiled data inside the hash-pinned Unity Player built in the private repository. Standalone IRIS.vrm stays in the private build inputs. Read-only legacy GitHub PR refs still expose the old source asset.",
+      "status": "archived_pending_licensing_review",
+      "delivery": "Archived under archive/unity/ pending licensing clarification; not included in active Iris 0.10.0 builds or installers. Previously designed for compiled Player delivery from the private repository. Read-only legacy GitHub PR refs still expose the old source asset.",
       "post_install_download": "None. The installed application uses the packaged Player and avatar data.",
       "license": "Custom Kado terms and separate owner-confirmed permission",
       "source": "https://note.com/masakikado/n/nac5949dd52a6",
@@ -132,8 +132,8 @@
     {
       "id": "mixamo",
       "component": "Mixamo FBX and derived performance curves",
-      "status": "playback_use_confirmed_release_check_pending",
-      "delivery": "NSIS is designed to include compiled playback animations inside the Unity Player. Standalone FBX, generated Performances.asset and its metadata, exported clips, and separate motion libraries are excluded from the intended package.",
+      "status": "archived_pending_licensing_review",
+      "delivery": "Archived under archive/unity/ pending licensing clarification; not included in active Iris 0.10.0 builds or installers. Previously designed for embedded playback animations inside the Unity Player.",
       "post_install_download": "None. Iris plays the animations packaged in the Player.",
       "license": "Adobe Mixamo additional terms",
       "source": "https://wwwimages2.adobe.com/content/dam/cc/en/legal/servicetou/Mixamo-Addl-Terms-en_US-20210623.pdf",
@@ -238,11 +238,11 @@
     {
       "id": "unity-packages",
       "component": "Unity player, UniVRM/glTF, uLipSync and Unity packages",
-      "status": "artifact_review_pending",
-      "delivery": "NSIS is designed to embed the verified Unity Player as the avatar resource, including NeuroAsistAvatar.exe, UnityPlayer.dll, and the compiled Player data and runtime files present in the pinned package.",
-      "post_install_download": "None. The Player and its runtime are installed from the EXE.",
-      "license": "Per-package terms. The checked-in MIT text covers the embedded UniGLTF source package at apps/avatar-unity/Packages/com.vrmc.gltf/LICENSE.md. The Unity package lock records build inputs. Unity runtime redistribution and notices for packages actually shipped in the Player still need artifact-level review.",
-      "source": "apps/avatar-unity/Packages/packages-lock.json",
+      "status": "archived_pending_licensing_review",
+      "delivery": "Archived under archive/unity/ pending licensing clarification; not included in active Iris 0.10.0 builds or installers.",
+      "post_install_download": "None.",
+      "license": "Per-package terms. The checked-in MIT text covers the embedded UniGLTF source package at archive/unity/avatar-unity/Packages/com.vrmc.gltf/LICENSE.md. The Unity package lock records build inputs. Unity runtime redistribution and notices for packages actually shipped in the Player still need artifact-level review.",
+      "source": "archive/unity/avatar-unity/Packages/packages-lock.json",
       "evidence": "Both inspected NSIS archives contained the same 151-file Player, reporting Unity 2022.3.62f3 (96770f904ca7). Unity Editor Software Terms sections 2.2 and 2.2.1 distinguish embedded Runtime distribution and Industry Customer authorization. Iris has utility functions beyond entertainment, so the Industry Customer rule is relevant independently of the plan name.",
       "terms_sources": [
         "https://unity.com/legal/editor-terms-of-service/software",

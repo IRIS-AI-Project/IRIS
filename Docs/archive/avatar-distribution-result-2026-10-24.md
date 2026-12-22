@@ -1,17 +1,17 @@
 <p>
-  <img align="right" src="media/guide/float.png" height="84" alt="">
-  <a href="../README.md"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  <img align="right" src="../media/guide/float.png" height="84" alt="">
+  <a href="../../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
   </picture></a>
 </p>
 
-[Документация](index.md) / [История](index.md#измерения-и-история) / Unity
+[Документация](../index.md) / [Архив](README.md) / Unity
 
 # Раздельная сборка: результат 24 октября 2026 года
 
 > [!NOTE]
-> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../CHANGELOG.md) · [Текущий статус](MILESTONES.md)
+> Архив подготовки 0.9.1. Здесь сохранены решения и проверки на тот момент. [Что вошло в выпуск](../../CHANGELOG.md) · [Текущий статус](../MILESTONES.md)
 
 Основа готова в публичной ветке
 [`v0.9.1`](https://github.com/bad1and/NeuroAsist/tree/v0.9.1).
@@ -98,11 +98,11 @@ Player; документация и независимый код приложе
 ссылок не требуется и не блокирует будущий установщик. Требование — отсутствие
 исходных материалов в новых публичных файлах и поставке. Обращение в Support
 остаётся необязательным черновиком. Продолжение работы описано в
-[порядке выпуска](release-runbook.md).
+[порядке выпуска](../release-runbook.md).
 
 Упаковка Unity затрудняет извлечение ресурсов, но не гарантирует его
 невозможность. Разрешение автора на выбранную форму поставки и остальные
-условия выпуска учитываются отдельно в [реестре компонентов](distribution-components.json).
+условия выпуска учитываются отдельно в [реестре компонентов](../distribution-components.json).
 
-<a href="avatar-distribution.md"><img src="media/guide/nav/avatar-distribution-21dbc.png" width="268" alt="Архитектура, команды и доступы"></a>
-<a href="release-runbook.md"><img src="media/guide/nav/release-runbook-66de4.png" width="153" alt="Порядок выпуска"></a>
+<a href="avatar-distribution.md"><img src="../media/guide/nav/avatar-distribution-21dbc.png" width="268" alt="Архитектура, команды и доступы"></a>
+<a href="../release-runbook.md"><img src="../media/guide/nav/release-runbook-66de4.png" width="153" alt="Порядок выпуска"></a>

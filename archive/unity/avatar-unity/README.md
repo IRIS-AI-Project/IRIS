@@ -1,14 +1,17 @@
 # Iris Unity Avatar
 
+> [!IMPORTANT]
+> **Архивный проект.** Unity временно выведен из активной разработки, UI, сборки и поставки Iris до прояснения вопросов лицензирования. См. [инструкцию по восстановлению](../RESTORE.md).
+
 > [!NOTE]
-> [Iris 0.9.1 for Windows](../../Docs/avatar-2d.md) ships with the 2D avatar. The Unity instructions below apply only to separate 3D builds.
+> [Iris для Windows](../../../Docs/avatar-2d.md) использует нативные режимы Iris Pixel (2D), Bloom и «Без аватара». Инструкции ниже относятся к архивному 3D-проекту.
 
 The standalone Windows renderer uses the `IRIS.vrm` character and connects to the desktop core through the Avatar WebSocket v2 protocol.
 
 The renderer is optional: text and voice work without it. Tauri can present
 it inside the dialogue or as a separate desktop overlay; placement and controls
-are described in the [desktop guide](../desktop/README.md#avatar-placement).
-[Hardware requirements](../../Docs/system-requirements.md) include the reference
+are described in the [desktop guide](../../../apps/desktop/README.md#avatar-placement).
+[Hardware requirements](../../../Docs/system-requirements.md) include the reference
 GPU; a minimum GPU for this avatar has not been measured.
 
 Its release metadata mirrors Iris `0.9.1`: product `Iris Avatar`, company
@@ -17,7 +20,7 @@ documentation check prevents version drift.
 
 The public checkout excludes the VRM and restricted animation inputs. Official
 Unity builds run in `IRIS-AI-Project/NeuroAsist-avatar-private` from a reviewed public
-commit. See the [split build guide](../../Docs/avatar-distribution.md) for private
+commit. See the [split build guide](../../../Docs/archive/avatar-distribution.md) for private
 input import, Player packaging and public application assembly.
 
 With authorized private inputs imported into an isolated checkout, build it
@@ -40,8 +43,8 @@ preferences in `avatar.render.quality` on WebSocket hello and sends the same
 command after settings changes: `{ "in_app_quality": "high", "desktop_quality": "medium" }`.
 The renderer selects the field for its native host, retains it across sleep/wake,
 and uses the built-in Forward path for MSAA. The presets and defaults are listed
-in the [desktop guide](../desktop/README.md#avatar-placement).
+in the [desktop guide](../../../apps/desktop/README.md#avatar-placement).
 
 The code license does not grant redistribution rights for `IRIS.vrm` or the
 included animations. Their origin and unresolved release conditions are in
-[third-party assets](../../THIRD_PARTY_ASSETS.md).
+[third-party assets](../../../THIRD_PARTY_ASSETS.md).

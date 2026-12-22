@@ -1,17 +1,17 @@
 <p>
-  <img align="right" src="media/guide/float.png" height="84" alt="">
-  <a href="../README.md"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  <img align="right" src="../media/guide/float.png" height="84" alt="">
+  <a href="../../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
   </picture></a>
 </p>
 
-[Документация](index.md) / [Разработка](index.md#разработка) / Unity
+[Документация](../index.md) / [Архив](README.md) / Unity
 
 # Поведение 3D-аватара в Unity
 
 > [!NOTE]
-> Здесь описан отдельный проект Unity. Если вы установили Ирис 0.9.1, откройте [руководство по 2D-аватару](avatar-2d.md).
+> Проект Unity временно архивирован в [`archive/unity/`](../../archive/unity/RESTORE.md). Для активной версии Iris откройте [руководство по аватару](../avatar-2d.md).
 
 В сборке с Unity Ирис сохраняет спокойную фоновую жизнь и добавляет движения по
 ходу разговора. Модель задаёт смысловую реакцию, а Unity выбирает исполнение,
@@ -340,5 +340,5 @@ EditMode проверяет историю вариантов, стороны, �
 
 ---
 
-<a href="index.md"><img src="media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
-<a href="../CHANGELOG.md"><img src="media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>
+<a href="../index.md"><img src="../media/guide/nav/index-adda7.png" width="118" alt="Все разделы"></a>
+<a href="../../CHANGELOG.md"><img src="../media/guide/nav/changelog-0de73.png" width="170" alt="История изменений"></a>
