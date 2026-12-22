@@ -402,6 +402,49 @@ Python нужен для эталонных проверок и прежнего
 порогов E5 на пользовательском корпусе. Установщик и перевод штатной версии на
 Rust пока не проходили приёмку.
 
+## Этап 4. Нативное аудио, независимость от WebView2, IrisTiny и Bloom
+
+Рабочая ветка `codex/iris-rust-migration`, исходная рабочая копия `D:/NeroPizda/NeuroAsist` не изменялась. Все изменения этапа оформлены локальными коммитами без `push`.
+
+### Реализованные компоненты
+
+- **IrisTiny и Bloom (`9d07e73e`, `2f5a1893`, `8988542b`).** Ветка `experiments/iris-tiny` перенесена из исходной копии с сохранением коммитов `bc7ad90d`, `b2dfd700`, `fc713289` и незакоммиченных правок позы сна (`bloom/life.rs`, `bloom/render.rs`). Добавлен неблокирующий клиент Named Pipe (`ipc_client.rs`), привязка состояний `IrisBloomPhase` (`idle`, `listening`, `processing`, `speaking`, `interrupted`, `sleeping`) к единому движку Bloom и подавление реакции WASAPI Loopback на собственную речь Iris (с хвостом 600 мс). Поддержан режим `--avatar-host` с одноэкземплярными сообщениями `ATTACH_AVATAR` / `DETACH_AVATAR` (`WM_APP + 50/51`). Онлайн-действия `Quick` направляются в `iris-core` при подключённом IPC со строгой идемпотентностью: обрыв связи после `Ack { accepted: true }` не запускает повторный запрос в автономном режиме.
+- **Общий IPC-пакет (`02dd0706`, `deebd0d8`).** Создан `apps/iris-ipc` без зависимостей от Tauri, Tokio, ORT и SQLite. Используется Windows Named Pipe с DACL только для SID текущего пользователя (`D:P(A;;GA;;;<sid>)`), флагом `PIPE_REJECT_REMOTE_CLIENTS`, проверкой совпадения Windows Session ID, версионированным handshake (`Hello` v1), ограниченным набором операций и кешем идемпотентности по `request_id`.
+- **Нативный аудиотракт и голосовой диалог (`988469a7`).** В `apps/iris-core/src/audio.rs` и `audio_dsp.rs` добавлены событийно-управляемые потоки WASAPI захвата и воспроизведения (без активного опроса), перечисление устройств ввода/вывода, линейный ресемплинг, кольцевой буфер `PcmRing`, мгновенный сброс очереди при перебивании через атомарный `playback_epoch`, фильтр постоянного тока/ВЧ 80 Гц, адаптивное шумоподавление и NLMS-подавление эха с пропуском одновременной речи пользователя (barge-in), а также `VirtualAudio` для офлайн-проверок. Дочерние `iris-model.exe` привязаны к Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). В `Core::generate` подключён потоковый `IncrementalSegmenter` для старта синтеза до завершения полного ответа LLM. Добавлены маршруты `/voice/devices`, `/voice/state`, `/voice/start`, `/voice/stop`, `/voice/mute`, `/voice/volume`, `/voice/preview`, `/debug/voice/latency` и `/ws/voice-input/{session_id}`.
+- **Автономная инициализация v22, аватар и обслуживание (`deebd0d8`, `0b233d8b`).** Из Python `TimelineStore.init_db()` извлечена чистая схема `apps/iris-core/src/schema_v22.sql` (79 операторов, 25 служебных теневых таблиц FTS5 исключены). Свежий профиль создаётся ядром Rust без Python. Добавлены `AvatarService` (`/avatar/*`, `/ws/avatar` v1/v2), `/ui/state` для сохранения черновиков при уничтожении WebView2 и CLI-флаги `--maintenance-*`.
+- **Оболочка Tauri 2 и React (`b58d026f`, `43899780`).** Rust Core (`iris-core.exe`) стал основным backend по умолчанию с контролируемым откатом к Python через `NEUROASIST_BACKEND=python` или `NEUROASIST_CORE_EXECUTABLE`. Все окна (`main`, `desktop_avatar`, `qa_studio`, `text_editor`, `reminder`) используют общий изолированный каталог WebView2. При закрытии окна в трей оболочка отправляет `desktop-prepare-hide`, сохраняет черновик и вызывает `window.destroy()`; в `RunEvent::ExitRequested` добавлен `api.prevent_exit()` при `!is_closing()`, чтобы `Iris.exe` и `iris-core.exe` оставались живыми. Повторное открытие идёт через `show_or_create_main_window`. Добавлен фоновый слушатель `/ws/events` (`core_events.rs`) для уведомлений о напоминаниях и `ui.open_main`, а также пункты управления голосом и микрофоном в системном трее. В React сохранены дизайн, токены и анимации Anime.js v4; подключены нативные устройства WASAPI, обработка `desktop-prepare-hide` и выбор `2D` / `Bloom` / `3D` в `AvatarSettings.tsx`.
+
+### Автоматические проверки и измерения ресурсов (Windows x64)
+
+Прогон: `.venv/Scripts/python.exe -B scripts/check_iris_stage4.py` (изолированный временный профиль, локальный заглушечный HTTP-сервер, локальные веса `D:/irisss/Iris-models`, без живого микрофона, динамиков и платных API).
+
+Все 19 автоматических проверок пройдены: `fresh_profile_no_python`, `status_ok`, `native_audio_flag`, `settings_patch`, `avatar_overlay_put`, `avatar_status`, `ui_state_roundtrip`, `voice_devices_native`, `text_chat_stub`, `timeline_messages`, `ipc_hello_and_allowlist`, `voice_models_loaded`, `manual_unload_zero_children`, `standalone_tiny_alive`, `ui_webview2_started`, `close_to_tray_sent`, `webview2_released_in_tray`, `webview2_3_reopen_close_cycles = 3`, `zero_leaked_webview2_after_exit`.
+
+| № | Состояние | Процессов | Private Bytes (МиБ) | Private WS (МиБ) | CPU (%, 1 ядро) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Только текстовое ядро (`iris-core.exe`) | 1 | 4,57 | 3,82 | 0,00 |
+| 2 | Iris с открытым интерфейсом (UI + ядро + WebView2) | 9 | 172,19 | 78,30 | 0,94 |
+| 3 | Iris в трее (WebView2 освобождён) | 3 | 11,40 | 8,79 | 0,00 |
+| 4 | Iris в трее с Bloom (`IrisTiny --avatar-host`) | 4 | 13,78 | 10,50 | 0,00 |
+| 5 | Автономный `IrisTiny.exe` | 1 | 2,32 | 1,68 | 0,00 |
+| 6 | Голосовой режим с загруженными моделями (без UI) | 7 | 979,41 | 950,61 | 0,00 |
+| 7 | Голосовые модели при закрытом UI (headless ядро) | 7 | 979,41 | 950,61 | 0,00 |
+| 8 | После ручной выгрузки моделей (`POST /voice/unload`) | 1 | 4,68 | 3,88 | 0,00 |
+| 9 | После 3 циклов открытия и закрытия UI | 3 | 11,75 | 9,16 | 0,00 |
+
+Примечание к строке 7: измерение снято для процесса `iris-core.exe` с воркерами без UI; вместе с оболочкой `Iris.exe` в трее ориентировочная сумма выше примерно на 7 МиБ Private Bytes (разница между строками 3 и 1).
+
+### Запускаемая preview-сборка
+
+Локальная сборка без обязательного Python и без установки поверх пользовательской Iris:
+`D:/NeroPizda/NeuroAsist-rust-migration/artifacts/iris-stage4-preview/run-preview.ps1` (включает `Iris.exe`, `iris-core.exe`, `iris-model.exe`, `IrisTiny.exe`, `onnxruntime.dll`, `onnxruntime_providers_shared.dll`, `gigaam_v3.onnx`, `silero-vad/` и изолированный `preview-profile`).
+
+### Оставшиеся расхождения и что проверить вручную
+
+- Не проверялись вживую: реальный микрофон и динамики, качество программного NLMS-эхоподавления и перебивания на реальной акустике, живые запросы к DeepSeek API, несколько мониторов с разным DPI, опциональная сборка Unity 3D.
+- В React-части сохранена полная совместимость с браузерным аудиотрактом для тестов и отката на Python; сквозную приёмку живого диалога в `pages/chat.tsx` с включённым `native_audio` на реальных аудиоустройствах нужно выполнить на preview-сборке.
+- Установщик NSIS, окончательное удаление Python-sidecar и релизная упаковка относятся к этапу 5.
+
 ## Критерии готовности
 
 - **Данные и функции.** На старом профиле совпадают история, эпизоды, факты, настройки, напоминания, словари и рабочие проекты. Проверены инкогнито, удаление, бэкап, восстановление, поиск, вложения, выделение и замена текста, подтверждения. Проверены повтор запроса, смена настройки в работе и обрыв миграции.
