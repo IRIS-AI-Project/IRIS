@@ -511,7 +511,7 @@ async def run_local_voice_dialogue(
                     break
                 if isinstance(raw, str):
                     msg = json.loads(raw)
-                    if msg.get("type") == "voice.transcript.final":
+                    if msg.get("type") == "voice.input.transcript":
                         transcripts.append(str(msg.get("transcript", "")))
 
         recv_task = asyncio.create_task(receiver())
