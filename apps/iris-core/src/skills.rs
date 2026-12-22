@@ -19,32 +19,76 @@ fn requested(text: &str) -> Option<(String, DateTime<Utc>)> {
         .strip_prefix("ирис, ")
         .or_else(|| lower.strip_prefix("iris, "))
         .unwrap_or(&lower);
-    let args = [
-        "напомни мне через ",
-        "напомни через ",
-        "напомните через ",
-        "remind me in ",
+    let prefix_tail = [
+        "напомни мне ",
+        "напомни ",
+        "напомните мне ",
+        "напомните ",
+        "remind me ",
     ]
     .iter()
     .find_map(|prefix| tail.strip_prefix(prefix))?;
-    let mut parts = args.split_whitespace();
-    let n = parts
-        .next()?
-        .parse::<i64>()
-        .ok()
-        .filter(|n| (1..=100000).contains(n))?;
-    let duration = match parts.next()?.trim_end_matches(',') {
-        "минуту" | "минуты" | "минут" | "мин" | "minutes" | "minute" => {
-            Duration::minutes(n)
+
+    let (due, title_raw) = if let Some(rest) = prefix_tail
+        .strip_prefix("через полчаса ")
+        .or_else(|| prefix_tail.strip_prefix("через пол часа "))
+        .or_else(|| prefix_tail.strip_prefix("in half an hour "))
+    {
+        (Utc::now() + Duration::minutes(30), rest.to_owned())
+    } else if let Some(rest) = prefix_tail
+        .strip_prefix("через ")
+        .or_else(|| prefix_tail.strip_prefix("in "))
+    {
+        let mut parts = rest.split_whitespace();
+        let n = parts
+            .next()?
+            .parse::<i64>()
+            .ok()
+            .filter(|n| (1..=100000).contains(n))?;
+        let duration = match parts.next()?.trim_end_matches(',') {
+            "минуту" | "минуты" | "минут" | "мин" | "minutes" | "minute" => Duration::minutes(n),
+            "час" | "часа" | "часов" | "hours" | "hour" => Duration::hours(n),
+            "день" | "дня" | "дней" | "day" | "days" => Duration::days(n),
+            _ => return None,
+        };
+        if duration > Duration::days(366 * 5) {
+            return None;
         }
-        "час" | "часа" | "часов" | "hours" | "hour" => Duration::hours(n),
-        "день" | "дня" | "дней" | "day" | "days" => Duration::days(n),
-        _ => return None,
-    };
-    if duration > Duration::days(366 * 5) {
+        (Utc::now() + duration, parts.collect::<Vec<_>>().join(" "))
+    } else if let Some(rest) = prefix_tail.strip_prefix("завтра в ") {
+        let mut parts = rest.split_whitespace();
+        let time_token = parts.next()?.trim_end_matches(',');
+        let (hh, mm) = parse_hh_mm(time_token)?;
+        let now_local = chrono::Local::now();
+        let tomorrow = (now_local + chrono::Duration::days(1)).date_naive();
+        let naive = tomorrow.and_hms_opt(hh, mm, 0)?;
+        let due_utc = chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
+            .single()
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| Utc::now() + Duration::hours(24));
+        (due_utc, parts.collect::<Vec<_>>().join(" "))
+    } else if let Some(rest) = prefix_tail.strip_prefix("в ") {
+        let mut parts = rest.split_whitespace();
+        let time_token = parts.next()?.trim_end_matches(',');
+        if !time_token.contains(':') {
+            return None;
+        }
+        let (hh, mm) = parse_hh_mm(time_token)?;
+        let now_local = chrono::Local::now();
+        let mut naive = now_local.date_naive().and_hms_opt(hh, mm, 0)?;
+        if naive <= now_local.naive_local() {
+            naive += chrono::Duration::days(1);
+        }
+        let due_utc = chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
+            .single()
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|| Utc::now() + Duration::hours(1));
+        (due_utc, parts.collect::<Vec<_>>().join(" "))
+    } else {
         return None;
-    }
-    let title = parts.collect::<Vec<_>>().join(" ");
+    };
+
+    let title = title_raw.trim().to_owned();
     if title.is_empty()
         || title.chars().count() > 500
         || title.contains("не напоминай")
@@ -52,7 +96,20 @@ fn requested(text: &str) -> Option<(String, DateTime<Utc>)> {
     {
         return None;
     }
-    Some((title, Utc::now() + duration))
+    Some((title, due))
+}
+
+fn parse_hh_mm(token: &str) -> Option<(u32, u32)> {
+    let mut it = token.split(':');
+    let h = it.next()?.parse::<u32>().ok()?;
+    let m = match it.next() {
+        Some(ms) => ms.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if it.next().is_some() || h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
 }
 impl<'a> Skills<'a> {
     pub fn new(

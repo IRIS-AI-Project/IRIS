@@ -395,26 +395,22 @@ impl Sandbox {
             };
             let before = read("snapshot", c.before_hash.is_some())?;
             let after = read("work", c.after_hash.is_some())?;
-            let old: Vec<_> = before.lines().collect();
-            let new: Vec<_> = after.lines().collect();
+            let old: Vec<&str> = before.lines().collect();
+            let new: Vec<&str> = after.lines().collect();
             out.push_str(&format!(
-                "--- a/{0}\n+++ b/{0}\n@@ -{1},{2} +{3},{4} @@\n",
+                "--- a/{0}\n+++ b/{0}\n",
                 c.path,
-                usize::from(!old.is_empty()),
-                old.len(),
-                usize::from(!new.is_empty()),
-                new.len()
             ));
-            for (prefix, lines) in [('-', old), ('+', new)] {
-                for line in lines {
-                    if out.len() >= max {
-                        break;
-                    }
-                    out.push(prefix);
-                    out.push_str(line);
-                    out.push('\n');
-                }
+            let diff = unified_diff(&old, &new, 3);
+            if diff.is_empty() {
+                continue;
             }
+            let remaining = max.saturating_sub(out.len());
+            if diff.len() > remaining {
+                out.push_str(&diff[..remaining]);
+                break;
+            }
+            out.push_str(&diff);
             if out.len() >= max {
                 break;
             }
@@ -645,6 +641,96 @@ impl Sandbox {
         Ok(cmd)
     }
 }
+fn unified_diff(old: &[&str], new: &[&str], context: usize) -> String {
+    let n = old.len();
+    let m = new.len();
+    // Compute minimal edit script using LCS for typical source files; fall back to full replace if huge.
+    let ops: Vec<(char, usize, usize)> = if n * m <= 2_500_000 {
+        let mut dp = vec![0u32; (n + 1) * (m + 1)];
+        let w = m + 1;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * w + j] = if old[i] == new[j] {
+                    dp[(i + 1) * w + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * w + j].max(dp[i * w + (j + 1)])
+                };
+            }
+        }
+        let mut ops = Vec::with_capacity(n + m);
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < n && j < m {
+            if old[i] == new[j] {
+                ops.push((' ', i, j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * w + j] >= dp[i * w + (j + 1)] {
+                ops.push(('-', i, j));
+                i += 1;
+            } else {
+                ops.push(('+', i, j));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(('-', i, j));
+            i += 1;
+        }
+        while j < m {
+            ops.push(('+', i, j));
+            j += 1;
+        }
+        ops
+    } else {
+        let mut ops = Vec::with_capacity(n + m);
+        for i in 0..n {
+            ops.push(('-', i, 0));
+        }
+        for j in 0..m {
+            ops.push(('+', n, j));
+        }
+        ops
+    };
+
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (tag, _, _))| (*tag != ' ').then_some(idx))
+        .collect();
+    if changed.is_empty() {
+        return String::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed {
+        let start = idx.saturating_sub(context);
+        let end = (idx + context + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        ranges.push((start, end));
+    }
+    let mut out = String::new();
+    for (start, end) in ranges {
+        let slice = &ops[start..end];
+        let old_start = slice[0].1 + 1;
+        let new_start = slice[0].2 + 1;
+        let old_len = slice.iter().filter(|(t, _, _)| *t != '+').count();
+        let new_len = slice.iter().filter(|(t, _, _)| *t != '-').count();
+        let old_hdr = if old_len == 0 { old_start.saturating_sub(1) } else { old_start };
+        let new_hdr = if new_len == 0 { new_start.saturating_sub(1) } else { new_start };
+        out.push_str(&format!("@@ -{old_hdr},{old_len} +{new_hdr},{new_len} @@\n"));
+        for &(tag, oi, ni) in slice {
+            out.push(tag);
+            out.push_str(if tag == '+' { new[ni] } else { old[oi] });
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,47 @@ use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
 const IMAGE: &str = "neuroasist-coding:1.0.0";
+const DOCKERFILE: &str = include_str!("../../backend/docker/coding.Dockerfile");
+
+fn strip_unc_prefix(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+}
+
+fn docker_bin() -> String {
+    if let Ok(explicit) = std::env::var("DOCKER_CLI") {
+        if !explicit.trim().is_empty() && std::path::Path::new(&explicit).exists() {
+            return explicit;
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            for name in ["docker.exe", "docker"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        for candidate in [
+            r"C:\Program Files\Docker\Docker\resources\bin\docker.exe",
+            r"C:\ProgramData\DockerDesktop\version-bin\docker.exe",
+        ] {
+            if std::path::Path::new(candidate).exists() {
+                return candidate.to_owned();
+            }
+        }
+    }
+    "docker".to_owned()
+}
+
+fn reject_code(status: StatusCode, code: &str, message: &str) -> (StatusCode, Json<Value>) {
+    (status, Json(json!({"detail":{"code":code,"message":message}})))
+}
+
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn reject(s: &str) -> (StatusCode, Json<Value>) {
     (StatusCode::CONFLICT, Json(json!({"detail":s})))
@@ -33,6 +74,8 @@ pub struct Agent {
     active: Mutex<Option<(String, CancellationToken)>>,
     worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     apply: tokio::sync::Mutex<()>,
+    image_prepare: Mutex<Option<CancellationToken>>,
+    image_state: Mutex<Value>,
 }
 impl Agent {
     pub fn new(key: Option<String>) -> Self {
@@ -42,6 +85,15 @@ impl Agent {
             active: Mutex::new(None),
             worker: Mutex::new(None),
             apply: Default::default(),
+            image_prepare: Mutex::new(None),
+            image_state: Mutex::new(json!({
+                "status": "idle",
+                "phase": null,
+                "progress": null,
+                "error": null,
+                "started_at": null,
+                "completed_at": null,
+            })),
         }
     }
     pub fn cancel(&self, key: &str) {
@@ -52,6 +104,9 @@ impl Agent {
         }
     }
     pub async fn stop(&self) {
+        if let Some(t) = self.image_prepare.lock().unwrap().take() {
+            t.cancel();
+        }
         let handle = self.worker.lock().unwrap().take();
         if let Some(h) = handle {
             let _ = h.await;
@@ -61,9 +116,12 @@ impl Agent {
 pub fn routes() -> Router<Arc<Core>> {
     Router::new()
         .route("/coding/status", get(status))
+        .route("/coding/image", get(image_status))
+        .route("/coding/image/prepare", post(image_prepare))
+        .route("/coding/image/cancel", post(image_cancel))
         .route("/coding/projects", post(register))
-        .route("/skills/plugins/coding-agent", axum::routing::patch(toggle))
-        .route("/coding/tasks", post(create))
+        .route("/skills/plugins/{skill_id}", axum::routing::patch(toggle_plugin))
+        .route("/coding/tasks", post(create).delete(clear_tasks))
         .route("/coding/tasks/{id}/retry", post(retry))
         .route("/coding/tasks/{id}/instructions", post(instruct))
         .route("/coding/tasks/{id}/apply", post(apply))
@@ -124,8 +182,44 @@ pub async fn enabled(c: &Core) -> bool {
         .await
         .unwrap_or(false)
 }
+pub async fn enqueue_from_chat(c: &Core, session_id: &str, objective: &str) -> Option<String> {
+    if c.coding.key.is_none() || !(3..=12000).contains(&objective.trim().chars().count()) {
+        return None;
+    }
+    let session = session_id.to_owned();
+    let obj = objective.trim().to_owned();
+    let k = id();
+    let key = k.clone();
+    let ok = c
+        .store
+        .call(move |p| {
+            let s = p.settings.public();
+            if !p.settings.coding_enabled()
+                || p.settings.coding_disabling_mode().is_some()
+                || s["coding_auto_delegate"] != true
+            {
+                return Ok(false);
+            }
+            let tx = p.db.transaction()?;
+            tx.execute(
+                "INSERT INTO coding_tasks(id,session_id,objective,model,project_root,workspace_name,context_files_json,status,cancellation_requested,created_at,updated_at) VALUES(?1,?2,?3,?4,'',?5,'[]','pending',0,?6,?6)",
+                params![key, session, obj, s["coding_model"].as_str(), s["coding_workspace_name"].as_str(), now()],
+            )?;
+            queue(&tx, &key)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+        .ok()?;
+    if ok {
+        c.coding.wake.notify_one();
+        Some(k)
+    } else {
+        None
+    }
+}
 async fn docker(args: &[&str]) -> bool {
-    let mut cmd = Command::new("docker");
+    let mut cmd = Command::new(docker_bin());
     cmd.args(args)
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -135,10 +229,80 @@ async fn docker(args: &[&str]) -> bool {
     cmd.creation_flags(0x08000000);
     matches!(tokio::time::timeout(Duration::from_secs(5),cmd.status()).await,Ok(Ok(v)) if v.success())
 }
-async fn status(State(c): State<Arc<Core>>) -> Reply {
-    if !enabled(&c).await {
-        return Err(reject("Coding Agent disabled"));
+async fn image_status(State(c): State<Arc<Core>>) -> Reply {
+    let cli = docker(&["--version"]).await;
+    let daemon = cli && docker(&["info"]).await;
+    let available = daemon && docker(&["image", "inspect", IMAGE]).await;
+    let state = c.coding.image_state.lock().unwrap().clone();
+    Ok(Json(json!({
+        "docker_cli_available": cli,
+        "docker_daemon_available": daemon,
+        "docker_image_available": available,
+        "docker_image_name": IMAGE,
+        "prepare": state,
+    })))
+}
+async fn image_prepare(State(c): State<Arc<Core>>) -> Reply {
+    if c.coding.image_prepare.lock().unwrap().is_some() {
+        return Err(reject_code(StatusCode::CONFLICT, "image_preparing", "Docker image build already running"));
     }
+    let token = c.shutdown_token().child_token();
+    *c.coding.image_prepare.lock().unwrap() = Some(token.clone());
+    *c.coding.image_state.lock().unwrap() = json!({
+        "status": "building",
+        "phase": "building",
+        "progress": 0,
+        "error": null,
+        "started_at": now(),
+        "completed_at": null,
+    });
+    let owner = c.clone();
+    tokio::spawn(async move {
+        let res: Result<()> = (async {
+            let tmp = tempfile::tempdir()?;
+            std::fs::write(tmp.path().join("Dockerfile"), DOCKERFILE)?;
+            let mut cmd = Command::new(docker_bin());
+            cmd.args(["build", "-t", IMAGE, &strip_unc_prefix(tmp.path())])
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            cmd.creation_flags(0x08000000);
+            let status = tokio::select! {
+                _ = token.cancelled() => anyhow::bail!("Cancelled"),
+                r = cmd.status() => r?,
+            };
+            ensure!(status.success(), "Docker build failed");
+            Ok(())
+        })
+        .await;
+        let cancelled = token.is_cancelled();
+        *owner.coding.image_prepare.lock().unwrap() = None;
+        *owner.coding.image_state.lock().unwrap() = json!({
+            "status": if cancelled { "cancelled" } else if res.is_ok() { "ready" } else { "failed" },
+            "phase": if res.is_ok() { "done" } else { "error" },
+            "progress": if res.is_ok() { 100 } else { 0 },
+            "error": res.err().map(|e| e.to_string()),
+            "completed_at": now(),
+        });
+    });
+    Ok(Json(json!({"status": "building", "image": IMAGE})))
+}
+async fn image_cancel(State(c): State<Arc<Core>>) -> Reply {
+    if let Some(t) = c.coding.image_prepare.lock().unwrap().take() {
+        t.cancel();
+        Ok(Json(json!({"cancelled": true})))
+    } else {
+        Ok(Json(json!({"cancelled": false})))
+    }
+}
+async fn status(State(c): State<Arc<Core>>) -> Reply {
+    let (en, disabling_mode) = c
+        .store
+        .call(|p| Ok((p.settings.coding_enabled(), p.settings.coding_disabling_mode())))
+        .await
+        .map_err(|_| reject("Settings unavailable"))?;
     let s = c
         .settings()
         .await
@@ -164,9 +328,10 @@ async fn status(State(c): State<Arc<Core>>) -> Reply {
         .unwrap()
         .as_ref()
         .map(|(k, _)| k.clone());
-    let available = image && c.coding.key.is_some();
+    let allowed_roots: Vec<String> = roots(&c).iter().map(|p| strip_unc_prefix(p)).collect();
+    let available = en && image && c.coding.key.is_some();
     Ok(Json(
-        json!({"enabled":true,"configured_enabled":true,"available":available,"availability_reason":if available{None}else{Some("Coding API key and local Docker image required")},"docker_cli_available":cli,"docker_daemon_available":daemon,"docker_image_available":image,"docker_image_name":IMAGE,"model":s["coding_model"],"available_models":s["coding_available_models"],"project_root":s["coding_project_root"],"allowed_project_roots":roots(&c),"workspace_name":s["coding_workspace_name"],"workspace_root":c.config.profile.join("coding-workspaces"),"auto_delegate":false,"active_task_id":active,"active_task_status":active.as_ref().map(|_|"running"),"queued_count":queued}),
+        json!({"enabled":en,"configured_enabled":en,"disabling":disabling_mode.is_some(),"disabling_mode":disabling_mode,"available":available,"availability_reason":if available{None}else if !en{Some("Coding Agent disabled")}else{Some("Coding API key and local Docker image required")},"docker_cli_available":cli,"docker_daemon_available":daemon,"docker_image_available":image,"docker_image_name":IMAGE,"model":s["coding_model"],"available_models":s["coding_available_models"],"project_root":s["coding_project_root"],"allowed_project_roots":allowed_roots,"workspace_name":s["coding_workspace_name"],"workspace_root":strip_unc_prefix(&c.config.profile.join("coding-workspaces")),"auto_delegate":s["coding_auto_delegate"].as_bool().unwrap_or(false),"active_task_id":active,"active_task_status":active.as_ref().map(|_|"running"),"queued_count":queued}),
     ))
 }
 async fn detail(c: &Core, k: String) -> Reply {
@@ -280,33 +445,69 @@ fn reopen(c: &Core, t: &Value) -> Result<Sandbox> {
 async fn apply(State(c): State<Arc<Core>>, Path(k): Path<String>) -> Reply {
     let _guard = c.coding.apply.lock().await;
     let Json(t) = detail(&c, k.clone()).await?;
-    if t["status"] != "review_ready" || t["project_root"] == "" || t["result"]["verified"] != true {
-        return Err(reject("Reviewed project patch required"));
+    let is_standalone = t["project_root"] == "" || t["project_root"].is_null();
+    if t["status"] != "review_ready" || (!is_standalone && t["result"]["verified"] != true) {
+        return Err(reject("Reviewed patch required"));
     }
-    let sandbox = reopen(&c, &t).map_err(|_| reject("Workspace or project changed"))?;
-    let applied = tokio::task::spawn_blocking(move || -> Result<()> {
-        ensure!(
-            json!(sandbox.changes()?) == t["result"]["changes"]
-                && sandbox.diff_text(600001)? == t["patch_text"],
-            "Review changed"
-        );
-        let reviewed: Vec<crate::coding_sandbox::Change> =
-            serde_json::from_value(t["result"]["changes"].clone())?;
-        sandbox.apply(&reviewed)?;
-        Ok(())
-    })
-    .await
-    .is_ok_and(|r| r.is_ok());
+    let applied_files: Vec<String> = t["result"]["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v["path"].as_str().map(str::to_owned))
+        .collect();
+    let applied = if is_standalone {
+        true
+    } else {
+        let sandbox = reopen(&c, &t).map_err(|_| reject("Workspace or project changed"))?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            ensure!(
+                json!(sandbox.changes()?) == t["result"]["changes"]
+                    && sandbox.diff_text(600001)? == t["patch_text"],
+                "Review changed"
+            );
+            let reviewed: Vec<crate::coding_sandbox::Change> =
+                serde_json::from_value(t["result"]["changes"].clone())?;
+            sandbox.apply(&reviewed)?;
+            Ok(())
+        })
+        .await
+        .is_ok_and(|r| r.is_ok())
+    };
     let key = k.clone();
     c.store.call(move|p|{
  let tx=p.db.transaction()?;
- tx.execute("UPDATE coding_tasks SET status=?,updated_at=? WHERE id=? AND status='review_ready'",params![if applied{"applied"}else{"conflicted"},now(),key])?;
+ let mut result: Value = tx.query_row("SELECT result_json FROM coding_tasks WHERE id=?",[&key],|r|r.get::<_,Option<String>>(0)).optional()?.flatten().and_then(|s|serde_json::from_str(&s).ok()).unwrap_or_else(||json!({}));
+ if applied {
+  result["applied_files"] = json!(applied_files);
+ }
+ tx.execute("UPDATE coding_tasks SET status=?,result_json=?,updated_at=? WHERE id=? AND status='review_ready'",params![if applied{"applied"}else{"conflicted"},result.to_string(),now(),key])?;
  event(&tx,&key,if applied{"task.applied"}else{"task.conflicted"},"Patch review completed")?;tx.commit()?;Ok(())
  }).await.map_err(|_|reject("Failed to persist apply result"))?;
     if !applied {
         return Err(reject("Patch conflict"));
     }
     detail(&c, k).await
+}
+async fn clear_tasks(State(c): State<Arc<Core>>) -> Reply {
+    let cleared = c.store.call(|p| {
+        let tx = p.db.transaction()?;
+        let ids: Vec<String> = tx.prepare("SELECT id FROM coding_tasks WHERE status NOT IN ('pending','running')")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for tid in &ids {
+            tx.execute("DELETE FROM coding_task_events WHERE task_id=?1", [tid])?;
+            tx.execute("DELETE FROM coding_task_instructions WHERE task_id=?1", [tid])?;
+            tx.execute("DELETE FROM coding_tasks WHERE id=?1", [tid])?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }).await.map_err(|_| reject("Failed to clear coding tasks"))?;
+    for tid in &cleared {
+        if let Ok(path) = workspace(&c, tid) {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+    Ok(Json(json!({"deleted": cleared.len()})))
 }
 pub fn start(c: &Arc<Core>) {
     if c.coding.key.is_none() {
@@ -341,7 +542,14 @@ pub fn start(c: &Arc<Core>) {
  let state=if cancelled||token.is_cancelled(){"cancelled"}else{state};
  tx.execute("UPDATE coding_tasks SET status=?1,result_json=?2,patch_text=?3,updated_at=?4,completed_at=CASE WHEN ?1='waiting_for_input' THEN NULL ELSE ?4 END,error_text=CASE WHEN ?1='failed' THEN 'Isolated task failed; check Docker image, credentials and project permissions' ELSE NULL END WHERE id=?5",params![state,result.to_string(),patch,now(),key])?;
  tx.execute("UPDATE background_jobs SET status='completed',completed_at=?1,updated_at=?1 WHERE type='coding_task' AND idempotency_key=?2",params![now(),format!("coding-task:{key}")])?;
- event(&tx,&key,&format!("task.{state}"),state)?;tx.commit()?;Ok(())
+ event(&tx,&key,&format!("task.{state}"),state)?;
+ if p.settings.coding_disabling_mode().as_deref() == Some("wait") {
+  let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running','waiting_for_input'))",[],|r|r.get(0))?;
+  if !busy {
+   let _ = p.settings.set_coding_with_mode(false, None);
+  }
+ }
+ tx.commit()?;Ok(())
  }).await;
                     continue;
                 }
@@ -466,27 +674,53 @@ async fn execute(
         while history.len() > 18 {
             history.remove(2);
         }
-        let action = tokio::select! {_=token.cancelled()=>anyhow::bail!("Cancelled"),r=provider.structured(history.clone(),8192)=>r.map_err(|_|anyhow::anyhow!("Provider error"))?};
+        let action = match tokio::select! {
+            _ = token.cancelled() => anyhow::bail!("Cancelled"),
+            r = provider.structured(history.clone(), 8192) => r,
+        } {
+            Ok(v) => v,
+            Err(_) => {
+                history.push(json!({"role":"user","content":"{\"ok\":false,\"error\":\"Invalid JSON response. Return a single valid JSON object with an action field.\"}"}));
+                continue;
+            }
+        };
         ensure!(!token.is_cancelled(), "Cancelled");
         let path = action["path"].as_str().unwrap_or_default();
         let response = match action["action"].as_str().unwrap_or_default() {
-            "list_files" => json!(sandbox.list()?),
-            "read_file" => json!(sandbox.read(path)?),
-            "write_file" => {
-                sandbox.write(path, action["content"].as_str().context("content")?)?;
-                json!({"written":true})
-            }
-            "delete_file" => {
-                sandbox.delete(path)?;
-                json!({"deleted":true})
-            }
+            "list_files" => match sandbox.list() {
+                Ok(v) => json!(v),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            },
+            "read_file" => match sandbox.read(path) {
+                Ok(v) => json!(v),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            },
+            "write_file" => match action["content"].as_str() {
+                Some(content) => match sandbox.write(path, content) {
+                    Ok(()) => json!({"written": true}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                None => json!({"ok": false, "error": "Missing content field"}),
+            },
+            "delete_file" => match sandbox.delete(path) {
+                Ok(()) => json!({"deleted": true}),
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            },
             "run_command" => {
-                let run = run_command(
-                    &sandbox,
-                    &serde_json::from_value::<Vec<String>>(action["argv"].clone())?,
-                    token,
-                )
-                .await?;
+                let Ok(argv) = serde_json::from_value::<Vec<String>>(action["argv"].clone()) else {
+                    history.push(json!({"role":"assistant","content":action.to_string()}));
+                    history.push(json!({"role":"user","content":"{\"ok\":false,\"error\":\"argv must be a JSON array of strings\"}"}));
+                    continue;
+                };
+                let run = match run_command(&sandbox, &argv, token).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        if token.is_cancelled() {
+                            anyhow::bail!("Cancelled");
+                        }
+                        json!({"ok": false, "error": e.to_string()})
+                    }
+                };
                 verified = if run["exit_code"] == 0 {
                     Some(sandbox.changes()?)
                 } else {
@@ -527,13 +761,15 @@ async fn execute(
             "finish" => {
                 let patch = sandbox.diff_text(600001)?;
                 ensure!(patch.len() <= 600000, "Patch too large");
+                let changes = sandbox.changes()?;
+                let changed_files: Vec<String> = changes.iter().map(|ch| ch.path.clone()).collect();
                 return Ok((
                     "review_ready",
-                    json!({"summary":action["summary"],"tests":action["tests"],"verified":verified.is_some(),"changes":sandbox.changes()?}),
+                    json!({"summary":action["summary"],"tests":action["tests"],"verified":verified.is_some(),"changes":changes,"changed_files":changed_files}),
                     patch,
                 ));
             }
-            _ => anyhow::bail!("Unknown action"),
+            other => json!({"ok": false, "error": format!("Unknown action: {other}")}),
         };
         history.push(json!({"role":"assistant","content":action.to_string()}));
         history.push(json!({"role":"user","content":response.to_string().chars().take(24000).collect::<String>()}));
@@ -544,25 +780,75 @@ async fn execute(
 pub fn plugin(enabled: bool) -> Value {
     json!({"id":"coding-agent","title":"Coding Agent","experimental":true,"enabled":enabled,"disabling":false})
 }
-async fn toggle(State(c): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
+async fn toggle_plugin(
+    State(c): State<Arc<Core>>,
+    Path(skill_id): Path<String>,
+    Json(input): Json<Value>,
+) -> Reply {
+    if skill_id != "coding-agent" {
+        return Err(reject_code(StatusCode::NOT_FOUND, "skill_not_found", "Unknown skill plugin"));
+    }
     let flag = input["enabled"]
         .as_bool()
-        .ok_or_else(|| reject("Invalid plugin state"))?;
-    let stop = input["when_active"] == "stop";
-    let status=c.store.call(move|p|{
- let busy=p.db.query_row("SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running','waiting_for_input'))",[],|r|r.get::<_,bool>(0))?;
- if !flag&&busy&&!stop{return Err(Error::conflict("Stop or finish active tasks before disabling"))}
- if !flag&&busy{
- p.db.execute("UPDATE coding_tasks SET cancellation_requested=1,status=CASE WHEN status='running' THEN status ELSE 'cancelled' END,updated_at=? WHERE status IN ('pending','running','waiting_for_input')",[now()])?;
- }
- p.settings.set_coding(flag).map_err(|(k,d)|Error::new(k,d))?;
- Ok(p.settings.coding_enabled())
- }).await.map_err(|e|reject(e.detail))?;
+        .ok_or_else(|| reject_code(StatusCode::UNPROCESSABLE_ENTITY, "invalid_state", "Invalid plugin state"))?;
+    let when_active = input["when_active"].as_str().unwrap_or("").to_owned();
+    let res = c.store.call(move |p| {
+        let busy: bool = p.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running','waiting_for_input'))",
+            [],
+            |r| r.get(0),
+        )?;
+        if !flag && busy {
+            match when_active.as_str() {
+                "stop" => {
+                    p.db.execute(
+                        "UPDATE coding_tasks SET cancellation_requested=1,status=CASE WHEN status='running' THEN status ELSE 'cancelled' END,updated_at=? WHERE status IN ('pending','running','waiting_for_input')",
+                        [now()],
+                    )?;
+                    p.settings.set_coding_with_mode(false, None).map_err(|(k, d)| Error::new(k, d))?;
+                    return Ok((false, Some("stop".to_owned()), false));
+                }
+                "wait" => {
+                    p.settings.set_coding_with_mode(true, Some("wait")).map_err(|(k, d)| Error::new(k, d))?;
+                    return Ok((true, Some("wait".to_owned()), true));
+                }
+                _ => {
+                    return Err(Error::conflict("skill_busy"));
+                }
+            }
+        }
+        p.settings.set_coding_with_mode(flag, None).map_err(|(k, d)| Error::new(k, d))?;
+        Ok((p.settings.coding_enabled(), None, false))
+    }).await;
+    let (status, mode, disabling) = match res {
+        Ok(v) => v,
+        Err(e) if e.detail == "skill_busy" => {
+            return Err(reject_code(
+                StatusCode::CONFLICT,
+                "skill_busy",
+                "Stop or wait for active tasks before disabling Coding Agent",
+            ));
+        }
+        Err(e) => {
+            return Err(reject_code(
+                StatusCode::CONFLICT,
+                "skill_unavailable",
+                e.detail,
+            ));
+        }
+    };
     if !status && let Some((_, token)) = &*c.coding.active.lock().unwrap() {
         token.cancel()
     }
     c.coding.wake.notify_one();
-    Ok(Json(plugin(status)))
+    Ok(Json(json!({
+        "id": "coding-agent",
+        "title": "Coding Agent",
+        "experimental": true,
+        "enabled": status,
+        "disabling": disabling,
+        "disabling_mode": mode,
+    })))
 }
 async fn register(State(c): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
     let raw = PathBuf::from(
