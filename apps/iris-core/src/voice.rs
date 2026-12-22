@@ -234,6 +234,20 @@ impl VoiceRuntime {
                 *cur = profile.to_owned();
             }
         }
+        if let Ok(mut dsp) = self.shared.dsp_settings.lock() {
+            if let Some(profile) = settings["voice_microphone_profile"].as_str() {
+                dsp.profile = MicProfile::from_setting(profile);
+            }
+            if let Some(echo) = settings["live_conversation_echo_mode"].as_str() {
+                dsp.echo_mode = echo.to_owned();
+            }
+            if let Some(sens) = settings["live_conversation_interruption_sensitivity"].as_str() {
+                dsp.interruption_sensitivity = sens.to_owned();
+            }
+            if let Some(tol) = settings["live_conversation_pause_tolerance"].as_str() {
+                dsp.pause_tolerance = tol.to_owned();
+            }
+        }
         if let Some(vol) = settings["voice_volume"].as_f64() {
             self.shared.set_volume(vol as f32);
         }
@@ -378,26 +392,49 @@ impl VoiceInput {
     pub fn speaking(&self) -> bool {
         self.speech
     }
+    pub fn feed_with_pause_tolerance(&mut self, pause_tolerance: &str) {
+        let end_ms = match pause_tolerance {
+            "short" => 500,
+            "patient" => 1150,
+            _ => 750,
+        };
+        self.gate.end = end_ms * 16;
+    }
+
     pub async fn feed(&mut self, data: &[u8]) -> Result<Vec<String>> {
         self.valid()?;
         ensure!(data.len() % 2 == 0 && data.len() <= 45 * 32000);
         self.pending.extend(data);
         let mut results = vec![];
-        while self.pending.len() >= 1024 {
-            let frame: Vec<_> = self.pending.drain(..1024).collect();
-            let mut score = None;
-            if !self.energy {
-                if let Ok((m, _)) = self
-                    .models
-                    .request(Kind::Vad, json!({"reset":self.first}), &frame)
-                    .await
-                {
-                    score = m["scores"][0].as_f64();
+        let ready_frames = self.pending.len() / 1024;
+        if ready_frames == 0 {
+            return Ok(results);
+        }
+        let batch_bytes = ready_frames * 1024;
+        let batch: Vec<u8> = self.pending.drain(..batch_bytes).collect();
+        let mut scores: Vec<Option<f64>> = vec![None; ready_frames];
+        if !self.energy {
+            if let Ok((m, _)) = self
+                .models
+                .request(Kind::Vad, json!({"reset": self.first}), &batch)
+                .await
+            {
+                if let Some(arr) = m["scores"].as_array() {
+                    if arr.len() == ready_frames {
+                        for (i, v) in arr.iter().enumerate() {
+                            scores[i] = v.as_f64();
+                        }
+                    }
                 }
-                self.valid()?;
-                self.energy = score.is_none();
-                self.first = false;
             }
+            self.valid()?;
+            if scores.iter().all(Option::is_none) {
+                self.energy = true;
+            }
+            self.first = false;
+        }
+        for (i, frame) in batch.chunks_exact(1024).enumerate() {
+            let score = scores[i];
             let (value, (start, end, required)) = if let Some(p) = score {
                 (p, self.gate.silero)
             } else {
@@ -416,7 +453,7 @@ impl VoiceInput {
                 }
                 self.speech = self.onset >= required.max(1);
             }
-            self.audio.extend_from_slice(&frame);
+            self.audio.extend_from_slice(frame);
             if !self.speech {
                 continue;
             }
@@ -746,7 +783,7 @@ impl Core {
         self.voice.set_phase(IrisBloomPhase::Listening, false);
 
         #[cfg(windows)]
-        let (mic_tx, mic_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(32);
+        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
         #[cfg(windows)]
         {
             let handle = audio::start_wasapi(self.voice.shared.clone(), mic_tx)
@@ -806,32 +843,20 @@ impl Core {
                 let mut ref_buf = vec![0i16; 2048];
                 let mut pcm_bytes = Vec::with_capacity(4096);
                 let mut barge_in_frames = 0u32;
-                let mut rx_opt = Some(mic_rx);
+                let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
                 while !loop_token.is_cancelled() {
-                    let rx = rx_opt.take().unwrap();
-                    let next = tokio::task::spawn_blocking(move || {
-                        let r = rx.recv_timeout(std::time::Duration::from_millis(80));
-                        (rx, r)
-                    })
-                    .await;
-                    let Ok((rx, received)) = next else { break };
-                    rx_opt = Some(rx);
-                    let mut samples = match received {
-                        Ok(s) => s,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    let mut samples = tokio::select! {
+                        _ = loop_token.cancelled() => break,
+                        msg = mic_rx.recv() => match msg {
+                            Some(s) => s,
+                            None => break,
+                        }
                     };
                     if samples.is_empty() {
                         continue;
                     }
-                    let settings = core.settings().await.unwrap_or_default();
-                    let profile = MicProfile::from_setting(
-                        settings["voice_microphone_profile"].as_str().unwrap_or("balanced"),
-                    );
-                    let echo_mode = settings["live_conversation_echo_mode"].as_str().unwrap_or("auto");
-                    let sensitivity = settings["live_conversation_interruption_sensitivity"]
-                        .as_str()
-                        .unwrap_or("balanced");
+                    let dsp_cfg = core.voice.shared.dsp_settings();
+                    input.feed_with_pause_tolerance(&dsp_cfg.pause_tolerance);
 
                     let ref_opt = if core.voice.shared.is_speaking() {
                         if ref_buf.len() < samples.len() {
@@ -846,18 +871,26 @@ impl Core {
                     let (is_user, rms) = dsp.process_pcm16(
                         &mut samples,
                         ref_opt,
-                        profile,
-                        echo_mode,
-                        sensitivity,
+                        dsp_cfg.profile,
+                        &dsp_cfg.echo_mode,
+                        &dsp_cfg.interruption_sensitivity,
                     );
 
                     // Instant natural barge-in when user speaks clearly over Iris TTS.
+                    // Never blocks the audio loop: cancels in-flight turn and preserves this frame.
                     if core.voice.shared.is_speaking() && is_user && rms > 0.045 {
                         barge_in_frames += 1;
                         if barge_in_frames >= 2 {
                             barge_in_frames = 0;
                             core.voice.shared.interrupt_playback(None);
-                            let _ = core.cancel(&session_for_loop, None).await;
+                            if let Some(prev) = active_turn_task.take() {
+                                prev.abort();
+                            }
+                            let cancel_core = core.clone();
+                            let cancel_session = session_for_loop.clone();
+                            tokio::spawn(async move {
+                                let _ = cancel_core.cancel(&cancel_session, None).await;
+                            });
                             core.voice.set_phase(IrisBloomPhase::Listening, false);
                         }
                     } else {
@@ -883,16 +916,24 @@ impl Core {
                                     "Voice transcript finalized",
                                     json!({"session_id": session_for_loop, "text": text, "stt_ms": stt_ms}),
                                 );
-                                let _ = core
-                                    .chat(
-                                        Chat {
-                                            session_id: session_for_loop.clone(),
-                                            message: text,
-                                            client_message_id: None,
-                                        },
-                                        true,
-                                    )
-                                    .await;
+                                // Spawn turn generation asynchronously so mic DSP & barge-in stay live.
+                                if let Some(prev) = active_turn_task.take() {
+                                    prev.abort();
+                                }
+                                let turn_core = core.clone();
+                                let turn_session = session_for_loop.clone();
+                                active_turn_task = Some(tokio::spawn(async move {
+                                    let _ = turn_core
+                                        .chat(
+                                            Chat {
+                                                session_id: turn_session,
+                                                message: text,
+                                                client_message_id: None,
+                                            },
+                                            true,
+                                        )
+                                        .await;
+                                }));
                             }
                         }
                         Err(err) => {
@@ -908,6 +949,9 @@ impl Core {
                             break;
                         }
                     }
+                }
+                if let Some(prev) = active_turn_task.take() {
+                    prev.abort();
                 }
                 core.voice.active.store(false, Ordering::Release);
                 core.voice.set_phase(IrisBloomPhase::Idle, false);

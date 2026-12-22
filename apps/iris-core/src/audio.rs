@@ -197,6 +197,26 @@ pub enum AudioEvent {
     DeviceError { kind: &'static str, message: String },
 }
 
+/// Cached voice DSP settings read lock-free / cheaply on each audio frame.
+#[derive(Debug, Clone)]
+pub struct VoiceDspSettings {
+    pub profile: crate::audio_dsp::MicProfile,
+    pub echo_mode: String,
+    pub interruption_sensitivity: String,
+    pub pause_tolerance: String,
+}
+
+impl Default for VoiceDspSettings {
+    fn default() -> Self {
+        Self {
+            profile: crate::audio_dsp::MicProfile::Balanced,
+            echo_mode: "auto".to_owned(),
+            interruption_sensitivity: "balanced".to_owned(),
+            pause_tolerance: "natural".to_owned(),
+        }
+    }
+}
+
 /// Shared lock-free / lightweight coordination state for native and virtual audio engines.
 pub struct AudioShared {
     pub playback_epoch: AtomicU64,
@@ -208,9 +228,11 @@ pub struct AudioShared {
     pub input_device: Mutex<String>,
     pub output_device: Mutex<String>,
     pub mic_profile: Mutex<String>,
+    pub dsp_settings: Mutex<VoiceDspSettings>,
     pub playback_queue: Mutex<VecDeque<PlaybackChunk>>,
     pub echo_ref_16k: Mutex<PcmRing>,
     pub events: broadcast::Sender<AudioEvent>,
+    playback_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AudioShared {
@@ -225,10 +247,33 @@ impl AudioShared {
             input_device: Mutex::new(String::new()),
             output_device: Mutex::new(String::new()),
             mic_profile: Mutex::new("balanced".to_owned()),
+            dsp_settings: Mutex::new(VoiceDspSettings::default()),
             playback_queue: Mutex::new(VecDeque::with_capacity(32)),
             echo_ref_16k: Mutex::new(PcmRing::with_capacity(16_000 * 2)),
             events: broadcast::channel(64).0,
+            playback_waker: Mutex::new(None),
         })
+    }
+
+    pub fn dsp_settings(&self) -> VoiceDspSettings {
+        self.dsp_settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_playback_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.playback_waker.lock() {
+            *slot = waker;
+        }
+    }
+
+    fn wake_playback(&self) {
+        if let Ok(slot) = self.playback_waker.lock() {
+            if let Some(ref waker) = *slot {
+                waker();
+            }
+        }
     }
 
     pub fn volume(&self) -> f32 {
@@ -296,6 +341,8 @@ impl AudioShared {
                 utterance_id,
                 pcm_44k,
             });
+            drop(queue);
+            self.wake_playback();
             return true;
         }
         false
@@ -369,8 +416,9 @@ impl VirtualAudio {
 #[cfg(windows)]
 mod wasapi_impl {
     use super::*;
-    use std::sync::mpsc::{SyncSender, TrySendError};
     use std::time::{Duration, Instant};
+    use tokio::sync::mpsc::error::TrySendError;
+    use tokio::sync::mpsc::Sender as AsyncSender;
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
@@ -643,6 +691,7 @@ mod wasapi_impl {
     }
 
     pub struct WasapiHandle {
+        shared: Arc<AudioShared>,
         stop: Arc<AtomicBool>,
         stop_event: Arc<EventHandle>,
         reload_event: Arc<EventHandle>,
@@ -656,6 +705,7 @@ mod wasapi_impl {
         }
 
         pub fn stop(mut self) {
+            self.shared.set_playback_waker(None);
             self.stop.store(true, Ordering::Release);
             self.stop_event.signal();
             if let Some(t) = self.capture_thread.take() {
@@ -669,6 +719,7 @@ mod wasapi_impl {
 
     impl Drop for WasapiHandle {
         fn drop(&mut self) {
+            self.shared.set_playback_waker(None);
             self.stop.store(true, Ordering::Release);
             self.stop_event.signal();
             if let Some(t) = self.capture_thread.take() {
@@ -681,14 +732,19 @@ mod wasapi_impl {
     }
 
     /// Spawns event-driven WASAPI capture and playback threads.
-    /// Zero busy-polling: threads sleep on `WaitForMultipleObjects` between audio buffers.
+    /// Zero busy-polling: threads sleep on `WaitForMultipleObjects` between audio buffers,
+    /// and playback suspends `IAudioClient::Stop()` when idle.
     pub fn start_wasapi(
         shared: Arc<AudioShared>,
-        mic_tx: SyncSender<Vec<i16>>,
+        mic_tx: AsyncSender<Vec<i16>>,
     ) -> Option<WasapiHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = Arc::new(EventHandle::new(true)?);
         let reload_event = Arc::new(EventHandle::new(false)?);
+        let playback_wake = Arc::new(EventHandle::new(false)?);
+
+        let waker_ev = playback_wake.clone();
+        shared.set_playback_waker(Some(Arc::new(move || waker_ev.signal())));
 
         let cap_stop = stop.clone();
         let cap_stop_ev = stop_event.clone();
@@ -704,15 +760,22 @@ mod wasapi_impl {
         let play_stop = stop.clone();
         let play_stop_ev = stop_event.clone();
         let play_reload_ev = reload_event.clone();
-        let play_shared = shared;
+        let play_shared = shared.clone();
         let playback_thread = std::thread::Builder::new()
             .name("iris-wasapi-play".into())
             .spawn(move || {
-                run_playback(play_shared, play_stop, play_stop_ev, play_reload_ev);
+                run_playback(
+                    play_shared,
+                    play_stop,
+                    play_stop_ev,
+                    play_reload_ev,
+                    playback_wake,
+                );
             })
             .ok()?;
 
         Some(WasapiHandle {
+            shared,
             stop,
             stop_event,
             reload_event,
@@ -723,7 +786,7 @@ mod wasapi_impl {
 
     fn run_capture(
         shared: Arc<AudioShared>,
-        mic_tx: SyncSender<Vec<i16>>,
+        mic_tx: AsyncSender<Vec<i16>>,
         stop: Arc<AtomicBool>,
         stop_event: Arc<EventHandle>,
         reload_event: Arc<EventHandle>,
@@ -879,7 +942,7 @@ mod wasapi_impl {
                         if !out_16k.is_empty() {
                             match mic_tx.try_send(out_16k.clone()) {
                                 Ok(()) | Err(TrySendError::Full(_)) => {}
-                                Err(TrySendError::Disconnected(_)) => {
+                                Err(TrySendError::Closed(_)) => {
                                     let _ = unsafe { client.Stop() };
                                     return Some(());
                                 }
@@ -909,6 +972,7 @@ mod wasapi_impl {
         stop: Arc<AtomicBool>,
         stop_event: Arc<EventHandle>,
         reload_event: Arc<EventHandle>,
+        playback_wake: Arc<EventHandle>,
     ) {
         let Some(_com) = ComGuard::init() else {
             return;
@@ -965,24 +1029,51 @@ mod wasapi_impl {
                 let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(fmt.rate as usize);
                 let mut current_utterance: Option<String> = None;
                 let mut current_epoch = shared.current_epoch();
-                let mut echo_resampler = LinearResampler::new(44_100, 16_000);
+                let mut echo_resampler = LinearResampler::new(fmt.rate, 16_000);
                 let mut tmp_f32 = Vec::with_capacity(4096);
+                let mut tmp_rendered = Vec::with_capacity(4096);
                 let mut tmp_16k = Vec::with_capacity(2048);
                 let mut tmp_out = Vec::with_capacity(4096);
                 let mut gain_smooth = shared.volume();
+                let mut silent_since: Option<Instant> = None;
+                let mut suspended = false;
                 backoff = Duration::from_millis(150);
 
                 let _ = shared.events.send(AudioEvent::DeviceChanged {
                     kind: "output",
                     detail: active_id.clone(),
                 });
-                let handles = [stop_event.0, reload_event.0, data_event.0];
+                let active_handles = [stop_event.0, reload_event.0, data_event.0];
+                let idle_handles = [stop_event.0, reload_event.0, playback_wake.0];
                 let mut last_default_check = Instant::now();
 
                 while !stop.load(Ordering::Acquire) {
-                    let res = unsafe { WaitForMultipleObjects(&handles, false, 1000) };
+                    let res = if suspended {
+                        unsafe { WaitForMultipleObjects(&idle_handles, false, 5000) }
+                    } else {
+                        unsafe { WaitForMultipleObjects(&active_handles, false, 1000) }
+                    };
                     if res == WAIT_OBJECT_0 || res.0 == WAIT_OBJECT_0.0 + 1 {
                         break;
+                    }
+                    if suspended {
+                        if res.0 == WAIT_OBJECT_0.0 + 2 {
+                            let _ = unsafe { client.Start() };
+                            suspended = false;
+                            silent_since = None;
+                        } else if wanted.is_empty() && last_default_check.elapsed() > Duration::from_secs(2) {
+                            last_default_check = Instant::now();
+                            if let Some((_, cur)) =
+                                open_endpoint(&enumerator, eRender, eMultimedia, "")
+                            {
+                                if cur != active_id {
+                                    break;
+                                }
+                            }
+                            continue;
+                        } else {
+                            continue;
+                        }
                     }
                     if wanted.is_empty() && last_default_check.elapsed() > Duration::from_secs(2) {
                         last_default_check = Instant::now();
@@ -1042,13 +1133,10 @@ mod wasapi_impl {
                         }
                         tmp_f32.clear();
                         tmp_out.clear();
-                        tmp_16k.clear();
                         for pair in chunk.pcm_44k.chunks_exact(2) {
                             tmp_f32.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
                         }
                         resampler.process_f32(&tmp_f32, &mut tmp_out);
-                        echo_resampler.process_f32_to_i16(&tmp_f32, &mut tmp_16k);
-                        shared.push_echo_ref(&tmp_16k);
                         pending_out.extend(tmp_out.iter().copied());
                     }
 
@@ -1059,6 +1147,8 @@ mod wasapi_impl {
                     let target_gain = shared.volume();
                     let mut energy_sq = 0.0f32;
                     let mut had_audio = false;
+                    tmp_rendered.clear();
+                    tmp_rendered.reserve(avail);
                     for f in 0..avail {
                         let sample = if let Some(s) = pending_out.pop_front() {
                             had_audio = true;
@@ -1069,6 +1159,7 @@ mod wasapi_impl {
                         } else {
                             0.0
                         };
+                        tmp_rendered.push(sample);
                         let base = unsafe { ptr.add(f * fmt.stride) };
                         for ch in 0..fmt.channels {
                             unsafe { fmt.enc.write_f32(base.add(ch * fmt.enc.bytes()), sample) };
@@ -1081,18 +1172,32 @@ mod wasapi_impl {
                         )
                     };
                     if had_audio {
+                        silent_since = None;
+                        // Align echo reference strictly to the rendered buffer leaving the speakers.
+                        tmp_16k.clear();
+                        echo_resampler.process_f32_to_i16(&tmp_rendered, &mut tmp_16k);
+                        shared.push_echo_ref(&tmp_16k);
                         let rms = (energy_sq / avail as f32).sqrt();
                         shared
                             .speech_energy_bits
                             .store(rms.to_bits(), Ordering::Release);
-                    } else if let Some(utt) = current_utterance.take() {
-                        shared.speaking.store(false, Ordering::Release);
-                        shared
-                            .speech_energy_bits
-                            .store(0.0f32.to_bits(), Ordering::Release);
-                        let _ = shared.events.send(AudioEvent::PlaybackFinished {
-                            utterance_id: utt,
-                        });
+                    } else {
+                        if let Some(utt) = current_utterance.take() {
+                            shared.speaking.store(false, Ordering::Release);
+                            shared
+                                .speech_energy_bits
+                                .store(0.0f32.to_bits(), Ordering::Release);
+                            let _ = shared.events.send(AudioEvent::PlaybackFinished {
+                                utterance_id: utt,
+                            });
+                        }
+                        let since = *silent_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(1500)
+                            && shared.playback_queue.lock().ok().is_some_and(|q| q.is_empty())
+                        {
+                            let _ = unsafe { client.Stop() };
+                            suspended = true;
+                        }
                     }
                 }
                 let _ = unsafe { client.Stop() };
