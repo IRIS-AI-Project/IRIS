@@ -121,11 +121,11 @@ impl Config {
                 .context("Cannot apply SQLite v22 schema")?;
             let now = crate::now();
             let _ = conn.execute(
-                "INSERT OR IGNORE INTO companion_relationships (id, display_name, status, created_at, updated_at) VALUES ('primary', 'Iris', 'active', ?1, ?1)",
+                "INSERT OR IGNORE INTO companion_relationships (id, character_id, user_id, created_at, updated_at, total_interactions, metadata_json) VALUES ('primary', 'iris', 'default', ?1, ?1, 0, '{}')",
                 [&now],
             );
             let _ = conn.execute(
-                "INSERT OR IGNORE INTO conversation_timelines (id, relationship_id, title, created_at, updated_at) VALUES ('primary-timeline', 'primary', 'Primary Timeline', ?1, ?1)",
+                "INSERT OR IGNORE INTO conversation_timelines (id, relationship_id, created_at, updated_at, metadata_json) VALUES ('primary-timeline', 'primary', ?1, ?1, '{}')",
                 [&now],
             );
         }
@@ -627,6 +627,27 @@ fn integer_range(
         .filter(|v| (min..=max).contains(v))
         .map(|v| json!(v))
         .ok_or((ErrorKind::UnsupportedValue, error))
+}
+
+#[test]
+fn fresh_v22_schema_initializes_without_python() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(include_str!("schema_v22.sql")).unwrap();
+    let version: i64 = conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 22);
+    let now = crate::now();
+    conn.execute(
+        "INSERT OR IGNORE INTO companion_relationships (id, character_id, user_id, created_at, updated_at, total_interactions, metadata_json) VALUES ('primary', 'iris', 'default', ?1, ?1, 0, '{}')",
+        [&now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO conversation_timelines (id, relationship_id, created_at, updated_at, metadata_json) VALUES ('primary-timeline', 'primary', ?1, ?1, '{}')",
+        [&now],
+    )
+    .unwrap();
 }
 
 fn rounded_range(

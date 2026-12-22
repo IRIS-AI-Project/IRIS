@@ -201,16 +201,6 @@ CREATE TABLE episode_summaries (
 
 CREATE VIRTUAL TABLE episode_summary_fts USING fts5(summary_id UNINDEXED, text, tokenize='unicode61');
 
-CREATE TABLE 'episode_summary_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-
-CREATE TABLE 'episode_summary_fts_content'(id INTEGER PRIMARY KEY, c0, c1);
-
-CREATE TABLE 'episode_summary_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
-
-CREATE TABLE 'episode_summary_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
-
-CREATE TABLE 'episode_summary_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
-
 CREATE TABLE memory_audit (
                 id TEXT PRIMARY KEY, memory_id TEXT, action TEXT NOT NULL, actor TEXT NOT NULL,
                 before_json TEXT, after_json TEXT, reason TEXT, source_message_ids_json TEXT NOT NULL DEFAULT '[]',
@@ -236,16 +226,6 @@ CREATE TABLE memory_clarifications (
             );
 
 CREATE VIRTUAL TABLE memory_commitment_fts USING fts5(commitment_id UNINDEXED, text, tokenize='unicode61');
-
-CREATE TABLE 'memory_commitment_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-
-CREATE TABLE 'memory_commitment_fts_content'(id INTEGER PRIMARY KEY, c0, c1);
-
-CREATE TABLE 'memory_commitment_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
-
-CREATE TABLE 'memory_commitment_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
-
-CREATE TABLE 'memory_commitment_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 
 CREATE TABLE memory_commitments (
                 id TEXT PRIMARY KEY,
@@ -295,16 +275,6 @@ CREATE TABLE memory_evidence (
 
 CREATE VIRTUAL TABLE memory_fts USING fts5(memory_id UNINDEXED, text, tokenize='unicode61');
 
-CREATE TABLE 'memory_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-
-CREATE TABLE 'memory_fts_content'(id INTEGER PRIMARY KEY, c0, c1);
-
-CREATE TABLE 'memory_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
-
-CREATE TABLE 'memory_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
-
-CREATE TABLE 'memory_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
-
 CREATE TABLE memory_items (
                 id TEXT PRIMARY KEY, relationship_id TEXT NOT NULL, scope TEXT NOT NULL, kind TEXT NOT NULL,
                 subject TEXT NOT NULL, predicate TEXT NOT NULL, value_text TEXT NOT NULL, canonical_text TEXT NOT NULL,
@@ -330,16 +300,6 @@ CREATE TABLE memory_suppressions (
             PRIMARY KEY (source_message_id, slot_key, value_digest));
 
 CREATE VIRTUAL TABLE memory_topic_fts USING fts5(topic_id UNINDEXED, text, tokenize='unicode61');
-
-CREATE TABLE 'memory_topic_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-
-CREATE TABLE 'memory_topic_fts_content'(id INTEGER PRIMARY KEY, c0, c1);
-
-CREATE TABLE 'memory_topic_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
-
-CREATE TABLE 'memory_topic_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
-
-CREATE TABLE 'memory_topic_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 
 CREATE TABLE memory_topic_links (
                 topic_id TEXT NOT NULL REFERENCES memory_topics(id) ON DELETE CASCADE,
@@ -388,16 +348,6 @@ CREATE TABLE semantic_vectors (
             );
 
 CREATE VIRTUAL TABLE timeline_message_fts USING fts5(message_id UNINDEXED, text, tokenize='unicode61');
-
-CREATE TABLE 'timeline_message_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID;
-
-CREATE TABLE 'timeline_message_fts_content'(id INTEGER PRIMARY KEY, c0, c1);
-
-CREATE TABLE 'timeline_message_fts_data'(id INTEGER PRIMARY KEY, block BLOB);
-
-CREATE TABLE 'timeline_message_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB);
-
-CREATE TABLE 'timeline_message_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID;
 
 CREATE INDEX idx_background_jobs_available ON background_jobs (status, available_at);
 
