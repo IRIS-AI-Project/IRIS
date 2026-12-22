@@ -38,6 +38,16 @@ impl Kind {
             Self::E5 => "e5",
         }
     }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stt => "GigaAM (STT)",
+            Self::Vad => "Silero VAD",
+            Self::Turn => "Smart Turn",
+            Self::Tts => "TeraTTSv2 (TTS)",
+            Self::Accent => "RUAccent",
+            Self::E5 => "Multilingual E5",
+        }
+    }
     fn threads(self) -> usize {
         let count = |key: &str| {
             std::env::var(key)
@@ -61,6 +71,93 @@ impl Kind {
         }
     }
 }
+struct WorkerProcess {
+    child: Child,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+fn format_stderr_tail(buf: &Mutex<Vec<u8>>) -> String {
+    let Ok(bytes) = buf.lock() else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() > 300 {
+        chars[chars.len() - 300..].iter().collect()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrepPhase {
+    Waiting,
+    Loading,
+    Stopping,
+    Unloading,
+    Unloaded,
+    Paused,
+    Suspending,
+    Suspended,
+    Ready,
+    Failed,
+}
+
+impl PrepPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Loading => "loading",
+            Self::Stopping => "stopping",
+            Self::Unloading => "unloading",
+            Self::Unloaded => "unloaded",
+            Self::Paused => "paused",
+            Self::Suspending => "suspending",
+            Self::Suspended => "suspended",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+struct PrepState {
+    phase: PrepPhase,
+    current: Option<&'static str>,
+    completed: usize,
+    total: usize,
+    error: Option<String>,
+    manual_unloaded: bool,
+    manual_paused: bool,
+    game_suspended: bool,
+    ui_ready: bool,
+    resume_after_game: bool,
+    run_id: u64,
+    cancel: Option<CancellationToken>,
+}
+
+impl Default for PrepState {
+    fn default() -> Self {
+        Self {
+            phase: PrepPhase::Waiting,
+            current: None,
+            completed: 0,
+            total: 0,
+            error: None,
+            manual_unloaded: false,
+            manual_paused: false,
+            game_suspended: false,
+            ui_ready: false,
+            resume_after_game: false,
+            run_id: 0,
+            cancel: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     manual: bool,
@@ -70,11 +167,13 @@ struct State {
     device: Option<String>,
     fallback_reason: Option<String>,
     load_ms: Option<u64>,
+    last_error: Option<String>,
+    ttl_reaped: bool,
 }
 #[derive(Default)]
 struct Slot {
     state: Mutex<State>,
-    child: AsyncMutex<Option<Child>>,
+    child: AsyncMutex<Option<WorkerProcess>>,
 }
 pub struct Models {
     pub catalog: crate::catalog::Catalog,
@@ -89,6 +188,7 @@ pub struct Models {
     wake_reaper: Notify,
     stt_device: Mutex<String>,
     tts_device: Mutex<String>,
+    prep: Mutex<PrepState>,
 }
 impl Models {
     pub fn new(profile: &std::path::Path) -> Arc<Self> {
@@ -137,6 +237,7 @@ impl Models {
                     .or_else(|_| std::env::var("VOICE_TTS_DEVICE"))
                     .unwrap_or_else(|_| "cpu".into()),
             ),
+            prep: Mutex::new(PrepState::default()),
         })
     }
 
@@ -200,12 +301,13 @@ impl Models {
                     let elapsed = now.saturating_duration_since(last);
                     if elapsed >= ttl {
                         if let Ok(mut guard) = slot.child.try_lock() {
-                            if let Some(mut c) = guard.take() {
-                                let _ = c.kill().await;
+                            if let Some(mut w) = guard.take() {
+                                let _ = w.child.kill().await;
                                 let mut s = slot.state.lock().unwrap();
                                 s.last_used = None;
                                 s.device = None;
                                 s.fallback_reason = None;
+                                s.ttl_reaped = true;
                             }
                         } else {
                             // Busy right now; recheck after a full TTL.
@@ -237,14 +339,14 @@ impl Models {
         );
         Ok(state.cancel.clone())
     }
-    fn spawn(&self, k: Kind, n: usize) -> Result<Child> {
+    fn spawn(&self, k: Kind, n: usize) -> Result<WorkerProcess> {
         let mut cmd = Command::new(&self.exe);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         let stt_dev = self.stt_device.lock().map(|g| g.clone()).unwrap_or_else(|_| "auto".into());
         let tts_dev = self.tts_device.lock().map(|g| g.clone()).unwrap_or_else(|_| "cpu".into());
         use std::process::Stdio;
-        let child = cmd
+        let mut child = cmd
             .arg(k.name())
             .arg(&self.root)
             .arg(n.to_string())
@@ -258,24 +360,70 @@ impl Models {
             .env_remove("TAVILY_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
         #[cfg(windows)]
         if let Some(pid) = child.id() {
             assign_to_kill_job(pid);
         }
-        Ok(child)
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = err_pipe.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut guard) = sink.lock() {
+                        const CAP: usize = 4096;
+                        if guard.len() + n > CAP {
+                            let drop_len = (guard.len() + n) - CAP;
+                            if drop_len >= guard.len() {
+                                guard.clear();
+                            } else {
+                                guard.drain(..drop_len);
+                            }
+                        }
+                        let take = n.min(CAP);
+                        guard.extend_from_slice(&buf[n - take..n]);
+                    }
+                }
+            });
+        }
+        Ok(WorkerProcess { child, stderr })
     }
     pub async fn request(&self, k: Kind, meta: Value, data: &[u8]) -> Result<(Value, Vec<u8>)> {
         ensure!(meta["stream"] != true, "use streaming API");
-        self.exchange(k, meta, data, |_| Ok(())).await
+        self.exchange_with_cancel(k, meta, data, None, |_| Ok(())).await
+    }
+    pub async fn request_with_cancel(
+        &self,
+        k: Kind,
+        meta: Value,
+        data: &[u8],
+        extra_cancel: &CancellationToken,
+    ) -> Result<(Value, Vec<u8>)> {
+        ensure!(meta["stream"] != true, "use streaming API");
+        self.exchange_with_cancel(k, meta, data, Some(extra_cancel), |_| Ok(()))
+            .await
     }
     pub(crate) async fn exchange(
         &self,
         k: Kind,
+        meta: Value,
+        data: &[u8],
+        emit: impl FnMut(Vec<u8>) -> Result<()> + Send,
+    ) -> Result<(Value, Vec<u8>)> {
+        self.exchange_with_cancel(k, meta, data, None, emit).await
+    }
+    pub(crate) async fn exchange_with_cancel(
+        &self,
+        k: Kind,
         mut meta: Value,
         data: &[u8],
+        extra_cancel: Option<&CancellationToken>,
         mut emit: impl FnMut(Vec<u8>) -> Result<()> + Send,
     ) -> Result<(Value, Vec<u8>)> {
         ensure!(meta.is_object());
@@ -284,6 +432,13 @@ impl Models {
             let s = slot.state.lock().unwrap();
             ensure!(!s.manual && !s.game, "model suspended");
             s.cancel.clone()
+        };
+        let is_cancelled = || cancel.is_cancelled() || extra_cancel.is_some_and(CancellationToken::is_cancelled);
+        let wait_extra = async {
+            match extra_cancel {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
         };
         let n = k.threads().min(self.limit);
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -297,15 +452,29 @@ impl Models {
         }
         let header = serde_json::to_vec(&meta)?;
         ensure!(header.len() <= 65536 && data.len() <= 16 << 20);
-        let mut guard = tokio::select! {g=slot.child.lock()=>g,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
-        let _permit = tokio::select! {p=self.budget.acquire_many(n as u32)=>p?,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
-        ensure!(!cancel.is_cancelled(), "cancelled");
+        let mut guard = tokio::select! {
+            g = slot.child.lock() => g,
+            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+            _ = wait_extra => anyhow::bail!("cancelled"),
+        };
+        let wait_extra = async {
+            match extra_cancel {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let _permit = tokio::select! {
+            p = self.budget.acquire_many(n as u32) => p?,
+            _ = cancel.cancelled() => anyhow::bail!("cancelled"),
+            _ = wait_extra => anyhow::bail!("cancelled"),
+        };
+        ensure!(!is_cancelled(), "cancelled");
         let mut freshly_spawned = false;
         let spawn_started = Instant::now();
-        let mut child = match guard.take() {
-            Some(mut c) if c.id().is_some() => {
-                if c.try_wait()?.is_none() {
-                    c
+        let mut worker = match guard.take() {
+            Some(mut w) if w.child.id().is_some() => {
+                if w.child.try_wait()?.is_none() {
+                    w
                 } else {
                     freshly_spawned = true;
                     self.spawn(k, n)?
@@ -317,13 +486,13 @@ impl Models {
             }
         };
         let exchange = async {
-            let input = child.stdin.as_mut().unwrap();
+            let input = worker.child.stdin.as_mut().unwrap();
             input.write_u32_le(header.len() as u32).await?;
             input.write_u32_le(data.len() as u32).await?;
             input.write_all(&header).await?;
             input.write_all(data).await?;
             input.flush().await?;
-            let out = child.stdout.as_mut().unwrap();
+            let out = worker.child.stdout.as_mut().unwrap();
             loop {
                 let h = out.read_u32_le().await? as usize;
                 let b = out.read_u32_le().await? as usize;
@@ -334,7 +503,7 @@ impl Models {
                 ensure!(response["id"] == id, "stale worker response");
                 let mut audio = vec![0; b];
                 out.read_exact(&mut audio).await?;
-                ensure!(!cancel.is_cancelled(), "cancelled");
+                ensure!(!is_cancelled(), "cancelled");
                 if response["more"] != true {
                     break Ok::<_, anyhow::Error>((response, audio));
                 }
@@ -342,26 +511,59 @@ impl Models {
                 emit(audio)?;
             }
         };
-        let timeout = if k == Kind::Turn && meta["op"] != "load" {
-            if freshly_spawned {
-                Duration::from_secs(15)
-            } else {
-                Duration::from_millis(1500)
+        let timeout = match k {
+            Kind::Turn if meta["op"] != "load" => {
+                if freshly_spawned {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_millis(1500)
+                }
             }
-        } else {
-            Duration::from_secs(60)
+            Kind::Vad | Kind::Turn => Duration::from_secs(20),
+            _ => Duration::from_secs(45),
         };
-        let result = tokio::select! {biased;_=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),_=tokio::time::sleep(timeout)=>Err(anyhow::anyhow!("model timeout")),r=exchange=>r};
-        if result.is_err() || cancel.is_cancelled() {
-            let _ = child.kill().await;
-            ensure!(!cancel.is_cancelled(), "cancelled");
-            return result;
+        let wait_extra = async {
+            match extra_cancel {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::anyhow!("cancelled")),
+            _ = wait_extra => Err(anyhow::anyhow!("cancelled")),
+            _ = tokio::time::sleep(timeout) => Err(anyhow::anyhow!("model timeout ({}s)", timeout.as_secs())),
+            r = exchange => r,
+        };
+        if result.is_err() || is_cancelled() {
+            let _ = worker.child.kill().await;
+            if is_cancelled() {
+                anyhow::bail!("cancelled");
+            }
+            // Brief yield so stderr drain task collects the worker's final error line.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let raw_err = result.unwrap_err().to_string();
+            let stderr_tail = format_stderr_tail(&worker.stderr);
+            let msg = if stderr_tail.is_empty() {
+                format!("{}: {raw_err}", k.label())
+            } else {
+                format!("{}: {stderr_tail}", k.label())
+            };
+            slot.state.lock().unwrap().last_error = Some(msg.clone());
+            anyhow::bail!("{msg}");
         }
-        *guard = Some(child);
+        *guard = Some(worker);
         let (response, audio) = result?;
+        if let Some(err) = response["error"].as_str() {
+            let msg = format!("{}: {err}", k.label());
+            slot.state.lock().unwrap().last_error = Some(msg.clone());
+            anyhow::bail!("{msg}");
+        }
         {
             let mut s = slot.state.lock().unwrap();
             s.last_used = Some(Instant::now());
+            s.last_error = None;
+            s.ttl_reaped = false;
             if freshly_spawned {
                 s.load_ms = Some(spawn_started.elapsed().as_millis() as u64);
             }
@@ -377,9 +579,6 @@ impl Models {
         if Self::idle_ttl(k).is_some() {
             self.wake_reaper.notify_one();
         }
-        if let Some(err) = response["error"].as_str() {
-            anyhow::bail!("{err}")
-        }
         Ok((response, audio))
     }
     pub async fn stop(&self, k: Kind, manual: bool) {
@@ -390,22 +589,80 @@ impl Models {
             s.cancel.cancel();
         }
         let mut guard = slot.child.lock().await;
-        if let Some(mut c) = guard.take() {
-            let _ = c.kill().await;
+        if let Some(mut w) = guard.take() {
+            let _ = w.child.kill().await;
         }
-        slot.state.lock().unwrap().cancel = CancellationToken::new();
         {
             let mut s = slot.state.lock().unwrap();
+            s.cancel = CancellationToken::new();
             s.last_used = None;
             s.device = None;
             s.fallback_reason = None;
+            s.last_error = None;
+            s.ttl_reaped = false;
         }
     }
     pub fn restore(&self, k: Kind) {
-        self.slots[k as usize].state.lock().unwrap().manual = false;
+        let mut s = self.slots[k as usize].state.lock().unwrap();
+        s.manual = false;
+        s.last_error = None;
+        s.ttl_reaped = false;
     }
-    pub async fn game(&self, profile: Option<&str>) {
+    pub async fn game(&self, profile: Option<&str>, settings: &Value) {
+        self.game_inner(profile, Some(settings)).await;
+    }
+    pub async fn unload_voice(self: &Arc<Self>, settings: &Value) -> Value {
+        let cancel = {
+            let mut p = self.prep.lock().unwrap();
+            p.phase = PrepPhase::Unloading;
+            p.current = None;
+            p.resume_after_game = false;
+            p.run_id = p.run_id.wrapping_add(1);
+            p.cancel.take()
+        };
+        if let Some(token) = cancel {
+            token.cancel();
+        }
+        for k in VOICE {
+            self.stop(k, true).await;
+        }
+        let total = self.count_steps(settings);
+        let mut p = self.prep.lock().unwrap();
+        p.manual_unloaded = true;
+        p.manual_paused = false;
+        p.completed = 0;
+        p.total = total;
+        p.error = None;
+        p.current = None;
+        p.phase = if p.game_suspended {
+            PrepPhase::Suspended
+        } else {
+            PrepPhase::Unloaded
+        };
+        self.snapshot_locked(&p, settings)
+    }
+    async fn game_inner(&self, profile: Option<&str>, settings: Option<&Value>) {
         let _transition = self.transition.lock().await;
+        let suspend_voice = matches!(profile, Some("voice" | "all"));
+        if suspend_voice {
+            let cancel = {
+                let mut p = self.prep.lock().unwrap();
+                p.resume_after_game = !p.manual_unloaded
+                    && !p.manual_paused
+                    && matches!(
+                        p.phase,
+                        PrepPhase::Loading | PrepPhase::Stopping | PrepPhase::Ready
+                    );
+                p.game_suspended = true;
+                p.phase = PrepPhase::Suspending;
+                p.current = None;
+                p.run_id = p.run_id.wrapping_add(1);
+                p.cancel.take()
+            };
+            if let Some(token) = cancel {
+                token.cancel();
+            }
+        }
         for k in VOICE.into_iter().chain([Kind::E5]) {
             let paused = match profile {
                 None => false,
@@ -415,13 +672,35 @@ impl Models {
             };
             self.slots[k as usize].state.lock().unwrap().game = paused;
             if paused {
-                self.stop(k, false).await
+                self.stop(k, false).await;
+            }
+        }
+        if suspend_voice {
+            let mut p = self.prep.lock().unwrap();
+            p.phase = PrepPhase::Suspended;
+            p.current = None;
+        } else if profile.is_none() {
+            let mut p = self.prep.lock().unwrap();
+            p.game_suspended = false;
+            if p.manual_unloaded {
+                p.phase = PrepPhase::Unloaded;
+            } else if p.manual_paused {
+                p.phase = PrepPhase::Paused;
+            } else if p.phase == PrepPhase::Suspended || p.phase == PrepPhase::Suspending {
+                p.phase = PrepPhase::Waiting;
+            }
+            if let Some(s) = settings {
+                p.total = self.count_steps(s);
             }
         }
     }
     pub async fn close(&self) {
         self.catalog.close();
         self.budget.close();
+        let cancel = self.prep.lock().unwrap().cancel.take();
+        if let Some(token) = cancel {
+            token.cancel();
+        }
         for k in VOICE.into_iter().chain([Kind::E5]) {
             self.stop(k, true).await
         }
@@ -432,7 +711,7 @@ impl Models {
         let status = if s.manual || s.game {
             "suspended"
         } else if let Ok(mut g) = slot.child.try_lock() {
-            if g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+            if g.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None))) {
                 "ready"
             } else {
                 "unloaded"
@@ -448,13 +727,25 @@ impl Models {
             "device": s.device,
             "fallback_reason": s.fallback_reason,
             "load_ms": s.load_ms,
+            "error": s.last_error,
+            "ttl_reaped": s.ttl_reaped,
         })
     }
     pub async fn warm(&self, k: Kind) -> Result<()> {
+        self.warm_with_cancel(k, None).await
+    }
+    pub async fn warm_with_cancel(
+        &self,
+        k: Kind,
+        extra_cancel: Option<&CancellationToken>,
+    ) -> Result<()> {
         if self.status(k)["status"] == "ready" {
             return Ok(());
         }
-        self.request(k, json!({"op":"load"}), &[]).await?;
+        match extra_cancel {
+            Some(t) => self.request_with_cancel(k, json!({"op":"load"}), &[], t).await?,
+            None => self.request(k, json!({"op":"load"}), &[]).await?,
+        };
         let (meta, n) = match k {
             Kind::Stt => (json!({}), 16000),
             Kind::Vad => return Ok(()), // a warm-up frame would advance the live recurrent state
@@ -463,7 +754,11 @@ impl Models {
             Kind::Tts => (json!({"model_text":"<ru>Прив+ет.</ru>"}), 0),
             Kind::E5 => (json!({"op":"query","text":"тест"}), 0),
         };
-        self.request(k, meta, &vec![0; n]).await?;
+        let payload = vec![0; n];
+        match extra_cancel {
+            Some(t) => self.request_with_cancel(k, meta, &payload, t).await?,
+            None => self.request(k, meta, &payload).await?,
+        };
         Ok(())
     }
     pub fn wanted(&self, k: Kind, settings: &Value) -> bool {
@@ -473,24 +768,342 @@ impl Models {
             _ => true,
         }
     }
-    pub fn preparation(&self, settings: &Value) -> Value {
-        let states: Vec<_> = VOICE
-            .into_iter()
-            .filter(|&k| self.wanted(k, settings))
-            .map(|k| self.status(k))
-            .collect();
-        let done = states.iter().filter(|v| v["status"] == "ready").count();
-        let suspended = states.iter().any(|v| v["status"] == "suspended");
-        let phase = if suspended {
-            "unloaded"
-        } else if done == states.len() {
-            "ready"
-        } else if states.iter().any(|v| v["status"] == "busy") {
-            "loading"
-        } else {
-            "unloaded"
+    fn count_steps(&self, settings: &Value) -> usize {
+        let mut n = 2; // stt + smart_turn
+        if self.wanted(Kind::Vad, settings) {
+            n += 1;
+        }
+        if settings["voice_tts_enabled"] == true && self.slots[Kind::Tts as usize].state.lock().unwrap().game == false {
+            n += 1; // tts (accent + tts)
+        }
+        n
+    }
+    fn snapshot_locked(&self, p: &PrepState, settings: &Value) -> Value {
+        let total = self.count_steps(settings);
+        let completed = p.completed.min(total);
+        json!({
+            "phase": p.phase.as_str(),
+            "mode": settings["voice_preparation_mode"],
+            "current": p.current,
+            "completed": completed,
+            "total": total,
+            "suspended": p.game_suspended,
+            "error": p.error,
+        })
+    }
+    pub fn readiness_slot(&self, k: Kind, settings: &Value) -> (&'static str, Option<String>) {
+        let st = self.status(k);
+        let raw = st["status"].as_str().unwrap_or("unloaded");
+        let err = st["error"].as_str().map(str::to_owned);
+        let game = st["game"] == true;
+        let manual = st["manual"] == true;
+        let ttl_reaped = st["ttl_reaped"] == true;
+
+        if matches!(k, Kind::Tts | Kind::Accent) && settings["voice_tts_enabled"] != true {
+            return ("disabled", None);
+        }
+        if k == Kind::Vad && !self.wanted(Kind::Vad, settings) {
+            return ("fallback", None);
+        }
+        if raw == "ready" {
+            return ("ready", None);
+        }
+        if k == Kind::Vad && err.is_some() {
+            return ("fallback", err);
+        }
+        if k == Kind::Turn && err.is_some() {
+            return ("fallback", err);
+        }
+        if err.is_some() {
+            return ("failed", err);
+        }
+        if raw == "busy" {
+            return ("loading", None);
+        }
+        if game || manual {
+            return ("deferred", None);
+        }
+        if matches!(k, Kind::Tts | Kind::Accent) && ttl_reaped {
+            return ("ready", None);
+        }
+        let prep_phase = self.prep.lock().unwrap().phase;
+        let prep_current = self.prep.lock().unwrap().current;
+        if prep_phase == PrepPhase::Loading
+            && match k {
+                Kind::Vad => prep_current == Some("vad"),
+                Kind::Stt => prep_current == Some("stt"),
+                Kind::Turn => prep_current == Some("smart_turn"),
+                Kind::Tts | Kind::Accent => prep_current == Some("tts"),
+                Kind::E5 => false,
+            }
+        {
+            return ("loading", None);
+        }
+        ("deferred", None)
+    }
+    pub fn prepare_action(self: &Arc<Self>, action: &str, settings: &Value) -> Result<Value> {
+        match action {
+            "start" => {
+                let mut p = self.prep.lock().unwrap();
+                if p.game_suspended {
+                    p.resume_after_game = true;
+                    return Ok(self.snapshot_locked(&p, settings));
+                }
+                if p.phase == PrepPhase::Loading {
+                    return Ok(self.snapshot_locked(&p, settings));
+                }
+                for k in VOICE {
+                    self.restore(k);
+                }
+                p.manual_unloaded = false;
+                p.manual_paused = false;
+                p.error = None;
+                let total = self.count_steps(settings);
+                if self.all_wanted_ready(settings) {
+                    p.phase = PrepPhase::Ready;
+                    p.current = None;
+                    p.completed = total;
+                    p.total = total;
+                    return Ok(self.snapshot_locked(&p, settings));
+                }
+                let run_id = p.run_id.wrapping_add(1);
+                let token = CancellationToken::new();
+                p.run_id = run_id;
+                p.cancel = Some(token.clone());
+                p.phase = PrepPhase::Loading;
+                p.current = None;
+                p.completed = 0;
+                p.total = total;
+                let snapshot = self.snapshot_locked(&p, settings);
+                drop(p);
+                let models = self.clone();
+                let settings_cloned = settings.clone();
+                tokio::spawn(async move {
+                    models.run_preparation(run_id, token, settings_cloned).await;
+                });
+                Ok(snapshot)
+            }
+            "interface" => {
+                let should_start = {
+                    let mut p = self.prep.lock().unwrap();
+                    p.ui_ready = true;
+                    let mode = settings["voice_preparation_mode"].as_str().unwrap_or("background");
+                    p.phase == PrepPhase::Waiting
+                        && !p.manual_unloaded
+                        && !p.manual_paused
+                        && !p.game_suspended
+                        && matches!(mode, "background" | "startup")
+                };
+                if should_start {
+                    self.prepare_action("start", settings)
+                } else {
+                    Ok(self.preparation(settings))
+                }
+            }
+            "dialog" => {
+                let should_start = {
+                    let p = self.prep.lock().unwrap();
+                    settings["voice_preparation_mode"].as_str() == Some("dialog")
+                        && p.phase == PrepPhase::Waiting
+                        && !p.manual_unloaded
+                        && !p.manual_paused
+                        && !p.game_suspended
+                };
+                if should_start {
+                    self.prepare_action("start", settings)
+                } else {
+                    Ok(self.preparation(settings))
+                }
+            }
+            "stop" => {
+                let cancel = {
+                    let mut p = self.prep.lock().unwrap();
+                    if matches!(p.phase, PrepPhase::Loading | PrepPhase::Stopping) {
+                        p.manual_paused = true;
+                        p.resume_after_game = false;
+                        p.phase = PrepPhase::Stopping;
+                        p.cancel.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(token) = cancel {
+                    token.cancel();
+                }
+                Ok(self.preparation(settings))
+            }
+            _ => anyhow::bail!("Unknown voice action"),
+        }
+    }
+    pub fn on_settings_changed(self: &Arc<Self>, settings: &Value) {
+        let should_start = {
+            let mut p = self.prep.lock().unwrap();
+            let tts_on = settings["voice_tts_enabled"] == true;
+            let tts_ready = self.status(Kind::Tts)["status"] == "ready";
+            let stt_ready = self.status(Kind::Stt)["status"] == "ready";
+            let mode = settings["voice_preparation_mode"].as_str().unwrap_or("background");
+            p.total = self.count_steps(settings);
+            if !tts_on && p.phase == PrepPhase::Failed && stt_ready {
+                p.phase = PrepPhase::Ready;
+                p.error = None;
+                false
+            } else if tts_on
+                && !tts_ready
+                && !p.manual_unloaded
+                && !p.manual_paused
+                && !p.game_suspended
+                && p.phase == PrepPhase::Ready
+            {
+                p.phase = PrepPhase::Waiting;
+                p.ui_ready && matches!(mode, "background" | "startup")
+            } else {
+                false
+            }
         };
-        json!({"phase":phase,"mode":settings["voice_preparation_mode"],"current":null,"completed":done,"total":states.len(),"suspended":suspended,"error":null})
+        if should_start {
+            let _ = self.prepare_action("start", settings);
+        }
+    }
+    pub fn maybe_resume_after_game(self: &Arc<Self>, settings: &Value) {
+        let should_start = {
+            let mut p = self.prep.lock().unwrap();
+            if p.resume_after_game && !p.game_suspended && !p.manual_unloaded && !p.manual_paused {
+                p.resume_after_game = false;
+                true
+            } else {
+                false
+            }
+        };
+        if should_start {
+            let _ = self.prepare_action("start", settings);
+        }
+    }
+    fn all_wanted_ready(&self, settings: &Value) -> bool {
+        let stt_ok = self.status(Kind::Stt)["status"] == "ready";
+        let vad_ok = !self.wanted(Kind::Vad, settings)
+            || self.status(Kind::Vad)["status"] == "ready";
+        let turn_ok = self.status(Kind::Turn)["status"] == "ready";
+        let tts_ok = settings["voice_tts_enabled"] != true
+            || (self.status(Kind::Tts)["status"] == "ready"
+                && self.status(Kind::Accent)["status"] == "ready");
+        stt_ok && vad_ok && turn_ok && tts_ok
+    }
+    async fn run_preparation(self: Arc<Self>, run_id: u64, token: CancellationToken, settings: Value) {
+        let mut completed = 0usize;
+        let mut stt_err: Option<String> = None;
+        let mut tts_err: Option<String> = None;
+
+        let is_current = || {
+            let p = self.prep.lock().unwrap();
+            p.run_id == run_id && !token.is_cancelled()
+        };
+
+        // 1. Silero VAD (optional: falls back to energy VAD on failure)
+        if self.wanted(Kind::Vad, &settings) && is_current() {
+            {
+                let mut p = self.prep.lock().unwrap();
+                p.current = Some("vad");
+                p.completed = completed;
+            }
+            if let Err(err) = self.warm_with_cancel(Kind::Vad, Some(&token)).await {
+                if !token.is_cancelled() {
+                    let msg = err.to_string();
+                    self.slots[Kind::Vad as usize].state.lock().unwrap().last_error = Some(msg);
+                }
+            }
+            completed += 1;
+        }
+
+        // 2. GigaAM STT (required)
+        if is_current() {
+            {
+                let mut p = self.prep.lock().unwrap();
+                p.current = Some("stt");
+                p.completed = completed;
+            }
+            match self.warm_with_cancel(Kind::Stt, Some(&token)).await {
+                Ok(()) => completed += 1,
+                Err(err) => {
+                    if !token.is_cancelled() {
+                        stt_err = Some(format!("Распознавание речи: {err}"));
+                    }
+                }
+            }
+        }
+
+        // 3. Smart Turn (optional: falls back to silence endpointing on failure)
+        if stt_err.is_none() && is_current() {
+            {
+                let mut p = self.prep.lock().unwrap();
+                p.current = Some("smart_turn");
+                p.completed = completed;
+            }
+            if let Err(err) = self.warm_with_cancel(Kind::Turn, Some(&token)).await {
+                if !token.is_cancelled() {
+                    let msg = err.to_string();
+                    self.slots[Kind::Turn as usize].state.lock().unwrap().last_error = Some(msg);
+                }
+            }
+            completed += 1;
+        }
+
+        // 4. RUAccent + TeraTTSv2 (optional for speech recognition; only when enabled and not game-paused)
+        let tts_wanted = settings["voice_tts_enabled"] == true
+            && self.slots[Kind::Tts as usize].state.lock().unwrap().game == false;
+        if stt_err.is_none() && tts_wanted && is_current() {
+            {
+                let mut p = self.prep.lock().unwrap();
+                p.current = Some("tts");
+                p.completed = completed;
+            }
+            if let Err(err) = self.warm_with_cancel(Kind::Accent, Some(&token)).await {
+                if !token.is_cancelled() {
+                    let msg = err.to_string();
+                    self.slots[Kind::Tts as usize].state.lock().unwrap().last_error = Some(msg.clone());
+                    tts_err = Some(format!("Озвучивание: {msg}"));
+                }
+            } else if is_current() {
+                if let Err(err) = self.warm_with_cancel(Kind::Tts, Some(&token)).await {
+                    if !token.is_cancelled() {
+                        tts_err = Some(format!("Озвучивание: {err}"));
+                    }
+                }
+            }
+            completed += 1;
+        }
+
+        let mut p = self.prep.lock().unwrap();
+        if p.run_id != run_id {
+            return;
+        }
+        p.cancel = None;
+        p.current = None;
+        p.completed = completed;
+        p.total = self.count_steps(&settings);
+        if token.is_cancelled() {
+            if p.game_suspended {
+                p.phase = PrepPhase::Suspended;
+            } else if p.manual_unloaded {
+                p.phase = PrepPhase::Unloaded;
+            } else {
+                p.phase = PrepPhase::Paused;
+            }
+            return;
+        }
+        if let Some(err) = stt_err {
+            p.phase = PrepPhase::Failed;
+            p.error = Some(err);
+        } else if let Some(err) = tts_err {
+            p.phase = PrepPhase::Failed;
+            p.error = Some(err);
+        } else {
+            p.phase = PrepPhase::Ready;
+            p.error = None;
+        }
+    }
+    pub fn preparation(&self, settings: &Value) -> Value {
+        let p = self.prep.lock().unwrap();
+        self.snapshot_locked(&p, settings)
     }
     pub fn list(&self) -> Value {
         Value::Array(
@@ -539,5 +1152,72 @@ fn assign_to_kill_job(pid: u32) {
             let _ = AssignProcessToJobObject(HANDLE(job.0 as *mut _), proc_h);
             let _ = CloseHandle(proc_h);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_start_preparation_is_waiting_and_readiness_never_exposes_raw_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let settings = json!({
+            "voice_tts_enabled": true,
+            "voice_preparation_mode": "background"
+        });
+        let prep = models.preparation(&settings);
+        assert_eq!(prep["phase"], "waiting");
+        assert_eq!(prep["total"], 4);
+
+        for k in [Kind::Stt, Kind::Vad, Kind::Turn, Kind::Tts] {
+            let (state, err) = models.readiness_slot(k, &settings);
+            assert!(
+                matches!(state, "ready" | "loading" | "failed" | "disabled" | "deferred" | "fallback"),
+                "unexpected readiness state for {}: {}",
+                k.name(),
+                state
+            );
+            assert!(err.is_none());
+        }
+
+        let settings_no_tts = json!({
+            "voice_tts_enabled": false,
+            "voice_preparation_mode": "ask"
+        });
+        assert_eq!(models.preparation(&settings_no_tts)["total"], 3);
+        assert_eq!(models.readiness_slot(Kind::Tts, &settings_no_tts).0, "disabled");
+    }
+
+    #[tokio::test]
+    async fn single_flight_stop_unload_and_game_suspend_transitions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let settings = json!({
+            "voice_tts_enabled": false,
+            "voice_preparation_mode": "ask"
+        });
+
+        // Unknown action rejected
+        assert!(models.prepare_action("bogus", &settings).is_err());
+
+        // Start & cancel transitions cleanly without hanging
+        let s1 = models.prepare_action("start", &settings).unwrap();
+        assert_eq!(s1["phase"], "loading");
+        let s2 = models.prepare_action("start", &settings).unwrap();
+        assert_eq!(s2["phase"], "loading"); // single-flight dedupe
+        let stopped = models.prepare_action("stop", &settings).unwrap();
+        assert!(matches!(stopped["phase"].as_str(), Some("stopping" | "paused")));
+
+        // Manual unload sets unloaded
+        let unloaded = models.unload_voice(&settings).await;
+        assert_eq!(unloaded["phase"], "unloaded");
+
+        // Game mode suspend & resume respects manual_unloaded
+        models.game(Some("voice"), &settings).await;
+        assert_eq!(models.preparation(&settings)["phase"], "suspended");
+        models.game(None, &settings).await;
+        assert_eq!(models.preparation(&settings)["phase"], "unloaded");
     }
 }

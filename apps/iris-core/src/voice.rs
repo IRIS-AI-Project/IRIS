@@ -362,7 +362,7 @@ impl Drop for VoiceInput {
 }
 impl Models {
     pub fn input(self: &Arc<Self>) -> Result<VoiceInput> {
-        let epoch = self.epoch(Kind::Vad)?;
+        let epoch = self.epoch(Kind::Stt)?;
         Ok(VoiceInput {
             gate: Gate::configured(),
             models: self.clone(),
@@ -485,11 +485,14 @@ impl VoiceInput {
                     }
             {
                 self.checked = true;
-                finish = self
+                finish = match self
                     .models
                     .request(Kind::Turn, json!({}), &self.audio[..tail])
                     .await
-                    .is_ok_and(|(m, _)| m["complete"] == true);
+                {
+                    Ok((m, _)) => m["complete"] == true,
+                    Err(_) => true,
+                };
                 self.valid()?;
             }
             if finish {
@@ -751,7 +754,12 @@ impl Core {
         self.voice.apply_settings(&settings);
 
         // Respect manual unload and game mode — never silently revive suspended models.
-        for k in [Kind::Stt, Kind::Vad, Kind::Turn] {
+        let required_kinds: &[Kind] = if self.models.wanted(Kind::Vad, &settings) {
+            &[Kind::Stt, Kind::Vad]
+        } else {
+            &[Kind::Stt]
+        };
+        for &k in required_kinds {
             let st = self.models.status(k);
             if st["manual"] == true {
                 anyhow::bail!("Voice model '{}' is manually unloaded; restore it first", k.name());
@@ -1021,9 +1029,9 @@ async fn offline_pipeline() -> Result<()> {
         assert_eq!(results.len(), 1);
         assert!(!input.energy_fallback());
     }
-    models.game(Some("voice")).await;
+    models.game(Some("voice"), &json!({})).await;
     assert!(input.feed(&[0; 1024]).await.is_err());
-    models.game(None).await;
+    models.game(None, &json!({})).await;
     drop(input);
     let active = models.clone();
     let pending = tokio::spawn(async move { active.warm(Kind::Accent).await });

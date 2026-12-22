@@ -24,19 +24,22 @@ type HttpResult = Result<Json<Value>>;
 
 struct HttpError {
     status: StatusCode,
-    detail: &'static str,
+    detail: std::borrow::Cow<'static, str>,
 }
 
 impl HttpError {
-    fn new(status: StatusCode, detail: &'static str) -> Self {
-        Self { status, detail }
+    fn new(status: StatusCode, detail: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            detail: detail.into(),
+        }
     }
 
-    fn invalid(detail: &'static str) -> Self {
+    fn invalid(detail: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, detail)
     }
 
-    fn unavailable(detail: &'static str) -> Self {
+    fn unavailable(detail: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, detail)
     }
 }
@@ -274,10 +277,8 @@ async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
 }
 
 async fn unload_voice(State(core): State<Arc<Core>>) -> HttpResult {
-    for k in crate::models::VOICE {
-        core.models.stop(k, true).await;
-    }
-    Ok(Json(core.models.preparation(&core.settings().await?)))
+    let settings = core.settings().await?;
+    Ok(Json(core.models.unload_voice(&settings).await))
 }
 async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
     let profile = match body.get("profile") {
@@ -285,37 +286,20 @@ async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Ht
         Some(Value::String(s)) if matches!(s.as_str(), "voice" | "all" | "tts") => Some(s.as_str()),
         _ => return Err(HttpError::invalid("Invalid profile")),
     };
-    core.models.game(profile).await;
+    let settings = core.settings().await?;
+    core.models.game(profile, &settings).await;
+    if profile.is_none() {
+        core.models.maybe_resume_after_game(&settings);
+    }
     Ok(Json(json!({"settled":true,"error":null})))
 }
 async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>) -> HttpResult {
     let settings = core.settings().await?;
-    for k in crate::models::VOICE {
-        match action.as_str() {
-            "stop" => core.models.stop(k, false).await,
-            "interface" | "dialog" | "start" => {
-                if action == "start" {
-                    core.models.restore(k);
-                }
-                if core.models.wanted(k, &settings)
-                    && (action == "start"
-                        || action == settings["voice_preparation_mode"]
-                        || (action == "interface"
-                            && matches!(
-                                settings["voice_preparation_mode"].as_str(),
-                                Some("background" | "startup")
-                            )))
-                {
-                    core.models
-                        .warm(k)
-                        .await
-                        .map_err(|_| HttpError::unavailable("Voice model unavailable"))?;
-                }
-            }
-            _ => return Err(HttpError::invalid("Unknown voice action")),
-        }
-    }
-    Ok(Json(core.models.preparation(&settings)))
+    let snapshot = core
+        .models
+        .prepare_action(&action, &settings)
+        .map_err(|_| HttpError::invalid("Unknown voice action"))?;
+    Ok(Json(snapshot))
 }
 async fn settings(State(core): State<Arc<Core>>) -> HttpResult {
     Ok(Json(core.settings().await?))
@@ -454,7 +438,7 @@ async fn voice_start(
     let state = core
         .start_native_voice(session)
         .await
-        .map_err(|_| HttpError::unavailable("Voice could not start; check models and audio device"))?;
+        .map_err(|err| HttpError::unavailable(err.to_string()))?;
     Ok(Json(state))
 }
 

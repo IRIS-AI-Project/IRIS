@@ -330,7 +330,7 @@ impl Settings {
             serde_json::from_str(include_str!("settings-defaults.json"))?;
         defaults.insert(
             "voice_tts_enabled".into(),
-            json!(env_bool("VOICE_TTS_ENABLED", false)?),
+            json!(env_bool("VOICE_TTS_ENABLED", true)?),
         );
         if let Ok(voice) = std::env::var("VOICE_TERATTS_VOICE")
             && validate("voice_tts_voice", &json!(voice)).is_ok()

@@ -187,6 +187,12 @@ impl Core {
     pub fn open(config: Config, mut credentials: Credentials) -> anyhow::Result<Arc<Self>> {
         let models = crate::models::Models::new(&config.profile);
         let (store, usage_tracker) = Storage::open(&config, &credentials, models.clone())?;
+        let voice = Arc::new(crate::voice::VoiceRuntime::new());
+        if let Ok(initial) = crate::config::Settings::load(&config, &credentials) {
+            let public = initial.public();
+            models.apply_device_settings(&public);
+            voice.apply_settings(&public);
+        }
         let key = credentials.deepseek_api_key.take();
         let key_configured = key.is_some();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
@@ -209,7 +215,7 @@ impl Core {
             coding: crate::coding::Agent::new(credentials.coding_api_key.take()),
             config,
             models,
-            voice: Arc::new(crate::voice::VoiceRuntime::new()),
+            voice,
             avatar: Arc::new(crate::avatar::AvatarService::new()),
             memes,
             opinions,
@@ -350,8 +356,16 @@ impl Core {
             "voice_preparation":{"phase":"disabled", "mode":settings["voice_preparation_mode"], "current":null, "completed":0, "total":0, "suspended":false, "error":null},
         });
         use crate::models::Kind::*;
+        let mut errors: Vec<String> = Vec::new();
         for k in [Stt, Tts, Vad, Turn] {
-            output[k.name()] = self.models.status(k)["status"].clone();
+            let (slot_state, slot_err) = self.models.readiness_slot(k, &settings);
+            output[k.name()] = json!(slot_state);
+            if let Some(err) = slot_err
+                && !errors.contains(&err)
+                && (k != Vad && k != Turn || slot_state == "failed")
+            {
+                errors.push(err);
+            }
         }
         output["game_mode_voice_paused"] = self.models.status(Stt)["game"].clone();
         output["tts_paused"] = self.models.status(Tts)["game"].clone();
@@ -364,12 +378,24 @@ impl Core {
         } else {
             Value::Null
         };
-        output["voice_preparation"] = self.models.preparation(&settings);
+        let prep = self.models.preparation(&settings);
+        if let Some(err) = prep["error"].as_str() {
+            let owned = err.to_owned();
+            if !errors.contains(&owned) {
+                errors.push(owned);
+            }
+        }
+        output["voice_preparation"] = prep;
+        output["errors"] = json!(errors);
         output["live_ready"] = json!(
-            output["stt"] == "ready" && output["vad"] == "ready" && output["turn"] == "ready"
+            output["stt"] == "ready"
+                && matches!(output["vad"].as_str(), Some("ready" | "fallback"))
+                && output["game_mode_voice_paused"] != true
         );
         if output["live_ready"] == true {
             output["phase"] = json!("ready");
+        } else if output["voice_preparation"]["phase"] == "failed" {
+            output["phase"] = json!("degraded");
         }
         output["hardware"] = self.hardware.to_json();
         output["models_runtime"] = self.models.list();
@@ -468,6 +494,10 @@ impl Core {
         }
         let stt_device_changed = patch.contains_key("voice_stt_device");
         let tts_device_changed = patch.contains_key("voice_tts_device");
+        let prep_relevant = stt_device_changed
+            || tts_device_changed
+            || patch.contains_key("voice_tts_enabled")
+            || patch.contains_key("voice_preparation_mode");
         let (rev, settings) = self
             .store
             .call(|profile| {
@@ -496,6 +526,9 @@ impl Core {
         }
         if tts_device_changed {
             self.models.stop(crate::models::Kind::Tts, false).await;
+        }
+        if prep_relevant {
+            self.models.on_settings_changed(&settings);
         }
         self.extraction_wake.notify_one();
         self.reminder_wake.notify_one();
