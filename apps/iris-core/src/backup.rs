@@ -48,6 +48,16 @@ pub(crate) fn list(root: &Path) -> Result<Value> {
     Ok(json!(snapshots))
 }
 
+pub(crate) fn delete(root: &Path, name: &str) -> Result<Value> {
+    if !backup_name(name) {
+        return Err(Error::invalid("Invalid backup name"));
+    }
+    let file = checked(root, &format!("backups/{name}"))
+        .map_err(|_| Error::invalid("Invalid backup path"))?;
+    fs::remove_file(file).map_err(|_| Error::unavailable("Could not remove backup"))?;
+    Ok(json!({"deleted": true}))
+}
+
 pub(crate) fn create(profile: &mut Profile) -> Result<Value> {
     snapshot(profile).map_err(|_| Error::unavailable("Could not create verified profile backup"))
 }

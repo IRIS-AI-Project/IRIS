@@ -72,6 +72,15 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/status", get(status))
         .route("/readiness", get(readiness))
         .route("/settings/public", get(settings))
+        .route("/settings/voice-style", patch(patch_settings))
+        .route("/settings/voice-expression", patch(patch_settings))
+        .route("/settings/pronunciations", get(read_dictionary).put(write_dictionary))
+        .route("/settings/stt-terms", get(read_dictionary).put(write_dictionary))
+        .route("/backups/{name}", axum::routing::delete(delete_backup))
+        .route("/episodes/{id}", axum::routing::delete(delete_episode))
+        .route("/timeline/history", axum::routing::delete(clear_history))
+        .route("/memory/reset-all", post(reset_all))
+        .route("/memory/clear", post(clear_memory))
         .route("/settings/runtime", patch(patch_settings))
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
@@ -85,6 +94,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/memory", get(memories).post(autonomous_only))
         .route("/memory/retrieval/explain", get(explain))
         .route("/memory/reindex", post(reindex))
+        .route("/memory/diagnostics", get(memory_diagnostics))
         .route("/memory/{key}", patch(edit_memory).delete(delete_memory))
         .route("/memory/{key}/restore", post(restore_memory))
         .route("/memory/{key}/purge", axum::routing::delete(purge_memory))
@@ -717,6 +727,67 @@ async fn events(State(core): State<Arc<Core>>, Query(query): Query<EventQuery>) 
     Ok(Json(core.recent_events(
         checked_limit(query.limit, 100, 500)? as usize,
     )))
+}
+
+async fn memory_diagnostics(State(core): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(core.store.call(|p| {
+        let mut queue = Map::new();
+        let mut counts = p.db.prepare("SELECT status,count(*) FROM background_jobs GROUP BY status")?;
+        let mut rows = counts.query([])?;
+        while let Some(row) = rows.next()? {
+            queue.insert(row.get(0)?, json!(row.get::<_, i64>(1)?));
+        }
+        // Never expose prompts, model output or provider errors in the diagnostics payload.
+        let mut query = p.db.prepare(
+            "SELECT id,type,status,attempts,created_at,updated_at,completed_at,result_json
+             FROM background_jobs WHERE type='memory_consolidation' ORDER BY updated_at DESC LIMIT 50"
+        )?;
+        let runs = query.query_map([], |row| {
+            let raw = row.get::<_, Option<String>>(7)?.unwrap_or_default();
+            let result: Value = serde_json::from_str(&raw).unwrap_or_default();
+            let mut item = json!({"id":row.get::<_,String>(0)?,"type":row.get::<_,String>(1)?,
+                "status":row.get::<_,String>(2)?,"attempts":row.get::<_,i64>(3)?,
+                "created_at":row.get::<_,String>(4)?,"updated_at":row.get::<_,String>(5)?,
+                "completed_at":row.get::<_,Option<String>>(6)?,"result":{},"diagnostics":{}});
+            for key in ["proposed", "saved", "discarded"] {
+                if let Some(n) = result[key].as_u64() { item["result"][key] = json!(n); }
+            }
+            if matches!(result["outcome"].as_str(), Some("applied"|"partial"|"no_candidates"|"invalid_output"|"failed")) {
+                item["result"]["outcome"] = result["outcome"].clone();
+            }
+            Ok(item)
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"queue":queue,"runs":runs}))
+    }).await?))
+}
+
+async fn read_dictionary(State(c): State<Arc<Core>>, uri: axum::http::Uri) -> HttpResult {
+    let stt = uri.path().ends_with("/stt-terms");
+    Ok(Json(c.store.call(move |p| crate::dictionaries::read(&p.root, stt)
+        .map_err(|_| Error::unavailable("Cannot read dictionary"))).await?))
+}
+async fn write_dictionary(State(c): State<Arc<Core>>, uri: axum::http::Uri, Json(body): Json<Value>) -> HttpResult {
+    let stt = uri.path().ends_with("/stt-terms");
+    Ok(Json(c.store.call(move |p| crate::dictionaries::write(&p.root, stt, body)
+        .map_err(|_| Error::invalid("Cannot save dictionary"))).await?))
+}
+async fn delete_backup(State(c): State<Arc<Core>>, Path(name): Path<String>) -> HttpResult {
+    Ok(Json(c.store.call(move |p| crate::backup::delete(&p.root, &name)).await?))
+}
+async fn delete_episode(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    Ok(Json(c.maintain(crate::maintenance::Action::Episode(id)).await?))
+}
+async fn clear_history(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(c.maintain(crate::maintenance::Action::History).await?))
+}
+async fn reset_all(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(c.maintain(crate::maintenance::Action::Reset).await?))
+}
+async fn clear_memory(State(c): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    if body != json!({}) {
+        return Err(HttpError::invalid("Unsupported memory filter"));
+    }
+    Ok(Json(c.maintain(crate::maintenance::Action::Memory).await?))
 }
 
 async fn list_backups(State(core): State<Arc<Core>>) -> HttpResult {

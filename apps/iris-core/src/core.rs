@@ -471,6 +471,20 @@ impl Core {
         self.store.call(backup::create).await
     }
 
+    pub(crate) async fn maintain(&self, action: crate::maintenance::Action) -> Result<Value> {
+        let active = self.active.lock().await;
+        if active.as_ref().is_some_and(|turn| !turn.task.is_finished())
+            || self.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::conflict("Stop the active conversation first"));
+        }
+        let reset = matches!(action, crate::maintenance::Action::Reset);
+        let result = self.store.call(move |p| crate::maintenance::apply(&mut p.db, action)).await?;
+        if reset {
+            self.events.publish("companion.data_reset", "warning", "Timeline and memory were reset", result.clone());
+        }
+        Ok(result)
+    }
+
     pub async fn list_backups(&self) -> Result<Value> {
         self.store.call(|profile| backup::list(&profile.root)).await
     }

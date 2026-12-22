@@ -174,6 +174,13 @@ impl Models {
         let n = k.threads().min(self.limit);
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         meta["id"] = json!(id);
+        // Avoid compiling the full user dictionary into a regex for each short TTS segment.
+        if k == Kind::Accent && meta["pronunciations"].is_object() {
+            let text = meta["text"].as_str().unwrap_or_default().to_lowercase();
+            if let Some(entries) = meta["pronunciations"].as_object_mut() {
+                entries.retain(|name, _| text.contains(&name.to_lowercase()));
+            }
+        }
         let header = serde_json::to_vec(&meta)?;
         ensure!(header.len() <= 65536 && data.len() <= 16 << 20);
         let mut guard = tokio::select! {g=slot.child.lock()=>g,_=cancel.cancelled()=>anyhow::bail!("cancelled")};

@@ -8,6 +8,8 @@ mod coding_history;
 mod coding_sandbox;
 pub mod config;
 pub mod core;
+mod dictionaries;
+mod maintenance;
 mod document_http;
 mod documents;
 mod editor;

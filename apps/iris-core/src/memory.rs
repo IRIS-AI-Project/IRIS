@@ -95,7 +95,13 @@ fn audit(
 }
 pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Result<Value> {
     let tx = db.transaction()?;
-    let before = get(&tx, key)?;
+    let result = change_in(&tx, key, action, patch)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(crate) fn change_in(tx: &Connection, key: &str, action: &str, patch: Value) -> Result<Value> {
+    let before = get(tx, key)?;
     tx.execute(
         "DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?",
         [key],
@@ -141,7 +147,6 @@ pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Res
                 ] {
                     tx.execute(sql, [key])?;
                 }
-                tx.commit()?;
                 return Ok(json!({"memory":{"id":key,"purged":true}}));
             }
             tx.execute(
@@ -175,8 +180,7 @@ pub fn change(db: &mut Connection, key: &str, action: &str, patch: Value) -> Res
         }
         _ => return Err(Error::invalid("Invalid memory operation")),
     }
-    let result = audit(&tx, key, action, "user", Some(before))?;
-    tx.commit()?;
+    let result = audit(tx, key, action, "user", Some(before))?;
     Ok(result)
 }
 
