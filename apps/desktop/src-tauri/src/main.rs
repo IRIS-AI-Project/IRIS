@@ -1979,10 +1979,18 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Iris desktop shell");
 
-    app.run(|app, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+    app.run(|app, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
+            if code.is_none() && !app.state::<DesktopState>().is_closing() {
+                api.prevent_exit();
+                return;
+            }
             app.state::<DesktopState>().shutdown();
         }
+        RunEvent::Exit => {
+            app.state::<DesktopState>().shutdown();
+        }
+        _ => {}
     });
 }
 
