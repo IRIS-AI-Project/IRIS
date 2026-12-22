@@ -10,6 +10,17 @@
 
 # Порядок выпуска
 
+## Ветка Rust 0.10.0-rc.1
+
+В PowerShell 7.2+ из корня с Rust MSVC x64, C++ Build Tools x86/x64, Node 24, npm 11 и Python 3.12 в `.venv` запустите `./scripts/build-desktop-release.ps1 -ArtifactDirectory artifacts/native-test` с новым каталогом. Python используется для контроля сборки. Флаг `-AppOnly` пропускает NSIS. Без `-SkipDependencyInstall` выполняется npm ci. Для публикации сохраняются требования чистого дерева, аннотированного тега, согласования и проверки подписи. Текущий кандидат предназначен только для локальных испытаний.
+
+В `artifacts/iris-model-runtime` подготовьте файлы из `RUNTIME_HASHES` и подпапку `vc` из `VC_HASHES` в [скрипте поставки](../scripts/stage_native_runtime.py). Источники — Windows x64 ONNX Runtime 1.23.2 CPU, frontend onnx-asr 0.12.0, Silero VAD 6.2.1, Microsoft VC 14.44.35211.0 x64. Проверенный контейнер VC Redist имеет SHA-256 `cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b`. Важно проверить права на распространение, лицензии и подписи. DLL из System32 для staging не использовать. Сборка отклоняет несовпадающие хеши, проверяет PE и выполняет Silero на цифровой тишине.
+
+Пройдите [ручную приёмку](rc-windows.md) на чистой системе. Фиксируются входы и SHA-256 результата, побитовая идентичность повторных NSIS не гарантируется.
+
+## Архивный процесс 0.9.1
+
+
 Версия 0.9.1 опубликована 13 декабря 2026 года: в [GitHub Release](https://github.com/IRIS-AI-Project/IRIS/releases/tag/v0.9.1)
 доступны установщик для Windows x64 и контрольные суммы. Установщик не подписан
 Authenticode. Эта инструкция описывает подготовку следующего кандидата.

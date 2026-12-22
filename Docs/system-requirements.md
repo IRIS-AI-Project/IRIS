@@ -12,6 +12,13 @@
 
 # <picture><source media="(prefers-color-scheme: dark)" srcset="media/guide/nav/title-specs.dark.png"><img src="media/guide/nav/title-specs.light.png" width="802" alt="Системные требования и расчёт ресурсов"></picture>
 
+## Тестовая 0.10.0-rc.1
+
+Windows 10/11 x64, CPU и WebView2. Установка не требует отдельной среды Python, PyTorch, ChromaDB, Unity или CUDA. Для диалога нужна сеть и ключ. Для голоса зарезервируйте ещё около 2 ГиБ и запас для временных файлов, для E5 примерно 465 МиБ. [Порядок установки](rc-windows.md). Показатели ниже относятся к 0.9.1.
+
+## Опубликованная 0.9.1
+
+
 Ирис 0.9.1 работает на Windows 10 и 11 x64. В установщик входит 2D-аватар.
 Расчёты ниже сделаны для GigaAM v3 RNNT ONNX FP32, TeraTTSv2 `ru_f1` на CPU, Silero VAD, Smart Turn
 и внешней модели диалога. Локальная LLM в этот расчёт не входит. Краткая таблица — в
