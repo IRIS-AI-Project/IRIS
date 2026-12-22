@@ -34,7 +34,7 @@ def source_snapshot() -> dict:
     return {"source_tree_sha256": hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest(), "source_files": sources}
 
 
-def manifest(directory: Path, source_record: Path | None = None, avatar_profile: str = "3D") -> dict:
+def manifest(directory: Path, source_record: Path | None = None, avatar_profile: str = "2D") -> dict:
     if avatar_profile not in {"2D", "3D"}:
         raise ValueError(f"Unsupported avatar profile: {avatar_profile}")
     expected = ["Iris.exe", "core/neuroasist-core.exe"]
@@ -86,7 +86,7 @@ if __name__ == "__main__":
     parser.add_argument("--app", type=Path)
     parser.add_argument("--record-source", action="store_true")
     parser.add_argument("--source-record", type=Path)
-    parser.add_argument("--avatar-profile", choices=("2D", "3D"), default="3D")
+    parser.add_argument("--avatar-profile", choices=("2D", "3D"), default="2D")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     result = source_snapshot() if args.record_source else manifest(args.app, args.source_record, args.avatar_profile)

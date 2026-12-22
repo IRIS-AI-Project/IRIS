@@ -102,7 +102,7 @@ def create(destination: Path) -> dict:
     assets = json.loads((ROOT / "Docs/distribution-components.json").read_text(encoding="utf-8"))
     source_files = ["requirements/runtime.txt", "requirements/build.txt", "requirements/torch-cpu.txt", "requirements/constraints.txt", "package-lock.json",
                     "apps/web/package-lock.json", "apps/desktop/package-lock.json", "apps/desktop/src-tauri/Cargo.lock",
-                    "apps/avatar-unity/Packages/packages-lock.json", "apps/backend/app/model_manager/catalog.json",
+                    "apps/backend/app/model_manager/catalog.json",
                     "Docs/distribution-components.json", "third-party/ffmpeg/profile.json",
                     "third-party/ffmpeg/windows-x64-wheel.json", "third-party/ffmpeg/notices/sources.json",
                     "apps/web/src/fonts/DaysOne-Regular.ttf", "apps/web/src/fonts/Geologica-Variable.ttf",
@@ -117,7 +117,7 @@ def create(destination: Path) -> dict:
               "distribution_components": assets["components"],
               "owner_review_required": [item["id"] for item in assets["components"] if item["status"] not in {"license_recorded", "notice_required"}]}
     (destination / "inventory.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    lines = ["Iris third-party component inventory", "Distribution approval is pending owner review. See THIRD_PARTY_ASSETS.md.", "Avatar: Kado / 柾木門 (@masakikado).", ""]
+    lines = ["Iris third-party component inventory", "Distribution approval is pending owner review. See THIRD_PARTY_ASSETS.md.", "Unity 3D avatar is archived and excluded from active builds.", ""]
     for ecosystem, packages in (("Python", python), ("npm", npm), ("Rust", rust)):
         lines.append(ecosystem)
         lines.extend(f"{p['name']} {p['version']}: {p['declared_license']}" for p in packages)

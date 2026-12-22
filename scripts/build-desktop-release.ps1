@@ -3,10 +3,8 @@ param(
     [switch]$SkipDependencyInstall,
     [switch]$ReuseCore,
     [switch]$AppOnly,
-    [ValidateSet("2D", "3D")]
+    [ValidateSet("2D")]
     [string]$AvatarProfile = "2D",
-    [string]$AvatarPackage,
-    [string]$AvatarPackageSha256,
     [string]$ArtifactDirectory = "artifacts",
     [switch]$RequireCleanWorktree,
     [ValidateNotNullOrEmpty()]
@@ -35,9 +33,6 @@ $releaseBuildRoot = if ($env:NEUROASIST_RELEASE_BUILD_DIR) {
     Join-Path $root "build"
 }
 $output = Join-Path $releaseBuildRoot "core"
-$avatarResource = $null
-$avatarReceipt = $null
-$includeUnityAvatar = $AvatarProfile -eq "3D"
 $version = (Get-Content -Raw -LiteralPath (Join-Path $root "VERSION")).Trim()
 $artifactRoot = if ([IO.Path]::IsPathFullyQualified($ArtifactDirectory)) {
     $ArtifactDirectory
@@ -46,10 +41,6 @@ $artifactRoot = if ([IO.Path]::IsPathFullyQualified($ArtifactDirectory)) {
 }
 
 $artifactStem = "iris-$version"
-if ($includeUnityAvatar) {
-    $artifactRoot = Join-Path $artifactRoot "private-3d"
-    $artifactStem = "iris-$version-private-3d"
-}
 
 function Assert-LastExitCode([string]$Step) {
     if ($LASTEXITCODE -ne 0) {
@@ -106,29 +97,12 @@ if (-not (Test-Path -LiteralPath $bootstrapPython)) {
     throw "Bootstrap Python virtual environment not found at $bootstrapPython"
 }
 if ($ReleaseTag) {
-    if ($includeUnityAvatar) { throw "A public release tag requires -AvatarProfile 2D." }
     if ($ReuseCore) { throw "A tagged release build requires a fresh core." }
     & $bootstrapPython (Join-Path $root "scripts\sync_version.py") --release-tag $ReleaseTag
     Assert-LastExitCode "Checking release tag and version"
 }
 & $bootstrapPython (Join-Path $root "scripts\check_docs.py")
 Assert-LastExitCode "Validating release metadata and documentation"
-
-if (-not $includeUnityAvatar -and ($AvatarPackage -or $AvatarPackageSha256)) {
-    throw "-AvatarPackage and -AvatarPackageSha256 require -AvatarProfile 3D."
-}
-if ($includeUnityAvatar) {
-    if (-not $AvatarPackage -or -not $AvatarPackageSha256) {
-        throw "The private 3D profile requires -AvatarPackage and its independently pinned -AvatarPackageSha256."
-    }
-    $avatarResource = Join-Path $root ("build\avatar-input\" + [guid]::NewGuid().ToString("N"))
-    $avatarReceipt = "$avatarResource.json"
-    & $bootstrapPython (Join-Path $root "scripts\avatar_assets.py") install-player `
-        --archive $AvatarPackage --sha256 $AvatarPackageSha256 --output $avatarResource --receipt $avatarReceipt
-    Assert-LastExitCode "Verifying the private Unity Player package"
-    & $bootstrapPython (Join-Path $root "scripts\avatar_assets.py") check-player --player $avatarResource
-    Assert-LastExitCode "Checking the Unity Player for source assets"
-}
 
 $sourceRecord = Join-Path $root "build\release-source-$([guid]::NewGuid().ToString('N')).json"
 & $bootstrapPython (Join-Path $root "scripts\check_preinstaller_app.py") --record-source --output $sourceRecord
@@ -149,7 +123,6 @@ $legalBuildId = [guid]::NewGuid().ToString("N")
 $legalResource = Join-Path $root "build\legal-resources\$legalBuildId"
 New-Item -ItemType Directory -Force -Path $legalResource | Out-Null
 Copy-Item -LiteralPath (Join-Path $root "LICENSE"), (Join-Path $root "PRIVACY.md"), (Join-Path $root "THIRD_PARTY_ASSETS.md") -Destination $legalResource
-if ($avatarReceipt) { Copy-Item -LiteralPath $avatarReceipt -Destination (Join-Path $legalResource "avatar-component.json") }
 & $python (Join-Path $root "scripts\create_dependency_inventory.py") --output (Join-Path $legalResource "licenses")
 Assert-LastExitCode "Collecting dependency notices"
 $ffmpegReport = Join-Path $legalResource "licenses\ffmpeg\build-profile.json"
@@ -207,7 +180,6 @@ Remove-CudaLibraries $coreResource
 # User-downloaded voice assets must never become installer resources, even
 # when reusing an existing core tree. Check before Tauri invokes NSIS.
 $modelScanArguments = @("--models-only", "--staging", $coreResource, "--staging", $legalResource)
-if ($includeUnityAvatar) { $modelScanArguments += @("--staging", $avatarResource) }
 & $python (Join-Path $root "scripts\check_release_artifact.py") @modelScanArguments
 Assert-LastExitCode "Checking download-only model delivery"
 
@@ -231,13 +203,8 @@ if ([IO.Path]::IsPathFullyQualified($coreConfigPath)) {
 }
 $override = @{ bundle = @{ resources = @{} } }
 $override.bundle.resources[$coreConfigPath.Replace('\', '/')] = "core"
-if ($includeUnityAvatar) {
-    $avatarConfigPath = [IO.Path]::GetRelativePath($tauri, $avatarResource).Replace('\', '/')
-    $override.bundle.resources[$avatarConfigPath] = "avatar"
-}
 $override.bundle.resources["../../../build/legal-resources/$legalBuildId"] = "legal"
 $buildArguments = @("--config", $overridePath)
-if ($includeUnityAvatar) { $buildArguments += @("--features", "unity-avatar") }
 if ($AppOnly) {
     $buildArguments += "--no-bundle"
 } else {
@@ -267,10 +234,6 @@ if ($AppOnly) {
     }
     Copy-Item -LiteralPath (Join-Path $tauriReleaseOutput "neuroasist-desktop.exe") -Destination (Join-Path $applicationDirectory "Iris.exe")
     Copy-Item -LiteralPath $coreResource -Destination (Join-Path $applicationDirectory "core") -Recurse
-    if ($includeUnityAvatar) {
-        New-Item -ItemType Directory -Path (Join-Path $applicationDirectory "avatar") | Out-Null
-        Get-ChildItem -LiteralPath $avatarResource -Force | Where-Object { $_.Name -ne ".gitkeep" -and $_.Name -notlike "*DoNotShip*" } | Copy-Item -Destination (Join-Path $applicationDirectory "avatar") -Recurse
-    }
     Get-ChildItem -LiteralPath $legalResource -Force | Copy-Item -Destination $applicationDirectory -Recurse
     & $python (Join-Path $root "scripts\check_preinstaller_app.py") --app $applicationDirectory --source-record $sourceRecord --avatar-profile $AvatarProfile --output (Join-Path $artifactRoot "$artifactStem-app-manifest.json")
     Assert-LastExitCode "Validating the staged application"
@@ -298,7 +261,7 @@ if ($SigningCertificateThumbprint) {
 }
 
 New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
-$installerName = if ($includeUnityAvatar) { "PRIVATE-3D-$($installer.Name)" } else { $installer.Name }
+$installerName = $installer.Name
 $publishedInstaller = Join-Path $artifactRoot $installerName
 $manifest = Join-Path $artifactRoot "$artifactStem-release-manifest.json"
 if ((Test-Path -LiteralPath $publishedInstaller) -or (Test-Path -LiteralPath $manifest)) {
@@ -315,7 +278,6 @@ $releaseValidationArguments = @(
     "--avatar-profile", $AvatarProfile,
     "--output", $manifest
 )
-if ($includeUnityAvatar) { $releaseValidationArguments += @("--staging", $avatarResource) }
 & $python (Join-Path $root "scripts\check_release_artifact.py") @releaseValidationArguments
 Assert-LastExitCode "Validating release artifact contents and manifest"
 Copy-Item -LiteralPath $installer.FullName -Destination $publishedInstaller

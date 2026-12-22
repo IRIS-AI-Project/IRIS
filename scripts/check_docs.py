@@ -35,7 +35,11 @@ ROOT_MARKDOWN = (
     "assets/README.md",
     "requirements/README.md",
     "apps/desktop/README.md",
-    "apps/avatar-unity/README.md",
+    "apps/iris-tiny/README.md",
+    "apps/backend/README.md",
+    "archive/README.md",
+    "archive/unity/RESTORE.md",
+    "archive/experiments/qwen3-tts/README.md",
     "apps/web/public/brand/README.md",
     "apps/web/src/startup-snake/README.md",
     "apps/web/src/design-pack/reference.md",
@@ -68,19 +72,6 @@ def check_versions(errors: list[str]) -> str:
         _expect(errors, f"{label} Node engine", package.get("engines", {}).get("node"), "24.x")
         _expect(errors, f"{label} npm engine", package.get("engines", {}).get("npm"), "11.x")
 
-    unity = (ROOT / "apps/avatar-unity/ProjectSettings/ProjectSettings.asset").read_text(encoding="utf-8")
-    for label, pattern, expected in (
-        ("Unity companyName", r"(?m)^\s*companyName:\s*(.+?)\s*$", "NeuroAsist"),
-        ("Unity productName", r"(?m)^\s*productName:\s*(.+?)\s*$", "Iris Avatar"),
-        (
-            "Unity standalone identifier",
-            r"(?m)^\s*Standalone:\s*(com\.[A-Za-z0-9_.-]+)\s*$",
-            "com.neuroasist.avatar",
-        ),
-    ):
-        match = re.search(pattern, unity)
-        _expect(errors, label, match.group(1) if match else None, expected)
-
     config = (ROOT / "apps/backend/app/core/config.py").read_text(encoding="utf-8")
     main = (ROOT / "apps/backend/main.py").read_text(encoding="utf-8")
     if 'APP_VERSION = (ROOT_DIR / "VERSION").read_text' not in config:
@@ -92,9 +83,6 @@ def check_versions(errors: list[str]) -> str:
     _expect(errors, ".nvmrc", (ROOT / ".nvmrc").read_text().strip(), "24.18.0")
     rust_toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
     _expect(errors, "Rust toolchain channel", rust_toolchain["toolchain"]["channel"], "stable")
-    unity_editor = (ROOT / "apps/avatar-unity/ProjectSettings/ProjectVersion.txt").read_text(encoding="utf-8")
-    if "m_EditorVersion: 2022.3.62f3" not in unity_editor:
-        errors.append("Unity editor version must remain pinned to 2022.3.62f3")
 
     return version
 

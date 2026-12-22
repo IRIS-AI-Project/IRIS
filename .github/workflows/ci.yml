@@ -73,3 +73,9 @@ jobs:
         run: npm ci --prefix apps/desktop
       - name: Check desktop Rust shell
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Check Rust IPC and Core crates
+        run: |
+          cargo test --manifest-path apps/iris-ipc/Cargo.toml
+          cargo test --manifest-path apps/iris-core/Cargo.toml
+          cargo check --manifest-path apps/iris-model/Cargo.toml
+          cargo check --manifest-path apps/iris-tiny/Cargo.toml
