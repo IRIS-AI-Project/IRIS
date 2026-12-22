@@ -15,6 +15,7 @@ pub mod http;
 pub mod ipc;
 mod jobs;
 mod memory;
+pub mod models;
 mod provider;
 mod recall;
 mod reminder_http;

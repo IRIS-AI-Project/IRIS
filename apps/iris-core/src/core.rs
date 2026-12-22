@@ -114,6 +114,7 @@ impl Chat {
 
 pub struct Core {
     pub config: Config,
+    pub models: Arc<crate::models::Models>,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
@@ -173,6 +174,7 @@ enum Submission {
 
 impl Core {
     pub fn open(config: Config, mut credentials: Credentials) -> anyhow::Result<Arc<Self>> {
+        let models = crate::models::Models::new(&config.profile);
         let store = Storage::open(&config, &credentials)?;
         let key = credentials.deepseek_api_key.take();
         let key_configured = key.is_some();
@@ -191,6 +193,7 @@ impl Core {
             tavily: credentials.tavily_api_key.take(),
             coding: crate::coding::Agent::new(credentials.coding_api_key.take()),
             config,
+            models,
             store,
             documents: Default::default(),
             provider,
@@ -241,6 +244,7 @@ impl Core {
     }
     pub async fn close(&self) -> anyhow::Result<()> {
         self.shutdown.cancel();
+        self.models.close().await;
         self.submissions.close();
         let generation = Self::end_active(&mut *self.active.lock().await).await;
         self.documents.lock().unwrap().retire_all();
@@ -304,8 +308,15 @@ impl Core {
             "fast_startup_enabled":settings["fast_startup_enabled"],
             "voice_preparation":{"phase":"disabled", "mode":settings["voice_preparation_mode"], "current":null, "completed":0, "total":0, "suspended":false, "error":null},
         });
+        use crate::models::Kind::*;
+        for k in [Stt, Tts, Vad, Turn] {
+            output[k.name()] = self.models.status(k)["status"].clone();
+        }
+        output["game_mode_voice_paused"] = self.models.status(Stt)["game"].clone();
+        output["tts_paused"] = self.models.status(Tts)["game"].clone();
+        output["voice_preparation"] = self.models.preparation(&settings);
         if include_models {
-            output["models"] = json!([]);
+            output["models"] = self.models.list();
         }
         Ok(output)
     }

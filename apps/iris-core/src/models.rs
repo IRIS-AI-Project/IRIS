@@ -1,0 +1,276 @@
+//! A single in-flight frame per process. Dropping an exchange drops its child too:
+// unread bytes can never become the response to the next caller.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    sync::{Mutex as AsyncMutex, Semaphore},
+};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Stt,
+    Vad,
+    Turn,
+    Tts,
+    Accent,
+    E5,
+}
+pub const VOICE: [Kind; 5] = [Kind::Stt, Kind::Vad, Kind::Turn, Kind::Accent, Kind::Tts];
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Stt => "stt",
+            Self::Vad => "vad",
+            Self::Turn => "turn",
+            Self::Tts => "tts",
+            Self::Accent => "accent",
+            Self::E5 => "e5",
+        }
+    }
+    fn threads(self) -> usize {
+        match self {
+            Self::Vad | Self::Accent => 1,
+            Self::Turn => 2,
+            _ => 4,
+        }
+    }
+}
+#[derive(Default)]
+struct State {
+    manual: bool,
+    game: bool,
+    cancel: CancellationToken,
+}
+#[derive(Default)]
+struct Slot {
+    state: Mutex<State>,
+    child: AsyncMutex<Option<Child>>,
+}
+pub struct Models {
+    pub root: PathBuf,
+    slots: [Slot; 6],
+    budget: Semaphore,
+    limit: usize,
+    seq: AtomicU64,
+    exe: PathBuf,
+}
+impl Models {
+    pub fn new(profile: &std::path::Path) -> Arc<Self> {
+        let root = std::env::var_os("IRIS_MODEL_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                let v: Value = serde_json::from_slice(
+                    &std::fs::read(profile.join("models-location.json")).ok()?,
+                )
+                .ok()?;
+                Some(PathBuf::from(v["directory"].as_str()?))
+            })
+            .unwrap_or_else(|| profile.join("models"));
+        let limit = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(1, 8);
+        let exe = std::env::var_os("IRIS_MODEL_WORKER")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .unwrap_or_default()
+                    .with_file_name(if cfg!(windows) {
+                        "iris-model.exe"
+                    } else {
+                        "iris-model"
+                    })
+            });
+        Arc::new(Self {
+            root,
+            exe,
+            limit,
+            budget: Semaphore::new(limit),
+            slots: Default::default(),
+            seq: AtomicU64::new(1),
+        })
+    }
+    fn spawn(&self, k: Kind, n: usize) -> Result<Child> {
+        let mut cmd = if k == Kind::Accent {
+            let mut c = Command::new(
+                std::env::var_os("IRIS_ACCENT_PYTHON").context("RUAccent Python unavailable")?,
+            );
+            c.args(["-B", "-X", "utf8", "-u"]).arg(
+                std::env::var_os("IRIS_ACCENT_SCRIPT").context("RUAccent script unavailable")?,
+            );
+            c
+        } else {
+            Command::new(&self.exe)
+        };
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        use std::process::Stdio;
+        Ok(cmd
+            .arg(k.name())
+            .arg(&self.root)
+            .arg(n.to_string())
+            .env("OMP_NUM_THREADS", n.to_string())
+            .env("RAYON_NUM_THREADS", "1")
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("TAVILY_API_KEY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?)
+    }
+    pub async fn request(&self, k: Kind, mut meta: Value, data: &[u8]) -> Result<(Value, Vec<u8>)> {
+        let slot = &self.slots[k as usize];
+        let cancel = {
+            let s = slot.state.lock().unwrap();
+            ensure!(!s.manual && !s.game, "model suspended");
+            s.cancel.clone()
+        };
+        let n = k.threads().min(self.limit);
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        meta["id"] = json!(id);
+        let header = serde_json::to_vec(&meta)?;
+        ensure!(header.len() <= 65536 && data.len() <= 16 << 20);
+        let mut guard = tokio::select! {g=slot.child.lock()=>g,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
+        let _permit = tokio::select! {p=self.budget.acquire_many(n as u32)=>p?,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
+        let mut child = match guard.take() {
+            Some(mut c) if c.id().is_some() => {
+                if c.try_wait()?.is_none() {
+                    c
+                } else {
+                    self.spawn(k, n)?
+                }
+            }
+            _ => self.spawn(k, n)?,
+        };
+        let exchange = async {
+            let input = child.stdin.as_mut().unwrap();
+            input.write_u32_le(header.len() as u32).await?;
+            input.write_u32_le(data.len() as u32).await?;
+            input.write_all(&header).await?;
+            input.write_all(data).await?;
+            input.flush().await?;
+            let out = child.stdout.as_mut().unwrap();
+            let h = out.read_u32_le().await? as usize;
+            let b = out.read_u32_le().await? as usize;
+            ensure!(h <= 65536 && b <= 32 << 20, "invalid frame");
+            let mut m = vec![0; h];
+            out.read_exact(&mut m).await?;
+            let response: Value = serde_json::from_slice(&m)?;
+            ensure!(response["id"] == id, "stale worker response");
+            let mut audio = vec![0; b];
+            out.read_exact(&mut audio).await?;
+            Ok::<_, anyhow::Error>((response, audio))
+        };
+        let timeout = if k == Kind::Turn && meta["op"] != "load" {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(60)
+        };
+        let result = tokio::select! {biased;_=cancel.cancelled()=>Err(anyhow::anyhow!("cancelled")),_=tokio::time::sleep(timeout)=>Err(anyhow::anyhow!("model timeout")),r=exchange=>r};
+        if result.is_err() || cancel.is_cancelled() {
+            let _ = child.kill().await;
+            ensure!(!cancel.is_cancelled(), "cancelled");
+            return result;
+        }
+        *guard = Some(child);
+        let (response, audio) = result?;
+        if let Some(err) = response["error"].as_str() {
+            anyhow::bail!("{err}")
+        }
+        Ok((response, audio))
+    }
+    pub async fn stop(&self, k: Kind, manual: bool) {
+        let slot = &self.slots[k as usize];
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.manual |= manual;
+            s.cancel.cancel();
+        }
+        let mut guard = slot.child.lock().await;
+        if let Some(mut c) = guard.take() {
+            let _ = c.kill().await;
+        }
+        slot.state.lock().unwrap().cancel = CancellationToken::new();
+    }
+    pub fn restore(&self, k: Kind) {
+        self.slots[k as usize].state.lock().unwrap().manual = false;
+    }
+    pub async fn game(&self, profile: Option<&str>) {
+        for k in VOICE.into_iter().chain([Kind::E5]) {
+            let paused = match profile {
+                None => false,
+                Some("tts") => matches!(k, Kind::Tts | Kind::Accent),
+                Some("voice") => k != Kind::E5,
+                _ => true,
+            };
+            self.slots[k as usize].state.lock().unwrap().game = paused;
+            if paused {
+                self.stop(k, false).await
+            }
+        }
+    }
+    pub async fn close(&self) {
+        self.budget.close();
+        for k in VOICE.into_iter().chain([Kind::E5]) {
+            self.stop(k, true).await
+        }
+    }
+    pub fn status(&self, k: Kind) -> Value {
+        let slot = &self.slots[k as usize];
+        let s = slot.state.lock().unwrap();
+        let status = if s.manual || s.game {
+            "suspended"
+        } else if let Ok(mut g) = slot.child.try_lock() {
+            if g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) {
+                "ready"
+            } else {
+                "unloaded"
+            }
+        } else {
+            "busy"
+        };
+        json!({"id":k.name(),"status":status,"game":s.game,"manual":s.manual})
+    }
+    pub fn wanted(&self, k: Kind, settings: &Value) -> bool {
+        !matches!(k, Kind::Tts | Kind::Accent) || settings["voice_tts_enabled"] == true
+    }
+    pub fn preparation(&self, settings: &Value) -> Value {
+        let states: Vec<_> = VOICE
+            .into_iter()
+            .filter(|&k| self.wanted(k, settings))
+            .map(|k| self.status(k))
+            .collect();
+        let done = states.iter().filter(|v| v["status"] == "ready").count();
+        let suspended = states.iter().any(|v| v["status"] == "suspended");
+        let phase = if suspended {
+            "unloaded"
+        } else if done == states.len() {
+            "ready"
+        } else if states.iter().any(|v| v["status"] == "busy") {
+            "loading"
+        } else {
+            "unloaded"
+        };
+        json!({"phase":phase,"mode":settings["voice_preparation_mode"],"current":null,"completed":done,"total":states.len(),"suspended":suspended,"error":null})
+    }
+    pub fn list(&self) -> Value {
+        Value::Array(
+            VOICE
+                .into_iter()
+                .chain([Kind::E5])
+                .map(|k| self.status(k))
+                .collect(),
+        )
+    }
+}

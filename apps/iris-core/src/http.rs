@@ -102,6 +102,9 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/events", get(events))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/models", get(models))
+        .route("/voice/unload", post(unload_voice))
+        .route("/voice/preparation/{action}", post(prepare_voice))
+        .route("/internal/game-mode", axum::routing::put(game_mode))
         .route("/internal/shutdown", post(shutdown))
         .fallback(unsupported)
         .layer(middleware::from_fn_with_state(core.clone(), rest_auth));
@@ -186,9 +189,49 @@ async fn readiness(State(core): State<Arc<Core>>, Query(query): Query<Readiness>
 }
 
 async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
-    Json(json!({"models":[],"directory":core.config.profile.join("models")}))
+    Json(json!({"models":core.models.list(),"directory":core.models.root}))
 }
 
+async fn unload_voice(State(core): State<Arc<Core>>) -> HttpResult {
+    for k in crate::models::VOICE {
+        core.models.stop(k, true).await;
+    }
+    Ok(Json(core.models.preparation(&core.settings().await?)))
+}
+async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    let profile = match body.get("profile") {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) if matches!(s.as_str(), "voice" | "all" | "tts") => Some(s.as_str()),
+        _ => return Err(HttpError::invalid("Invalid profile")),
+    };
+    core.models.game(profile).await;
+    Ok(Json(
+        json!({"profile":profile,"applied":profile,"transitioning":false}),
+    ))
+}
+async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>) -> HttpResult {
+    let settings = core.settings().await?;
+    for k in crate::models::VOICE {
+        match action.as_str() {
+            "stop" => core.models.stop(k, false).await,
+            "interface" | "dialog" | "start" => {
+                if action == "start" {
+                    core.models.restore(k);
+                }
+                if core.models.wanted(k, &settings)
+                    && (action == "start" || action == settings["voice_preparation_mode"])
+                {
+                    core.models
+                        .request(k, json!({"op":"load"}), &[])
+                        .await
+                        .map_err(|_| HttpError::unavailable("Voice model unavailable"))?;
+                }
+            }
+            _ => return Err(HttpError::invalid("Unknown voice action")),
+        }
+    }
+    Ok(Json(core.models.preparation(&settings)))
+}
 async fn settings(State(core): State<Arc<Core>>) -> HttpResult {
     Ok(Json(core.settings().await?))
 }
