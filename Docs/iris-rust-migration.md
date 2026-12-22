@@ -418,26 +418,28 @@ Rust пока не проходили приёмку.
 
 Прогон: `.venv/Scripts/python.exe -B scripts/check_iris_stage4.py` (изолированный временный профиль, локальный заглушечный HTTP-сервер, локальные веса `D:/irisss/Iris-models`, без живого микрофона, динамиков и платных API).
 
-Все 19 автоматических проверок пройдены: `fresh_profile_no_python`, `status_ok`, `native_audio_flag`, `settings_patch`, `avatar_overlay_put`, `avatar_status`, `ui_state_roundtrip`, `voice_devices_native`, `text_chat_stub`, `timeline_messages`, `ipc_hello_and_allowlist`, `voice_models_loaded`, `manual_unload_zero_children`, `standalone_tiny_alive`, `ui_webview2_started`, `close_to_tray_sent`, `webview2_released_in_tray`, `webview2_3_reopen_close_cycles = 3`, `zero_leaked_webview2_after_exit`.
+Все 22 автоматические проверки пройдены: `fresh_profile_no_python`, `status_ok`, `native_audio_flag`, `settings_patch`, `avatar_overlay_put`, `avatar_status`, `ui_state_roundtrip`, `voice_devices_native`, `text_chat_stub`, `timeline_messages`, `ipc_hello_and_allowlist`, `voice_models_loaded`, `manual_unload_zero_children`, `standalone_tiny_alive`, `preview_embedded_frontend`, `ui_webview2_started`, `desktop_spawned_iris_core`, `close_to_tray_sent`, `webview2_released_in_tray`, `core_alive_in_tray`, `webview2_3_reopen_close_cycles = 3`, `zero_leaked_webview2_after_exit`.
 
 | № | Состояние | Процессов | Private Bytes (МиБ) | Private WS (МиБ) | CPU (%, 1 ядро) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 1 | Только текстовое ядро (`iris-core.exe`) | 1 | 4,57 | 3,82 | 0,00 |
-| 2 | Iris с открытым интерфейсом (UI + ядро + WebView2) | 9 | 172,19 | 78,30 | 0,94 |
-| 3 | Iris в трее (WebView2 освобождён) | 3 | 11,40 | 8,79 | 0,00 |
-| 4 | Iris в трее с Bloom (`IrisTiny --avatar-host`) | 4 | 13,78 | 10,50 | 0,00 |
-| 5 | Автономный `IrisTiny.exe` | 1 | 2,32 | 1,68 | 0,00 |
-| 6 | Голосовой режим с загруженными моделями (без UI) | 7 | 979,41 | 950,61 | 0,00 |
-| 7 | Голосовые модели при закрытом UI (headless ядро) | 7 | 979,41 | 950,61 | 0,00 |
-| 8 | После ручной выгрузки моделей (`POST /voice/unload`) | 1 | 4,68 | 3,88 | 0,00 |
-| 9 | После 3 циклов открытия и закрытия UI | 3 | 11,75 | 9,16 | 0,00 |
+| 1 | Только текстовое ядро (`iris-core.exe`) | 1 | 4,52 | 3,78 | 0,00 |
+| 2 | Iris с открытым интерфейсом (реальный React UI + ядро + WebView2) | 10 | 446,37 | 173,50 | 0,62 |
+| 3 | Iris в трее (WebView2 освобождён) | 3 | 14,09 | 10,64 | 0,00 |
+| 4 | Iris в трее с Bloom (`IrisTiny --avatar-host`) | 4 | 16,46 | 12,36 | 0,00 |
+| 5 | Автономный `IrisTiny.exe` | 1 | 2,31 | 1,68 | 0,00 |
+| 6 | Голосовой режим с загруженными моделями (без UI) | 7 | 976,01 | 947,78 | 0,00 |
+| 7 | Голосовые модели при закрытом UI (headless ядро) | 7 | 976,01 | 947,78 | 0,00 |
+| 8 | После ручной выгрузки моделей (`POST /voice/unload`) | 1 | 4,75 | 3,91 | 0,00 |
+| 9 | После 3 циклов открытия и закрытия UI | 3 | 15,41 | 11,63 | 0,00 |
 
-Примечание к строке 7: измерение снято для процесса `iris-core.exe` с воркерами без UI; вместе с оболочкой `Iris.exe` в трее ориентировочная сумма выше примерно на 7 МиБ Private Bytes (разница между строками 3 и 1).
+Примечание к строке 7: измерение снято для процесса `iris-core.exe` с воркерами без UI; вместе с оболочкой `Iris.exe` в трее ориентировочная сумма выше примерно на 10 МиБ Private Bytes (разница между строками 3 и 1).
 
 ### Запускаемая preview-сборка
 
 Локальная сборка без обязательного Python и без установки поверх пользовательской Iris:
 `D:/NeroPizda/NeuroAsist-rust-migration/artifacts/iris-stage4-preview/run-preview.ps1` (включает `Iris.exe`, `iris-core.exe`, `iris-model.exe`, `IrisTiny.exe`, `onnxruntime.dll`, `onnxruntime_providers_shared.dll`, `gigaam_v3.onnx`, `silero-vad/` и изолированный `preview-profile`).
+
+Важно для сборки preview `Iris.exe`: собирать через `tauri build --no-bundle` либо `cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol` (после `npm --prefix apps/web run build`), иначе Tauri использует `build.devUrl` (`http://127.0.0.1:1420`) вместо встроенного `apps/web/dist`.
 
 ### Оставшиеся расхождения и что проверить вручную
 
