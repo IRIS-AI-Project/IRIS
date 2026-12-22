@@ -6,16 +6,16 @@
 //! - Strict idempotency: once Core returns `Ack { accepted: true }`, a mid-flight
 //!   disconnect MUST NOT trigger duplicate standalone DeepSeek execution.
 
-use iris_ipc::{
-    IpcMessage, IpcRequest, IrisBloomState, PROTOCOL_VERSION, read_frame, write_frame,
-};
+use iris_ipc::{IpcMessage, IpcRequest, IrisBloomState, PROTOCOL_VERSION, read_frame, write_frame};
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 #[derive(Debug, Clone)]
 pub enum QuickOutcome {
@@ -215,12 +215,17 @@ fn run_loop(
         let r_stop = reader_stop.clone();
         let r_state = latest_state.clone();
         let r_pending = pending.clone();
-        let r_conn = connected.clone();
-
-        let reader_thread = thread::Builder::new()
+        let reader_thread = match thread::Builder::new()
             .name("iris-tiny-ipc-rx".into())
-            .spawn(move || read_loop(&mut reader, r_state, r_pending, r_stop, r_conn))
-            .ok();
+            .spawn(move || read_loop(&mut reader, r_state, r_pending, r_stop))
+        {
+            Ok(thread) => thread,
+            Err(_) => {
+                connected.store(false, Ordering::Release);
+                thread::sleep(backoff);
+                continue;
+            }
+        };
 
         while !stop.load(Ordering::Acquire) && !reader_stop.load(Ordering::Acquire) {
             match rx.recv_timeout(Duration::from_millis(120)) {
@@ -239,7 +244,8 @@ fn run_loop(
                     pending
                         .lock()
                         .unwrap()
-                        .insert(request_id.clone(), (false, reply));
+                        // Delivery is uncertain until the server explicitly rejects it.
+                        .insert(request_id.clone(), (true, reply));
                     if write_frame(
                         &mut pipe,
                         &IpcRequest::QuickAction {
@@ -263,7 +269,7 @@ fn run_loop(
                     pending
                         .lock()
                         .unwrap()
-                        .insert(request_id.clone(), (false, reply));
+                        .insert(request_id.clone(), (true, reply));
                     if write_frame(
                         &mut pipe,
                         &IpcRequest::QuickAsk {
@@ -298,8 +304,22 @@ fn run_loop(
             }
         }
         drop(pipe);
-        if let Some(t) = reader_thread {
-            let _ = t.join();
+        {
+            let t = reader_thread;
+            // Closing the writer does not interrupt a read on its duplicate.
+            // Cancellation can race with the next ReadFile call.
+            for _ in 0..100 {
+                if t.is_finished() {
+                    break;
+                }
+                unsafe {
+                    CancelSynchronousIo(t.as_raw_handle() as _);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            if t.is_finished() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -309,13 +329,15 @@ fn read_loop(
     latest_state: Arc<Mutex<Option<IrisBloomState>>>,
     pending: Arc<Mutex<HashMap<String, (bool, Sender<QuickOutcome>)>>>,
     stop: Arc<AtomicBool>,
-    connected: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
         let msg: IpcMessage = match read_frame(reader) {
             Ok(m) => m,
             Err(_) => break,
         };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match msg {
             IpcMessage::StateEvent {
                 phase,
@@ -326,14 +348,16 @@ fn read_loop(
                 generation,
             } => {
                 if let Ok(mut g) = latest_state.lock() {
-                    *g = Some(IrisBloomState {
-                        phase,
-                        iris_speaking,
-                        voice_active,
-                        muted,
-                        speech_energy,
-                        generation,
-                    });
+                    if !stop.load(Ordering::Acquire) {
+                        *g = Some(IrisBloomState {
+                            phase,
+                            iris_speaking,
+                            voice_active,
+                            muted,
+                            speech_energy,
+                            generation,
+                        });
+                    }
                 }
             }
             IpcMessage::Ack {
@@ -372,5 +396,4 @@ fn read_loop(
         }
     }
     stop.store(true, Ordering::Release);
-    connected.store(false, Ordering::Release);
 }

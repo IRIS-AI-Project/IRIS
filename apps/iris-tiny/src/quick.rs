@@ -161,7 +161,7 @@ impl Quick {
         match outcome {
             QuickOutcome::Result(res) => res,
             QuickOutcome::DisconnectedAfterAccept => Err(
-                "Связь с ядром Iris прервалась после принятия действия. Повторите запрос вручную."
+                "Связь с ядром Iris прервалась. Действие могло быть принято. Повторите запрос вручную при необходимости."
                     .into(),
             ),
             QuickOutcome::Unavailable => standalone(),
