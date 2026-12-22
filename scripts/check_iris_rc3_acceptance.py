@@ -152,6 +152,21 @@ def child_model_pids(core_pid: int) -> list[int]:
     return [p["pid"] for p in procs if p["ppid"] == core_pid]
 
 
+def wait_voice_ready(client, timeout: float = 60.0) -> dict:
+    deadline = time.time() + timeout
+    last = {}
+    while time.time() < deadline:
+        rd = client.get("/readiness").json()
+        last = rd
+        phase = (rd.get("voice_preparation") or {}).get("phase")
+        if rd.get("live_ready") is True and phase == "ready":
+            return rd
+        if phase == "failed":
+            raise AssertionError(f"voice preparation failed: {rd}")
+        time.sleep(0.25)
+    raise AssertionError(f"timed out waiting for voice readiness: {last}")
+
+
 def check_load_unload_and_crash(core_exe: Path, mock_port: int, models_dir: Path) -> dict:
     print("[1/6] Load/unload + Game Mode cycles (5x) & worker crash recovery...")
     with tempfile.TemporaryDirectory(prefix="iris-rc3-cycles-") as tmp:
@@ -163,7 +178,7 @@ def check_load_unload_and_crash(core_exe: Path, mock_port: int, models_dir: Path
             for cycle in range(5):
                 r = client.post("/voice/preparation/start")
                 assert r.status_code == 200, f"cycle {cycle} prepare failed: {r.text}"
-                rd = client.get("/readiness").json()
+                rd = wait_voice_ready(client)
                 assert rd["live_ready"] is True, f"cycle {cycle} not live_ready: {rd}"
                 assert rd.get("hardware") is not None, "missing hardware info in /readiness"
                 assert len(child_model_pids(proc.pid)) >= 1, "expected iris-model.exe children"
@@ -181,13 +196,14 @@ def check_load_unload_and_crash(core_exe: Path, mock_port: int, models_dir: Path
 
             # Crash recovery: warm -> kill all iris-model.exe children -> warm again
             assert client.post("/voice/preparation/start").status_code == 200
+            wait_voice_ready(client)
             killed = child_model_pids(proc.pid)
             assert killed, "expected model workers before crash test"
             for pid in killed:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, timeout=5)
             time.sleep(0.4)
             assert client.post("/voice/preparation/start").status_code == 200
-            assert client.get("/readiness").json()["live_ready"] is True
+            assert wait_voice_ready(client)["live_ready"] is True
             assert client.post("/voice/unload").status_code == 200
             time.sleep(1.5)
             assert len(child_model_pids(proc.pid)) == 0
