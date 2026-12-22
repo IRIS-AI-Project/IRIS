@@ -162,6 +162,7 @@ struct App {
     bloom: crate::bloom::Bloom,
     ipc: crate::ipc_client::IpcClient,
     hosted_by_iris: bool,
+    desktop_visible: bool,
     frames: crate::bloom::clock::FrameClock,
     palette: palette::Palette,
     prompt: Option<prompt::Prompt>,
@@ -198,6 +199,7 @@ impl App {
             ),
             ipc: crate::ipc_client::IpcClient::start(),
             hosted_by_iris,
+            desktop_visible: hosted_by_iris || config.settings.bloom_desktop,
             frames: crate::bloom::clock::FrameClock::new()?,
             panel,
             palette: palette::Palette::new()?,
@@ -230,7 +232,7 @@ impl App {
             }
         }
         app.bloom.desktop(
-            app.config.settings.bloom_desktop,
+            app.desktop_visible,
             app.config.settings.avatar_position,
         )?;
         app.bloom_tick()?;
@@ -498,7 +500,7 @@ impl App {
         match command {
             SUMMON => self.summon()?,
             BLOOM_TEST_PANEL => {
-                if self.config.settings.bloom_desktop {
+                if self.desktop_visible {
                     crate::bloom::test_panel::show(self.hwnd)?;
                 } else {
                     win::report(self.hwnd, "Сначала включи «Bloom на рабочем столе».");
@@ -516,9 +518,10 @@ impl App {
             }
             panel::OPEN_IRIS => self.open_iris()?,
             BLOOM_DESKTOP => {
-                let show = !self.config.settings.bloom_desktop;
+                let show = !self.desktop_visible;
                 self.bloom
                     .desktop(show, self.config.settings.avatar_position)?;
+                self.desktop_visible = show;
                 self.config.settings.bloom_desktop = show;
                 self.bloom_tick()?;
                 self.config.save()?;
@@ -628,7 +631,7 @@ impl App {
             entry(
                 BLOOM_DESKTOP,
                 "Bloom на рабочем столе",
-                self.config.settings.bloom_desktop,
+                self.desktop_visible,
             );
             entry(
                 BLOOM_VOICE,
@@ -789,10 +792,10 @@ impl App {
             panel::COMMAND => self.command(msg.wParam as u32),
             EXIT => self.command(QUIT),
             ATTACH_AVATAR => {
-                let _ = self
-                    .bloom
-                    .desktop(true, self.config.settings.avatar_position);
-                self.bloom_tick()
+                self.bloom.desktop(true, self.config.settings.avatar_position).and_then(|_| {
+                    self.desktop_visible = true;
+                    self.bloom_tick()
+                })
             }
             DETACH_AVATAR => {
                 if self.hosted_by_iris {
