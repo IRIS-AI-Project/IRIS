@@ -39,21 +39,25 @@ const CHAT_ERROR_AUTO_DISMISS_MS = 8_000;
 
 function voiceReadinessProgress(readiness: ReadinessResponse | null): number {
   if (!readiness) return 0.08;
-  if (readiness.live_ready && readiness.stt === "ready" && readiness.tts === "ready"
-    && (readiness.vad === "ready" || readiness.vad === "fallback")) return 0.72;
-  const readyParts = [
+  if (voiceModelsReady(readiness)) return 0.72;
+  const prep = readiness.voice_preparation;
+  if (prep && prep.total > 0) {
+    return Math.min(0.7, 0.08 + (prep.completed / prep.total) * 0.62);
+  }
+  const ttsRequired = readiness.tts !== "disabled" && !readiness.tts_paused;
+  const parts = [
     readiness.text_chat === "ready",
     readiness.stt === "ready",
-    readiness.tts === "ready",
     readiness.vad === "ready" || readiness.vad === "fallback",
-  ].filter(Boolean).length;
-  return 0.08 + readyParts * 0.14;
+    ...(ttsRequired ? [readiness.tts === "ready"] : []),
+  ];
+  const readyParts = parts.filter(Boolean).length;
+  return 0.08 + (readyParts / Math.max(parts.length, 1)) * 0.62;
 }
 
 function voiceModelsReady(readiness: ReadinessResponse | null): boolean {
   return Boolean(readiness?.live_ready
     && readiness.stt === "ready"
-    && (readiness.tts === "ready" || readiness.tts_paused)
     && (readiness.vad === "ready" || readiness.vad === "fallback"));
 }
 
@@ -1615,48 +1619,73 @@ export function ChatPage({
     try {
       let nextReadiness = voiceModelsReady(readiness) ? readiness : await getReadiness(false).catch(() => readiness);
       if (captureWasPaused() || nextReadiness?.game_mode_voice_paused) return;
-      if (nextReadiness?.voice_preparation?.phase === "unloaded") {
+      let triggeredStart = false;
+      const initialPhase = nextReadiness?.voice_preparation?.phase;
+      if (initialPhase === "unloaded") {
+        triggeredStart = true;
         await restoreVoiceModels();
-        nextReadiness = await getReadiness(false);
-      } else if (nextReadiness?.voice_preparation && ["waiting", "paused", "failed"].includes(nextReadiness.voice_preparation.phase)) {
+        nextReadiness = await getReadiness(false).catch(() => nextReadiness);
+      } else if (initialPhase && ["waiting", "paused", "failed"].includes(initialPhase)) {
+        triggeredStart = true;
         await controlVoicePreparation("start");
-        nextReadiness = await getReadiness(false);
+        nextReadiness = await getReadiness(false).catch(() => nextReadiness);
       }
-      const readinessDeadline = Date.now() + 90_000;
+      const readinessDeadline = Date.now() + 60_000;
+      let settledNotReadyTicks = 0;
       while (!voiceModelsReady(nextReadiness)) {
-        if (captureWasPaused() || nextReadiness?.game_mode_voice_paused) return;
-        if (nextReadiness?.voice_preparation?.phase === "unloaded") {
-          await restoreVoiceModels();
-          nextReadiness = await getReadiness(false);
-          continue;
+        const phase = nextReadiness?.voice_preparation?.phase;
+        if (captureWasPaused() || nextReadiness?.game_mode_voice_paused || phase === "suspended") {
+          notify.dismiss(startupNotificationId);
+          return;
         }
-        if (nextReadiness?.voice_preparation?.phase === "unloading") {
+        if (phase === "paused") {
+          notify.dismiss(startupNotificationId);
+          return;
+        }
+        if (phase === "unloading") {
           throw new Error("Выгрузка голосовых моделей ещё не завершена.");
         }
-        if (nextReadiness?.voice_preparation?.phase === "paused") {
-          throw new Error("Загрузка голосовых моделей приостановлена.");
-        }
-        const preparing = ["loading", "stopping"].includes(nextReadiness?.voice_preparation?.phase ?? "");
-        const voiceUnavailable = nextReadiness?.voice_preparation?.phase === "failed"
-          || nextReadiness?.stt === "failed"
-          || nextReadiness?.stt === "disabled"
-          || (!nextReadiness?.tts_paused && (nextReadiness?.tts === "failed" || nextReadiness?.tts === "disabled"))
-          || nextReadiness?.vad === "failed";
-        if (voiceUnavailable && !preparing) {
+        const preparing = phase === "loading" || phase === "stopping";
+        const sttUnavailable = nextReadiness?.stt === "failed" || nextReadiness?.stt === "disabled";
+        const prepFailed = phase === "failed" && !voiceModelsReady(nextReadiness);
+        if ((sttUnavailable || prepFailed) && !preparing) {
           throw new Error(nextReadiness?.voice_preparation?.error
             ?? nextReadiness?.errors[0]
-            ?? "Голосовые сервисы не запустились");
+            ?? "Не удалось загрузить распознавание речи (GigaAM).");
+        }
+        if (!preparing) {
+          if (!triggeredStart && (phase === "unloaded" || phase === "waiting")) {
+            triggeredStart = true;
+            if (phase === "unloaded") {
+              await restoreVoiceModels();
+            } else {
+              await controlVoicePreparation("start");
+            }
+            nextReadiness = await getReadiness(false).catch(() => nextReadiness);
+            continue;
+          }
+          settledNotReadyTicks += 1;
+          if (settledNotReadyTicks >= 2) {
+            throw new Error(nextReadiness?.voice_preparation?.error
+              ?? nextReadiness?.errors[0]
+              ?? "Голосовые сервисы не перешли в состояние готовности. Попробуйте ещё раз.");
+          }
+        } else {
+          settledNotReadyTicks = 0;
         }
         if (Date.now() >= readinessDeadline) {
           throw new Error("Голосовые сервисы загружаются слишком долго. Попробуйте ещё раз.");
         }
-        const progress = voiceReadinessProgress(nextReadiness);
-        notify.info(
-          "Подготавливаю микрофон",
-          `Загружаю голосовые сервисы · ${Math.round(progress * 100)}%`,
-          { id: startupNotificationId, duration: "persistent", progress },
-        );
-        await new Promise((resolve) => window.setTimeout(resolve, 650));
+        const hasPrepNotification = Boolean(nextReadiness?.voice_preparation && phase !== "disabled");
+        if (!hasPrepNotification) {
+          const progress = voiceReadinessProgress(nextReadiness);
+          notify.info(
+            "Подготавливаю микрофон",
+            `Загружаю голосовые сервисы · ${Math.round(progress * 100)}%`,
+            { id: startupNotificationId, duration: "persistent", progress },
+          );
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
         nextReadiness = await getReadiness(false).catch(() => nextReadiness);
       }
       notify.info(
@@ -1833,7 +1862,11 @@ export function ChatPage({
       notify.error(
         "Не удалось включить микрофон",
         userMsg,
-        { id: startupNotificationId, duration: "persistent" },
+        {
+          id: startupNotificationId,
+          duration: "persistent",
+          actions: [{ label: "Повторить", onClick: () => { void toggleLive(); } }],
+        },
       );
       setLiveConversation(false);
     } finally {

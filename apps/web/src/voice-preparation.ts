@@ -14,11 +14,18 @@ const STEP_LABELS: Record<NonNullable<VoicePreparation["current"]>, string> = {
 
 type VoiceAction = "start" | "stop" | "unload" | "restore";
 
+function ttsReadyOrNotRequired(readiness: ReadinessResponse | null): boolean {
+  if (!readiness) return false;
+  return readiness.tts === "ready"
+    || readiness.tts === "disabled"
+    || Boolean(readiness.tts_paused);
+}
+
 function modelsReady(readiness: ReadinessResponse | null): boolean {
   return Boolean(readiness?.live_ready
     && readiness.stt === "ready"
-    && readiness.tts === "ready"
-    && (readiness.vad === "ready" || readiness.vad === "fallback"));
+    && (readiness.vad === "ready" || readiness.vad === "fallback")
+    && ttsReadyOrNotRequired(readiness));
 }
 
 function preparationNotice(
@@ -94,15 +101,21 @@ export function useVoicePreparation(
   const restoring = useRef(false);
 
   if (preparation?.phase === "loading" && ["unloaded", "suspending", "suspended"].includes(previousPhase.current ?? "")) restoring.current = true;
-  if (["unloaded", "unloading", "suspending", "suspended"].includes(preparation?.phase ?? "")) restoring.current = false;
+  if (["unloaded", "unloading", "suspending", "suspended", "waiting", "paused", "failed", "ready"].includes(preparation?.phase ?? "")) restoring.current = false;
   if (allModelsReady) restoring.current = false;
 
+  const hasExplicitFailure = Boolean(
+    readiness && (readiness.stt === "failed" || readiness.vad === "failed" || (readiness.tts === "failed" && !readiness.tts_paused)),
+  );
+  const hasExplicitLoading = Boolean(
+    readiness && (readiness.stt === "loading" || readiness.vad === "loading" || (readiness.tts === "loading" && !readiness.tts_paused)),
+  );
   const effectivePreparation = preparation && preparation.phase === "ready"
     && !allModelsReady && !(ttsPaused && readiness?.live_ready)
+    && (hasExplicitFailure || hasExplicitLoading)
     ? {
       ...preparation,
-      phase: [readiness?.stt, readiness?.tts, readiness?.vad].some(value => value === "failed" || value === "disabled")
-        ? "failed" as const : "loading" as const,
+      phase: hasExplicitFailure ? "failed" as const : "loading" as const,
       error: preparation.error ?? (readiness?.errors.length ? readiness.errors.join("\n") : null),
     }
     : preparation;

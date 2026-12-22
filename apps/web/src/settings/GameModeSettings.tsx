@@ -30,7 +30,7 @@ function profileLabel(profile: ModelUnloadProfile, english: boolean): string {
 function voiceModelsReady(readiness: ReadinessResponse | null): boolean {
   return Boolean(readiness?.live_ready
     && readiness.stt === "ready"
-    && readiness.tts === "ready"
+    && (readiness.tts === "ready" || readiness.tts === "disabled" || readiness.tts_paused)
     && (readiness.vad === "ready" || readiness.vad === "fallback"));
 }
 

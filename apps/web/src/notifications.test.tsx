@@ -500,5 +500,66 @@ describe("Unified Notification System", () => {
       );
       expect(screen.getByText("Скопировано!")).toBeInTheDocument();
     });
+
+    it("does not rewrite ready preparation to loading when optional tts is disabled", () => {
+      const refresh = vi.fn(async () => null);
+      function VoiceStatus() {
+        const readiness: ReadinessResponse = {
+          phase: "ready",
+          text_chat: "ready",
+          stt: "ready",
+          tts: "disabled",
+          vad: "ready",
+          live_ready: true,
+          errors: [],
+          voice_preparation: {
+            phase: "ready",
+            mode: "background",
+            current: null,
+            completed: 3,
+            total: 3,
+          },
+        };
+        useVoicePreparation(readiness, true, false, 1, refresh);
+        return <NotificationHost maxVisible={2} />;
+      }
+
+      render(<VoiceStatus />);
+      expect(screen.getByText("Голосовые модели готовы.")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Остановить" })).toBeNull();
+    });
+
+    it("clears restoring label when preparation transitions from unloaded to waiting or failed", () => {
+      const refresh = vi.fn(async () => null);
+      function VoiceStatus({ phase, error }: { phase: VoicePreparation["phase"]; error?: string | null }) {
+        const readiness: ReadinessResponse = {
+          phase: phase === "failed" ? "degraded" : "text_ready",
+          text_chat: "ready",
+          stt: phase === "failed" ? "failed" : "deferred",
+          tts: "deferred",
+          vad: "deferred",
+          live_ready: false,
+          errors: error ? [error] : [],
+          voice_preparation: {
+            phase,
+            mode: "ask",
+            current: phase === "loading" ? "stt" : null,
+            completed: 0,
+            total: 3,
+            error: error ?? null,
+          },
+        };
+        useVoicePreparation(readiness, true, false, 1, refresh);
+        return <NotificationHost maxVisible={2} />;
+      }
+
+      const view = render(<VoiceStatus phase="unloaded" />);
+      view.rerender(<VoiceStatus phase="loading" />);
+      expect(screen.getByText("Восстанавливает модели")).toBeVisible();
+      view.rerender(<VoiceStatus phase="failed" error="GigaAM (STT): missing weights" />);
+      expect(screen.getByText("Не удалось подготовить голосовые модели")).toBeVisible();
+      expect(screen.getByText("GigaAM (STT): missing weights")).toBeVisible();
+      expect(screen.getByRole("button", { name: "Повторить загрузку" })).toBeVisible();
+    });
   });
 });
