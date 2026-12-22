@@ -158,6 +158,9 @@ pub fn ranked(
         return Ok(lexical.into_iter().take(8).map(|id| (id, 1.)).collect());
     }
     sync(db, model, cancel)?;
+    if cancel.is_cancelled() {
+        return Ok(vec![]);
+    }
     let vector = model.query(q)?;
     let mut stmt=db.prepare(&format!("SELECT r.id,r.vector FROM iris_recall r JOIN memory_items m ON m.id=r.id WHERE {ELIGIBLE} AND r.model=?"))?;
     let mut rows = stmt.query([model.model()])?;
@@ -194,6 +197,9 @@ pub fn related(
     model: &dyn EmbeddingProvider,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Value>> {
+    if cancel.is_cancelled() {
+        return Ok(vec![]);
+    }
     let query = model.query(q)?;
     let mut result = Vec::new();
     for (namespace, sql) in [

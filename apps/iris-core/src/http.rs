@@ -560,11 +560,11 @@ async fn explain(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> Ht
     }
     let start = std::time::Instant::now();
     Ok(Json(c.store.call(move|p|{
- let mut items=p.recall(&query,&Default::default())?;
+ let (mut items,provider,degraded)=p.recall_details(&query,&Default::default())?;
  items.truncate(limit as usize);
  let ids:Vec<_>=items.iter().map(|v|&v["id"]).collect();
  let semantic=p.enabled()&&p.settings.semantic();
- Ok(json!({"items":items,"query":query,"considered_ids":ids,"latency_ms":start.elapsed().as_secs_f64()*1000.,"backend":"sqlite","semantic_enabled":semantic,"provider":"hash-multilingual-v1","semantic_degraded_reason":null,"fallback_state":if semantic{"hybrid"}else{"fts_only"}}))
+ Ok(json!({"items":items,"query":query,"considered_ids":ids,"latency_ms":start.elapsed().as_secs_f64()*1000.,"backend":"sqlite","semantic_enabled":semantic,"provider":provider,"semantic_degraded_reason":degraded,"fallback_state":if semantic{"hybrid"}else{"fts_only"}}))
  }).await?))
 }
 async fn edit_memory(

@@ -171,6 +171,7 @@ impl Models {
         ensure!(header.len() <= 65536 && data.len() <= 16 << 20);
         let mut guard = tokio::select! {g=slot.child.lock()=>g,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
         let _permit = tokio::select! {p=self.budget.acquire_many(n as u32)=>p?,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
+        ensure!(!cancel.is_cancelled(), "cancelled");
         let mut child = match guard.take() {
             Some(mut c) if c.id().is_some() => {
                 if c.try_wait()?.is_none() {

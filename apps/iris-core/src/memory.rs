@@ -186,30 +186,43 @@ impl Profile {
         s["memory_enabled"] == true && s["memory_incognito"] == false && s["memory_mode"] != "off"
     }
     pub fn recall(&self, query: &str, cancel: &CancellationToken) -> Result<Vec<Value>> {
+        Ok(self.recall_details(query, cancel)?.0)
+    }
+    pub fn recall_details(
+        &self,
+        query: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<Value>, String, Option<&'static str>)> {
+        use crate::recall::EmbeddingProvider;
         if !self.enabled() {
-            return Ok(vec![]);
+            return Ok((vec![], recall::Hash.model().into(), None));
         }
         let tx = self.db.unchecked_transaction()?;
-        let ranked = recall::ranked(
-            &tx,
-            query,
-            self.settings.semantic(),
-            recall::provider(&self.e5),
-            cancel,
-        )
-        .or_else(|e| {
-            if self.e5.is_some() {
-                recall::ranked(&tx, query, self.settings.semantic(), &recall::Hash, cancel)
-            } else {
-                Err(e)
+        let semantic = self.settings.semantic();
+        let mut model = if semantic {
+            recall::provider(&self.e5)
+        } else {
+            &recall::Hash
+        };
+        let mut degraded = (semantic && self.e5.is_some() && model.model() == recall::Hash.model())
+            .then_some("e5_suspended");
+        let ranked = match recall::ranked(&tx, query, semantic, model, cancel) {
+            Err(e)
+                if model.model() != recall::Hash.model()
+                    && matches!(e.kind, crate::core::ErrorKind::Unavailable) =>
+            {
+                model = &recall::Hash;
+                degraded = Some("e5_unavailable");
+                recall::ranked(&tx, query, semantic, model, cancel)?
             }
-        })?;
+            result => result?,
+        };
         let mut items = Vec::new();
         for (key, _) in ranked {
             items.push(get(&tx, &key)?)
         }
         tx.commit()?;
-        Ok(items)
+        Ok((items, model.model().to_owned(), degraded))
     }
     pub fn remember(&self, turn: &Turn, candidates: &Value) -> Result<()> {
         if !self.enabled() {

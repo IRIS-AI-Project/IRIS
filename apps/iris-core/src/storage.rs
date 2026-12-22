@@ -465,7 +465,9 @@ impl Profile {
                         cancel,
                     )
                     .or_else(|e| {
-                        if self.e5.is_some() {
+                        if self.e5.is_some()
+                            && matches!(e.kind, crate::core::ErrorKind::Unavailable)
+                        {
                             crate::recall::related(
                                 &self.db,
                                 &turn.user.content,

@@ -87,7 +87,6 @@ def speech():
     refs = {item["id"]:item["transcript"] for item in manifest["fixtures"]}
     totals = np.zeros(4,dtype=int)
     py = psutil.Process()
-    started = cpu(py)
     import torch
     from apps.backend.app.conversation.turn import SmartTurnDetector
     from apps.backend.app.voice.gigaam_onnx import GigaAMOnnxSTTProvider, Pcm16Audio
@@ -163,6 +162,32 @@ def embeddings():
     w.close()
 
 
+def memory():
+    import tempfile
+    import check_iris_rust_core as base
+    with tempfile.TemporaryDirectory() as d:
+        profile = Path(d)/"profile"
+        base.initialize_profile(profile)
+        binary = repo/"apps/iris-core/target/release/iris-core.exe"
+        settings = profile / "settings.json"
+        config = json.loads(settings.read_text("utf8"))
+        config["settings"]["memory_enabled"] = True
+        settings.write_text(json.dumps(config),"utf8")
+        os.environ["IRIS_EMBEDDING"] = "e5"
+        with base.running_core("rust", profile, "http://127.0.0.1:1", binary, semantic=True) as (client, proc, *_):
+            def explain():
+                result = client.get("/memory/retrieval/explain",params={"q":"велосипед"}).raise_for_status().json()
+                print(result["provider"],result["semantic_degraded_reason"])
+                return result["provider"]
+            assert not psutil.Process(proc.pid).children()
+            assert "e5-small" in explain()
+            client.put("/internal/game-mode",json={"profile":"all"}).raise_for_status()
+            assert "hash" in explain()
+            assert not psutil.Process(proc.pid).children()
+            client.put("/internal/game-mode",json={"profile":None}).raise_for_status()
+            assert "e5-small" in explain()
+
+
 def lifecycle():
     import tempfile
     import check_iris_rust_core as base
@@ -215,6 +240,9 @@ def lifecycle():
 
 
 if __name__ == "__main__":
+    if "memory" in sys.argv:
+        memory()
+        sys.exit()
     if "lifecycle" in sys.argv:
         lifecycle()
         sys.exit()
