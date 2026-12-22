@@ -1,6 +1,6 @@
 //! A single in-flight frame per process. Dropping an exchange drops its child too:
 // unread bytes can never become the response to the next caller.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -39,7 +39,22 @@ impl Kind {
         }
     }
     fn threads(self) -> usize {
+        let count = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(4)
+                .clamp(1, 16)
+        };
         match self {
+            Self::Stt => count(
+                if std::env::var("VOICE_STT_DEVICE").as_deref() == Ok("cuda") {
+                    "VOICE_STT_ONNX_THREADS"
+                } else {
+                    "VOICE_STT_ONNX_CPU_THREADS"
+                },
+            ),
+            Self::Tts => count("VOICE_TERATTS_THREADS"),
             Self::Vad | Self::Accent => 1,
             Self::Turn => 2,
             _ => 4,
@@ -60,8 +75,10 @@ struct Slot {
 pub struct Models {
     pub root: PathBuf,
     slots: [Slot; 6],
+    pub(crate) input_lock: Arc<Semaphore>,
     budget: Semaphore,
     limit: usize,
+    transition: AsyncMutex<()>,
     seq: AtomicU64,
     exe: PathBuf,
 }
@@ -95,23 +112,23 @@ impl Models {
             root,
             exe,
             limit,
+            transition: AsyncMutex::new(()),
             budget: Semaphore::new(limit),
+            input_lock: Arc::new(Semaphore::new(1)),
             slots: Default::default(),
             seq: AtomicU64::new(1),
         })
     }
+    pub(crate) fn epoch(&self, k: Kind) -> Result<CancellationToken> {
+        let state = self.slots[k as usize].state.lock().unwrap();
+        ensure!(
+            !state.game && !state.manual && !state.cancel.is_cancelled(),
+            "model suspended"
+        );
+        Ok(state.cancel.clone())
+    }
     fn spawn(&self, k: Kind, n: usize) -> Result<Child> {
-        let mut cmd = if k == Kind::Accent {
-            let mut c = Command::new(
-                std::env::var_os("IRIS_ACCENT_PYTHON").context("RUAccent Python unavailable")?,
-            );
-            c.args(["-B", "-X", "utf8", "-u"]).arg(
-                std::env::var_os("IRIS_ACCENT_SCRIPT").context("RUAccent script unavailable")?,
-            );
-            c
-        } else {
-            Command::new(&self.exe)
-        };
+        let mut cmd = Command::new(&self.exe);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         use std::process::Stdio;
@@ -129,7 +146,18 @@ impl Models {
             .kill_on_drop(true)
             .spawn()?)
     }
-    pub async fn request(&self, k: Kind, mut meta: Value, data: &[u8]) -> Result<(Value, Vec<u8>)> {
+    pub async fn request(&self, k: Kind, meta: Value, data: &[u8]) -> Result<(Value, Vec<u8>)> {
+        ensure!(meta["stream"] != true, "use streaming API");
+        self.exchange(k, meta, data, |_| Ok(())).await
+    }
+    pub(crate) async fn exchange(
+        &self,
+        k: Kind,
+        mut meta: Value,
+        data: &[u8],
+        mut emit: impl FnMut(Vec<u8>) -> Result<()> + Send,
+    ) -> Result<(Value, Vec<u8>)> {
+        ensure!(meta.is_object());
         let slot = &self.slots[k as usize];
         let cancel = {
             let s = slot.state.lock().unwrap();
@@ -161,16 +189,23 @@ impl Models {
             input.write_all(data).await?;
             input.flush().await?;
             let out = child.stdout.as_mut().unwrap();
-            let h = out.read_u32_le().await? as usize;
-            let b = out.read_u32_le().await? as usize;
-            ensure!(h <= 65536 && b <= 32 << 20, "invalid frame");
-            let mut m = vec![0; h];
-            out.read_exact(&mut m).await?;
-            let response: Value = serde_json::from_slice(&m)?;
-            ensure!(response["id"] == id, "stale worker response");
-            let mut audio = vec![0; b];
-            out.read_exact(&mut audio).await?;
-            Ok::<_, anyhow::Error>((response, audio))
+            loop {
+                let h = out.read_u32_le().await? as usize;
+                let b = out.read_u32_le().await? as usize;
+                ensure!(h <= 65536 && b <= 32 << 20, "invalid frame");
+                let mut m = vec![0; h];
+                out.read_exact(&mut m).await?;
+                let response: Value = serde_json::from_slice(&m)?;
+                ensure!(response["id"] == id, "stale worker response");
+                let mut audio = vec![0; b];
+                out.read_exact(&mut audio).await?;
+                ensure!(!cancel.is_cancelled(), "cancelled");
+                if response["more"] != true {
+                    break Ok::<_, anyhow::Error>((response, audio));
+                }
+                ensure!(k == Kind::Tts && meta["stream"] == true);
+                emit(audio)?;
+            }
         };
         let timeout = if k == Kind::Turn && meta["op"] != "load" {
             Duration::from_millis(500)
@@ -207,6 +242,7 @@ impl Models {
         self.slots[k as usize].state.lock().unwrap().manual = false;
     }
     pub async fn game(&self, profile: Option<&str>) {
+        let _transition = self.transition.lock().await;
         for k in VOICE.into_iter().chain([Kind::E5]) {
             let paused = match profile {
                 None => false,
@@ -242,8 +278,28 @@ impl Models {
         };
         json!({"id":k.name(),"status":status,"game":s.game,"manual":s.manual})
     }
+    pub async fn warm(&self, k: Kind) -> Result<()> {
+        if self.status(k)["status"] == "ready" {
+            return Ok(());
+        }
+        self.request(k, json!({"op":"load"}), &[]).await?;
+        let (meta, n) = match k {
+            Kind::Stt => (json!({}), 16000),
+            Kind::Vad => return Ok(()), // a warm-up frame would advance the live recurrent state
+            Kind::Turn => (json!({}), 0),
+            Kind::Accent => (json!({"text":"Привет."}), 0),
+            Kind::Tts => (json!({"model_text":"<ru>Прив+ет.</ru>"}), 0),
+            Kind::E5 => (json!({"op":"query","text":"тест"}), 0),
+        };
+        self.request(k, meta, &vec![0; n]).await?;
+        Ok(())
+    }
     pub fn wanted(&self, k: Kind, settings: &Value) -> bool {
-        !matches!(k, Kind::Tts | Kind::Accent) || settings["voice_tts_enabled"] == true
+        match k {
+            Kind::Tts | Kind::Accent => settings["voice_tts_enabled"] == true,
+            Kind::Vad => std::env::var("VOICE_VAD_PROVIDER").as_deref() != Ok("energy"),
+            _ => true,
+        }
     }
     pub fn preparation(&self, settings: &Value) -> Value {
         let states: Vec<_> = VOICE

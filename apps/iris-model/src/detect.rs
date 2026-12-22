@@ -17,7 +17,11 @@ pub fn vad(c: &Config) -> Result<()> {
         for v in pcm(data)? {
             window.push(v as f32 / 32768.);
             if window.len() == 576 {
-                let y=model.run(ort::inputs!["input"=>Tensor::from_array(([1,576],window.clone()))?,"state"=>Tensor::from_array(([2,1,128],state.clone()))?,"sr"=>Tensor::from_array((Vec::<usize>::new(),vec![16000i64]))?])?;
+                let y = model.run(ort::inputs![
+                    "input" => Tensor::from_array(([1,576],window.clone()))?,
+                    "state" => Tensor::from_array(([2,1,128],state.clone()))?,
+                    "sr" => Tensor::from_array((Vec::<usize>::new(),vec![16000i64]))?
+                ])?;
                 scores.push(y["output"].try_extract_tensor::<f32>()?.1[0]);
                 state.copy_from_slice(y["stateN"].try_extract_tensor::<f32>()?.1);
                 window.copy_within(512.., 0);

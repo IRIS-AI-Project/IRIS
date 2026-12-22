@@ -41,8 +41,6 @@ class Worker:
         self.kind = kind
         start = time.perf_counter()
         args = [os.environ["IRIS_MODEL_WORKER"]]
-        if kind == "accent":
-            args = [sys.executable, "-B", "-u", str(repo / "scripts/iris_accent.py")]
         self.p = subprocess.Popen([*args, kind, str(root), "4"], stdin=-1, stdout=-1)
         self.proc = psutil.Process(self.p.pid)
         self.call(op="load")
@@ -53,10 +51,16 @@ class Worker:
         header = json.dumps(dict(meta, id=1)).encode()
         self.p.stdin.write(struct.pack("<II", len(header), len(data)) + header + data)
         self.p.stdin.flush()
-        h, b = struct.unpack("<II", self.p.stdout.read(8))
-        r = json.loads(self.p.stdout.read(h))
-        assert "error" not in r, r
-        return r, self.p.stdout.read(b)
+        blocks = []
+        while True:
+            h, b = struct.unpack("<II", self.p.stdout.read(8))
+            r = json.loads(self.p.stdout.read(h))
+            assert "error" not in r and r["id"] == 1, r
+            blocks.append(self.p.stdout.read(b))
+            if len(blocks) == 1:
+                self.first = time.perf_counter()
+            if not r.get("more"):
+                return r, b"".join(blocks)
 
     def close(self):
         used = cpu(self.proc)
@@ -67,7 +71,23 @@ class Worker:
         assert self.p.wait(timeout=10) == 0
 
 
+def errors(a,b):
+    row = list(range(len(b)+1))
+    for i, x in enumerate(a,1):
+        next_row = [i]
+        for j,y in enumerate(b,1):
+            next_row.append(min(row[j]+1,next_row[-1]+1,row[j-1]+int(x!=y)))
+        row = next_row
+    return row[-1]
+
+
 def speech():
+    import re
+    manifest = json.loads((repo/"tests/fixtures/live_audio/manifest.json").read_text("utf8"))
+    refs = {item["id"]:item["transcript"] for item in manifest["fixtures"]}
+    totals = np.zeros(4,dtype=int)
+    py = psutil.Process()
+    started = cpu(py)
     import torch
     from apps.backend.app.conversation.turn import SmartTurnDetector
     from apps.backend.app.voice.gigaam_onnx import GigaAMOnnxSTTProvider, Pcm16Audio
@@ -83,6 +103,7 @@ def speech():
             assert (f.getframerate(), f.getsampwidth(), f.getnchannels()) == (16000, 2, 1)
             samples[path.stem] = f.readframes(f.getnframes())
     samples["long"] = (samples["complete_question_ru"] + bytes(16000)) * 13
+    started = cpu(py)
     for name, data in samples.items():
         jit.reset_states()
         x = torch.from_numpy(np.frombuffer(data, "<i2").astype("float32") / 32768)
@@ -99,11 +120,17 @@ def speech():
         v = time.perf_counter()
         print(name, "vad", "%.2g" % delta, "turn", "%.2g" % abs(p-q), "match", old == new,
               "ms py/rs", round((u-t)*1000), round((v-u)*1000), (old,new) if old!=new else "")
+        if name in refs and name.endswith("_ru"):
+            normalize = lambda s: re.findall(r"[а-яёa-z0-9]+",s.lower().replace("ё","е"))
+            ref_words, words = normalize(refs[name]), normalize(new)
+            ref_chars, chars = "".join(ref_words), "".join(words)
+            totals += [errors(ref_words,words),len(ref_words),errors(ref_chars,chars),len(ref_chars)]
         if name == "long":
             giga.call(data, op="prefix")
             cached = giga.call(data)[0]
             assert cached["reused"] and cached["text"] == new
         assert (p > .5) == (q > .5) and delta < .001 and old == new
+    print("errors/words errors/chars",totals,"python combined MiB",round(py.memory_info().private/2**20,2),"cpu seconds",cpu(py)-started)
     for w in (vad, smart, giga):
         w.close()
 
@@ -136,7 +163,61 @@ def embeddings():
     w.close()
 
 
+def lifecycle():
+    import tempfile
+    import check_iris_rust_core as base
+    with tempfile.TemporaryDirectory() as d:
+        profile = Path(d)/"profile"
+        base.initialize_profile(profile)
+        binary = repo/"apps/iris-core/target/release/iris-core.exe"
+        with base.running_core("rust", profile, "http://127.0.0.1:1", binary) as (client, proc, *_):
+            core = psutil.Process(proc.pid)
+            def sample(label):
+                children = core.children()
+                print(label, "core private MiB",round(core.memory_info().private/2**20,2),
+                      "children",[(p.cmdline()[1], round(p.memory_info().private/2**20,2)) for p in children])
+                return children
+            def api(method, path, **kwargs):
+                r = client.request(method,path,timeout=120,**kwargs)
+                assert r.is_success, (path,r.status_code,r.text[:200])
+                return r.json()
+            api("GET","/readiness")
+            assert not sample("text")
+            t = cpu(core)
+            time.sleep(5)
+            print("text idle cpu seconds / 5",cpu(core)-t)
+            api("PATCH","/settings/runtime",json={"voice_tts_enabled":True})
+            for cycle in range(2):
+                start = time.perf_counter()
+                ready = api("POST","/voice/preparation/start")
+                print("cycle",cycle,ready,"ms",round((time.perf_counter()-start)*1000))
+                children = sample("loaded")
+                assert len(children)==5
+                if cycle == 0:
+                    victim = next(p for p in children if p.cmdline()[1]=="vad")
+                    victim.kill()
+                    victim.wait(5)
+                    assert api("GET","/readiness")["text_chat"]=="ready"
+                    api("POST","/voice/preparation/start")
+                    assert len(sample("restarted"))==5
+                    api("PUT","/internal/game-mode",json={"profile":"tts"})
+                    assert len(sample("tts paused"))==3
+                    api("PUT","/internal/game-mode",json={"profile":None})
+                children = core.children()
+                api("POST","/voice/unload")
+                assert not psutil.wait_procs(children,timeout=3)[1]
+                assert not sample("unloaded")
+            api("PATCH","/settings/runtime",json={"voice_tts_enabled":False})
+            api("POST","/voice/preparation/start")
+            children = sample("before shutdown")
+        assert not psutil.wait_procs(children,timeout=3)[1]
+        print("shutdown clean")
+
+
 if __name__ == "__main__":
+    if "lifecycle" in sys.argv:
+        lifecycle()
+        sys.exit()
     if "e5" in sys.argv:
         embeddings()
         sys.exit()
@@ -145,10 +226,13 @@ if __name__ == "__main__":
         speech()
     else:
         import io
+        from apps.backend.app.voice.providers import apply_wav_delivery
         from apps.backend.app.voice.teratts_provider import TeraTTSProvider
         accent, tts = Worker("accent"), Worker("tts")
         provider = TeraTTSProvider(model_path=next((root/"teratts-v2").glob("f05*")), threads=4, warmup=False)
         provider._model = provider._load_model_sync()
+        py = psutil.Process()
+        started = cpu(py)
         for i, (text, tempo) in enumerate([
             ("Я открыла замок и вошла в старинный з+амок.", 1.0),
             ("Сегодня 21 декабря. Встреча в 15:30.", 1.0),
@@ -158,8 +242,16 @@ if __name__ == "__main__":
             old, norm, scale = provider._render_sync(text, "ru_f1", "normal", tempo)
             u = time.perf_counter()
             prepared = accent.call(text=text)[0]["model_text"]
-            meta, audio = tts.call(model_text=prepared, tempo=tempo)
+            accent_done = time.perf_counter()
+            meta, audio = tts.call(model_text=prepared, tempo=tempo, stream=True)
             v = time.perf_counter()
+            first_ms = round((tts.first-u)*1000)
+            with wave.open(io.BytesIO(old)) as raw:
+                assert raw.readframes(raw.getnframes()) == audio, "raw PCM mismatch"
+            old = apply_wav_delivery(old,postprocess=True)
+            begin = time.perf_counter()
+            _,audio = tts.call(model_text=prepared,tempo=tempo,delivery=True)
+            print("delivery including accent ms",round((time.perf_counter()-begin+accent_done-u)*1000))
             (out / f"{i}-python.wav").write_bytes(old)
             with wave.open(str(out / f"{i}-rust.wav"), "wb") as f:
                 f.setparams((1,2,44100,0,"NONE",""))
@@ -168,7 +260,10 @@ if __name__ == "__main__":
                 a = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype(float)
             b = np.frombuffer(audio, "<i2").astype(float)
             n = min(len(a),len(b))
-            print(i, prepared, "samples",len(a),len(b),"corr",np.corrcoef(a[:n],b[:n])[0,1],
+            assert len(a)==len(b) and np.max(np.abs(a-b))<=3
+            print("max PCM difference",np.max(np.abs(a-b)))
+            print(i, prepared, "first ms",first_ms, "samples",len(a),len(b),"corr",np.corrcoef(a[:n],b[:n])[0,1],
                   "ms py/rs",round((u-t)*1000),round((v-u)*1000))
+        print("Python TTS process MiB",round(py.memory_info().private/2**20,2),"cpu seconds",cpu(py)-started)
         accent.close()
         tts.close()

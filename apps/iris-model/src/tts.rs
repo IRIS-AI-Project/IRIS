@@ -90,7 +90,11 @@ pub fn start(c: &Config) -> Result<()> {
     let mut encoder = open("text_encoder.onnx")?;
     let mut predictor = open("duration_predictor.onnx")?;
     let mut sampler = open(
-        if std::env::var("IRIS_TTS_DIFFUSION").as_deref() == Ok("teacher") {
+        if std::env::var("IRIS_TTS_DIFFUSION")
+            .or_else(|_| std::env::var("VOICE_TERATTS_DIFFUSION_MODEL"))
+            .as_deref()
+            == Ok("teacher")
+        {
             "sampler_teacher_8step.onnx"
         } else {
             "sampler_distilled_cfg3_8step.onnx"
@@ -137,11 +141,34 @@ pub fn start(c: &Config) -> Result<()> {
         ensure!(seconds > 0. && seconds <= 60., "invalid duration");
         let samples = (seconds * 44100.).round_ties_even() as usize;
         let n = (seconds * 44100. / 3072.).ceil() as usize;
-        let z = noise(r["seed"].as_u64().unwrap_or(1234), 144 * n);
-        let y=sampler.run(ort::inputs!["initial_latent"=>Tensor::from_array(([1,144,n],z))?,"text_emb"=>&emb[0],"style_ttl"=>ttl,"latent_mask"=>Tensor::from_array(([1,1,n],vec![1f32;n]))?,"text_mask"=>mask,"guidance"=>Tensor::from_array(([1],vec![3f32]))?])?;
+        let z = noise(
+            r["seed"]
+                .as_u64()
+                .or_else(|| std::env::var("VOICE_TERATTS_SEED").ok()?.parse().ok())
+                .unwrap_or(1234),
+            144 * n,
+        );
+        let y = sampler.run(ort::inputs![
+            "initial_latent" => Tensor::from_array(([1,144,n],z))?,
+            "text_emb" => &emb[0],
+            "style_ttl" => ttl,
+            "latent_mask" => Tensor::from_array(([1,1,n],vec![1f32;n]))?,
+            "text_mask" => mask,
+            "guidance" => Tensor::from_array(([1],vec![3f32]))?
+        ])?;
         let latent = y[0].try_extract_array::<f32>()?;
-        let mut pcm = Vec::with_capacity(samples * 2);
-        let chunk = r["chunk_frames"].as_u64().unwrap_or(16).clamp(1, 256) as usize;
+        let streaming = r["stream"] == true && r["delivery"] != true;
+        let mut pcm = Vec::new();
+        let chunk = r["chunk_frames"]
+            .as_u64()
+            .or_else(|| {
+                std::env::var("VOICE_TERATTS_CHUNK_FRAMES")
+                    .ok()?
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or(16)
+            .clamp(1, 256) as usize;
         for i in (0..n).step_by(chunk) {
             let begin = i.saturating_sub(20);
             let end = (i + chunk).min(n);
@@ -149,13 +176,20 @@ pub fn start(c: &Config) -> Result<()> {
             let decoded = vocoder.run(ort::inputs![Tensor::from_array(input)?])?;
             let data = decoded[0].try_extract_tensor::<f32>()?.1;
             let skip = (i - begin) * 3072;
-            let take = ((end - i) * 3072).min(samples - pcm.len() / 2);
+            let take = ((end - i) * 3072).min(samples.saturating_sub(i * 3072));
             for &v in data
                 .get(skip..skip + take)
                 .context("short vocoder output")?
             {
                 pcm.extend_from_slice(&((v.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
             }
+            if streaming && end < n {
+                send(&json!({"id":r["id"],"more":true,"sample_rate":44100}), &pcm)?;
+                pcm.clear();
+            }
+        }
+        if r["delivery"] == true {
+            pcm = crate::delivery::apply(&pcm, r)?;
         }
         Ok((json!({"sample_rate":44100,"duration_scale":scale(r)}), pcm))
     })

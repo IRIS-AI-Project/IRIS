@@ -56,7 +56,11 @@ impl Rnnt {
             ))?;
             for _ in 0..3 {
                 if cached.is_none() {
-                    let d=self.dec.run(ort::inputs!["x"=>Tensor::from_array(([1,1],vec![token]))?,"h.1"=>Tensor::from_array(([1,1,320],h.clone()))?,"c.1"=>Tensor::from_array(([1,1,320],cell.clone()))?])?;
+                    let d = self.dec.run(ort::inputs![
+                        "x" => Tensor::from_array(([1,1],vec![token]))?,
+                        "h.1" => Tensor::from_array(([1,1,320],h.clone()))?,
+                        "c.1" => Tensor::from_array(([1,1,320],cell.clone()))?
+                    ])?;
                     h.copy_from_slice(d["h"].try_extract_tensor::<f32>()?.1);
                     cell.copy_from_slice(d["c"].try_extract_tensor::<f32>()?.1);
                     cached = Some(Tensor::from_array((
@@ -118,8 +122,11 @@ fn merge(words: &mut Vec<String>, text: &str) {
 }
 pub fn start(c: &Config) -> Result<()> {
     let cuda = matches!(
-        std::env::var("IRIS_STT_DEVICE").as_deref(),
-        Ok("cuda" | "auto")
+        std::env::var("IRIS_STT_DEVICE")
+            .or_else(|_| std::env::var("VOICE_STT_DEVICE"))
+            .as_deref()
+            .unwrap_or("auto"),
+        "cuda" | "auto"
     );
     let mut m =
         Rnnt::load(c, cuda).or_else(|e| if cuda { Rnnt::load(c, false) } else { Err(e) })?;
