@@ -591,7 +591,7 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
             &["background", "startup", "ask", "dialog"],
             "Unsupported voice preparation mode",
         ),
-        "avatar_engine" => allowed(&["2d", "3d", "bloom"], "Unsupported avatar engine"),
+        "avatar_engine" => allowed(&["2d", "bloom", "none"], "Unsupported avatar engine"),
         "avatar_placement" => allowed(
             &["desktop_overlay", "in_app"],
             "Unsupported avatar placement",
@@ -648,6 +648,47 @@ fn fresh_v22_schema_initializes_without_python() {
         [&now],
     )
     .unwrap();
+}
+
+#[test]
+fn avatar_engine_allows_active_modes_and_normalizes_legacy_3d() {
+    assert_eq!(validate("avatar_engine", &json!("2d")).unwrap(), json!("2d"));
+    assert_eq!(validate("avatar_engine", &json!("bloom")).unwrap(), json!("bloom"));
+    assert_eq!(validate("avatar_engine", &json!("none")).unwrap(), json!("none"));
+    assert!(validate("avatar_engine", &json!("3d")).is_err());
+
+    let tmp = std::env::temp_dir().join(format!("iris-cfg-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("settings.json"),
+        serde_json::to_string(&json!({ "schema_version": 1, "settings": { "avatar_engine": "3d" } })).unwrap(),
+    )
+    .unwrap();
+    let cfg = Config {
+        profile: tmp.clone(),
+        port: 0,
+        token: "test-token".into(),
+        app_name: "Iris".into(),
+        model: "deepseek-flash".into(),
+        provider_url: "http://127.0.0.1".into(),
+        provider_limits: ProviderLimits {
+            batch_tokens: 1024,
+            stream_tokens: 1024,
+            timeout_seconds: 10,
+        },
+        history_limit: 20,
+        history_chars: 8000,
+        episodes: EpisodePolicy {
+            enabled: true,
+            soft_minutes: 20,
+            hard_minutes: 60,
+            max_messages: 120,
+            max_tokens: 16000,
+        },
+    };
+    let settings = Settings::load(&cfg, &Credentials::default()).unwrap();
+    assert_eq!(settings.public()["avatar_engine"], json!("2d"));
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 fn rounded_range(

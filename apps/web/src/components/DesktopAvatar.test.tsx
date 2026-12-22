@@ -96,13 +96,6 @@ it("shows subtitles without hover and reveals the toolbar only over the avatar",
   await waitFor(()=>expect(mock.invoke).toHaveBeenCalledWith("set_desktop_avatar_regions",expect.anything()));
   expect(mock.update).not.toHaveBeenCalled();
 });
-it("keeps the existing resize control in the Unity profile",async()=>{
-  vi.stubGlobal("__NEUROASIST_DESKTOP_CONFIG__", {unityAvatar:true});
-  mock.overlay.mockResolvedValue({...overlay,locked:false});
-  render(<DesktopAvatar/>); await screen.findByLabelText("Переместить Iris");
-  act(()=>emit("desktop-avatar-hover",true));
-  expect(await screen.findByRole("button",{name:"Изменить размер Iris"})).toBeVisible();
-});
 it("keeps the 2D avatar at 2x when positioning is unlocked",async()=>{
   mock.overlay.mockResolvedValue({...overlay,locked:false});
   render(<DesktopAvatar/>);

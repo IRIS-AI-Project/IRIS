@@ -39,24 +39,6 @@ use window_preferences::{
     get_window_preferences, reset_reference_window, set_reference_window_locked, WindowPreferences,
 };
 
-#[cfg(windows)]
-use windows::core::BOOL;
-#[cfg(windows)]
-use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT},
-    Graphics::Dwm::DwmExtendFrameIntoClientArea,
-    Graphics::Gdi::ClientToScreen,
-    UI::Controls::MARGINS,
-    UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetParent, GetWindowLongPtrW, GetWindowThreadProcessId,
-        SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        ShowWindowAsync,
-        GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, LWA_ALPHA, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    },
-};
-
 const CORE_STARTUP_ATTEMPTS: u16 = 120;
 const CORE_FAST_POLL_COUNT: u16 = 40;
 const CORE_STARTUP_FAST_DELAY: Duration = Duration::from_millis(50);
@@ -68,18 +50,6 @@ const CORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
 const CORE_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const CLOSING_SCREEN_MIN_DURATION: Duration = Duration::from_millis(160);
 const CORE_SHUTDOWN_RETRY_INTERVAL: Duration = Duration::from_millis(200);
-// A cold Unity start loads Mono, D3D and the VRM scene before it creates the
-// player HWND. On the target machine this takes about fourteen seconds; five
-// seconds caused the desktop shell to kill a healthy player before it could
-// attach to the chat host.
-#[cfg(windows)]
-const UNITY_WINDOW_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(windows)]
-const UNITY_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(50);
-#[cfg(windows)]
-const UNITY_WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(windows)]
-const UNITY_WARMUP_SIZE: i32 = 64;
 const KEYRING_SERVICE: &str = "NeuroAsist";
 const DEEPSEEK_KEYRING_ACCOUNT: &str = "deepseek_api_key";
 const CODING_KEYRING_ACCOUNT: &str = "coding_api_key";
@@ -108,22 +78,6 @@ enum AvatarLifecyclePhase {
     Failed,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AvatarInAppBounds {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    revision: u64,
-}
-
-#[derive(Clone)]
-struct AvatarInAppVisibility {
-    visible: bool,
-    revision: u64,
-}
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AvatarHostStatus {
@@ -143,7 +97,6 @@ struct DesktopRuntime {
     api_token: String,
     ws_events_url: String,
     safe_mode: bool,
-    unity_avatar: bool,
     core_status: String,
     core_error: Option<String>,
 }
@@ -153,20 +106,8 @@ struct DesktopState {
     safe_mode: AtomicBool,
     runtime: Mutex<DesktopRuntime>,
     core: Mutex<Option<CoreProcess>>,
-    avatar: Mutex<Option<AvatarProcess>>,
-    // Serializes every transition that creates or kills Unity. Without this,
-    // two settings updates can both observe `None` and start two players.
     avatar_lifecycle: Mutex<()>,
     avatar_suspended_for_game: AtomicBool,
-    in_app_avatar_bounds: Mutex<Option<AvatarInAppBounds>>,
-    // `None` means the React chat host has not reported yet.  Keeping this
-    // separate from the desktop-overlay preference avoids a late startup
-    // replacing a real `false` request with the persisted default.
-    in_app_avatar_visible: Mutex<Option<AvatarInAppVisibility>>,
-    // Bounds and visibility travel over separate asynchronous IPC calls. The
-    // shared revision makes late messages from an old chat host harmless.
-    in_app_avatar_revision: Mutex<u64>,
-    in_app_avatar_update: Mutex<()>,
     avatar_visible: Mutex<bool>,
     avatar_phase: Mutex<AvatarLifecyclePhase>,
     avatar_error: Mutex<Option<String>>,
@@ -183,13 +124,6 @@ enum CoreProcess {
     Native(Child),
 }
 
-struct AvatarProcess {
-    child: Child,
-    placement: AvatarPlacement,
-    // Published only after the renderer is ready and attached to its host.
-    embedded_window: Option<usize>,
-}
-
 impl DesktopState {
     fn new() -> Self {
         let root = desktop_launch_root(&env::current_exe().expect("desktop executable path unavailable"), cfg!(debug_assertions));
@@ -204,18 +138,12 @@ impl DesktopState {
                 api_base_url,
                 api_token: token,
                 safe_mode: env::args().any(|arg| arg == "--safe-mode"),
-                unity_avatar: cfg!(feature = "unity-avatar"),
                 core_status: "starting".into(),
                 core_error: None,
             }),
             core: Mutex::new(None),
-            avatar: Mutex::new(None),
             avatar_lifecycle: Mutex::new(()),
             avatar_suspended_for_game: AtomicBool::new(false),
-            in_app_avatar_bounds: Mutex::new(None),
-            in_app_avatar_visible: Mutex::new(None),
-            in_app_avatar_revision: Mutex::new(0),
-            in_app_avatar_update: Mutex::new(()),
             avatar_visible: Mutex::new(true),
             avatar_phase: Mutex::new(if env::args().any(|arg| arg == "--safe-mode") {
                 AvatarLifecyclePhase::Disabled
@@ -326,7 +254,7 @@ impl DesktopState {
         let game_profile = app.state::<game_mode::GameMode>().profile();
         let avatar_enabled = !safe_mode
             && !self.avatar_suspended_for_game.load(Ordering::SeqCst)
-            && (!cfg!(feature = "unity-avatar") || self.avatar_executable(app).is_some());
+            && avatar_engine_from_settings(&data_root) != "none";
         let process = if let Some(rust_exe) = resolved_rust_core {
             let mut command = Command::new(&rust_exe);
             configure_core_command(
@@ -531,31 +459,6 @@ impl DesktopState {
         let _ = child.wait();
     }
 
-    fn avatar_executable(&self, app: &AppHandle) -> Option<PathBuf> {
-        if !cfg!(feature = "unity-avatar") {
-            return None;
-        }
-        if let Some(path) = env::var_os("NEUROASIST_AVATAR_EXECUTABLE") {
-            let path = PathBuf::from(path);
-            return path.exists().then_some(path);
-        }
-        let development = self
-            .root
-            .join("apps")
-            .join("avatar-unity")
-            .join("Builds")
-            .join("NeuroAsistAvatar")
-            .join("NeuroAsistAvatar.exe");
-        if cfg!(debug_assertions) && development.exists() {
-            return Some(development);
-        }
-        app.path()
-            .resource_dir()
-            .ok()
-            .map(|path| path.join("avatar").join("NeuroAsistAvatar.exe"))
-            .filter(|path| path.exists())
-    }
-
     fn start_avatar(&self, app: &AppHandle, placement: AvatarPlacement) -> Result<bool, String> {
         let _lifecycle = self
             .avatar_lifecycle
@@ -569,15 +472,16 @@ impl DesktopState {
         app: &AppHandle,
         placement: AvatarPlacement,
     ) -> Result<bool, String> {
+        let engine = avatar_engine_from_settings(&desktop_data_root(&self.root));
         if self.safe_mode.load(Ordering::SeqCst)
             || self.avatar_suspended_for_game.load(Ordering::SeqCst)
+            || engine == "none"
         {
             self.stop_bloom_host();
             desktop_avatar::destroy_host(app);
             self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
             return Ok(false);
         }
-        let engine = avatar_engine_from_settings(&desktop_data_root(&self.root));
         if engine == "bloom" {
             desktop_avatar::destroy_host(app);
             self.start_bloom_host(app)?;
@@ -585,295 +489,14 @@ impl DesktopState {
             return Ok(true);
         }
         self.stop_bloom_host();
-        if engine == "2d" || !cfg!(feature = "unity-avatar") {
-            let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
-            if placement == AvatarPlacement::DesktopOverlay && visible {
-                desktop_avatar::create_host(app)?;
-            } else {
-                desktop_avatar::destroy_host(app);
-            }
-            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
-            return Ok(true);
-        }
-        if self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .is_some()
-        {
-            return Ok(false);
-        }
-        let Some(path) = self.avatar_executable(app) else {
-            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::NotConfigured, None);
-            return Ok(false);
-        };
-        self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Starting, None);
-        let runtime = self.runtime();
-        // A killed player can remain in the backend status response for a
-        // fraction of a second. Read the current client IDs before the
-        // spawn so only this launch's new WebSocket can complete warmup.
-        let clients_before_launch = avatar_backend_client_ids(&runtime);
-        let mut command = Command::new(path);
-        command
-            .current_dir(&self.root)
-            .env("NEUROASIST_BACKEND_URL", &runtime.api_base_url)
-            .env("NEUROASIST_BACKEND_TOKEN", &runtime.api_token)
-            .env("NEUROASIST_DESKTOP_PID", std::process::id().to_string())
-            .env("NEUROASIST_AVATAR_QUALITY", avatar_quality_from_settings(&desktop_data_root(&self.root), placement))
-            .env(
-                "NEUROASIST_AVATAR_HOST",
-                if placement == AvatarPlacement::InApp {
-                    "embedded"
-                } else {
-                    "desktop_managed"
-                },
-            );
-        if placement == AvatarPlacement::DesktopOverlay {
+        let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
+        if placement == AvatarPlacement::DesktopOverlay && visible {
             desktop_avatar::create_host(app)?;
-        }
-        {
-            // DWM coverage alpha requires Unity's BitBlt D3D11 swapchain.
-            // Flip-model surfaces do not preserve this window transparency.
-            //
-            // Do not use Unity's `-parentHWND ... delayed` option here. With
-            // this player and the Tauri WebView parent it never creates the
-            // Unity render HWND, so the shell correctly times out and kills
-            // the player. Start tiny, find its normal top-level render window,
-            // then convert it to an Iris-owned transparent popup ourselves.
-            #[cfg(windows)]
-            {
-                command.args([
-                    "-force-d3d11",
-                    "-force-d3d11-bitblt-model",
-                    "-screen-fullscreen",
-                    "0",
-                    "-screen-width",
-                    "64",
-                    "-screen-height",
-                    "64",
-                ]);
-            }
-            #[cfg(not(windows))]
-            {
-                return Err("The in-app avatar is currently supported on Windows only".into());
-            }
-        }
-        let child = command
-            .spawn()
-            .map_err(|error| format!("Could not start avatar process: {error}"))?;
-        let process_id = child.id();
-        *self.avatar.lock().map_err(|_| "avatar mutex poisoned")? = Some(AvatarProcess {
-            child,
-            placement,
-            embedded_window: None,
-        });
-        // The popup stays hidden until both the React chat anchor and the
-        // requested visibility are known. This also preserves requests that
-        // arrived while Unity was still starting, rather than overwriting
-        // them with the persisted desktop-overlay preference.
-        let persisted_visible = if placement == AvatarPlacement::InApp {
-            avatar_in_app_visible_from_settings(&desktop_data_root(&self.root))
         } else {
-            avatar_overlay_visible_from_settings(&desktop_data_root(&self.root))
-        };
-        let initial_visible = if placement == AvatarPlacement::InApp {
-            self.in_app_avatar_visible
-                .lock()
-                .map_err(|_| "in-app avatar visibility mutex poisoned")?
-                .as_ref()
-                .map(|request| request.visible)
-                .unwrap_or(persisted_visible)
-        } else {
-            persisted_visible
-        };
-        *self
-            .avatar_visible
-            .lock()
-            .map_err(|_| "avatar visibility mutex poisoned")? = initial_visible;
-        #[cfg(windows)]
-        self.attach_avatar_in_background(app.clone(), process_id, clients_before_launch);
-        self.emit_avatar_status(app);
+            desktop_avatar::destroy_host(app);
+        }
+        self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
         Ok(true)
-    }
-
-    #[cfg(windows)]
-    fn attach_avatar_in_background(
-        &self,
-        app: AppHandle,
-        process_id: u32,
-        clients_before_launch: HashSet<String>,
-    ) {
-        thread::spawn(move || {
-            let started_at = Instant::now();
-            let discovered = discover_avatar_window(process_id, started_at);
-            let state = app.state::<DesktopState>();
-            match discovered {
-                Ok(window) => {
-                    {
-                        let Ok(_lifecycle) = state.avatar_lifecycle.lock() else {
-                            return;
-                        };
-                        let is_current = state.avatar.lock().ok().is_some_and(|avatar| {
-                            avatar.as_ref().is_some_and(|process| process.child.id() == process_id)
-                        });
-                        if !is_current {
-                            return;
-                        }
-                        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Warming, None);
-                    }
-                    if let Err(error) = prepare_avatar_warmup_window(window) {
-                        state.fail_avatar_process(&app, process_id, error);
-                        return;
-                    }
-
-                    let mut failure = None;
-                    let mut renderer_ready = false;
-                    while started_at.elapsed() < UNITY_WARMUP_TIMEOUT {
-                        let process_exited = {
-                            let Ok(mut avatar) = state.avatar.lock() else {
-                                return;
-                            };
-                            let Some(process) = avatar.as_mut() else {
-                                return;
-                            };
-                            if process.child.id() != process_id {
-                                return;
-                            }
-                            process.child.try_wait().ok().flatten().is_some()
-                        };
-                        if process_exited {
-                            failure = Some("Unity avatar exited during warmup".to_string());
-                            break;
-                        }
-                        if avatar_backend_has_new_ready_client(
-                            &state.runtime(),
-                            &clients_before_launch,
-                        ) {
-                            renderer_ready = true;
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(150));
-                    }
-
-                    if !renderer_ready {
-                        state.fail_avatar_process(
-                            &app,
-                            process_id,
-                            failure.unwrap_or_else(|| {
-                                "Unity avatar did not become ready within 30 seconds".to_string()
-                            }),
-                        );
-                        return;
-                    }
-
-                    let Ok(_lifecycle) = state.avatar_lifecycle.lock() else {
-                        return;
-                    };
-                    let placement = {
-                        let Ok(avatar) = state.avatar.lock() else {
-                            return;
-                        };
-                        let Some(process) = avatar.as_ref() else {
-                            return;
-                        };
-                        if process.child.id() != process_id {
-                            return;
-                        }
-                        process.placement
-                    };
-                    let attached = if placement == AvatarPlacement::DesktopOverlay {
-                        desktop_avatar::attach(&app, window)
-                    } else {
-                        attach_embedded_avatar_window(&app, window)
-                    };
-                    if let Err(error) = attached {
-                        drop(_lifecycle);
-                        state.fail_avatar_process(&app, process_id, error);
-                        return;
-                    }
-                    let Ok(_update) = state.in_app_avatar_update.lock() else {
-                        return;
-                    };
-                    if let Ok(mut avatar) = state.avatar.lock() {
-                        if let Some(process) = avatar.as_mut() {
-                            process.embedded_window = Some(window);
-                        }
-                    }
-                    state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
-                    if placement == AvatarPlacement::InApp {
-                        // Requests received during warmup only update the desired
-                        // state. Sleeping before the first frames can stall readiness.
-                        if matches!(state.apply_in_app_avatar_host(&app), Ok(false)) {
-                            let _ = avatar_sleep_request(&state.runtime(), true);
-                        }
-                    }
-                    state.watch_avatar_process(app.clone(), process_id);
-                }
-                Err(error) => {
-                    state.fail_avatar_process(&app, process_id, error);
-                }
-            }
-        });
-    }
-
-    fn fail_avatar_process(&self, app: &AppHandle, process_id: u32, error: String) {
-        let Ok(_lifecycle) = self.avatar_lifecycle.lock() else {
-            return;
-        };
-        let failed = self.avatar.lock().ok().and_then(|mut avatar| {
-            if avatar
-                .as_ref()
-                .is_some_and(|process| process.child.id() == process_id)
-            {
-                avatar.take()
-            } else {
-                None
-            }
-        });
-        if let Some(mut process) = failed {
-            let _ = process.child.kill();
-            let _ = process.child.wait();
-            if process.placement == AvatarPlacement::DesktopOverlay { desktop_avatar::detach(app); }
-            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Failed, Some(error));
-        }
-    }
-
-    fn watch_avatar_process(&self, app: AppHandle, process_id: u32) {
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(500));
-            let state = app.state::<DesktopState>();
-            let exited = {
-                let Ok(mut avatar) = state.avatar.lock() else {
-                    return;
-                };
-                let Some(process) = avatar.as_mut() else {
-                    return;
-                };
-                if process.child.id() != process_id {
-                    return;
-                }
-                process.child.try_wait().ok().flatten().is_some()
-            };
-            if exited {
-                state.fail_avatar_process(&app, process_id, "Unity avatar process stopped".into());
-                return;
-            }
-        });
-    }
-
-    fn stop_avatar(&self) {
-        let Ok(_lifecycle) = self.avatar_lifecycle.lock() else {
-            return;
-        };
-        self.stop_avatar_locked();
-    }
-
-    fn stop_avatar_locked(&self) {
-        let child = self.avatar.lock().ok().and_then(|mut avatar| avatar.take());
-        if let Some(mut avatar) = child {
-            let _ = avatar.child.kill();
-            let _ = avatar.child.wait();
-        }
     }
 
     fn set_game_mode_avatar_suspended(
@@ -888,7 +511,7 @@ impl DesktopState {
         self.avatar_suspended_for_game
             .store(suspended, Ordering::SeqCst);
         if suspended {
-            self.stop_avatar_locked();
+            self.stop_bloom_host();
             desktop_avatar::detach(app);
             self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
         } else if !self.is_closing() {
@@ -900,7 +523,6 @@ impl DesktopState {
     }
 
     fn avatar_host_status(&self) -> Result<AvatarHostStatus, String> {
-        let avatar = self.avatar.lock().map_err(|_| "avatar mutex poisoned")?;
         let visible = *self
             .avatar_visible
             .lock()
@@ -914,16 +536,11 @@ impl DesktopState {
             .lock()
             .map_err(|_| "avatar error mutex poisoned")?
             .clone();
-        let placement = avatar
-            .as_ref()
-            .map(|process| process.placement)
-            .unwrap_or_else(|| avatar_placement_from_settings(&desktop_data_root(&self.root)));
+        let placement = avatar_placement_from_settings(&desktop_data_root(&self.root));
         Ok(AvatarHostStatus {
             placement,
-            running: avatar.is_some() || (!cfg!(feature = "unity-avatar") && phase == AvatarLifecyclePhase::Ready),
-            embedded: avatar
-                .as_ref()
-                .is_some_and(|process| process.placement == AvatarPlacement::InApp && process.embedded_window.is_some()),
+            running: phase == AvatarLifecyclePhase::Ready,
+            embedded: false,
             visible,
             ready: phase == AvatarLifecyclePhase::Ready,
             phase,
@@ -940,22 +557,10 @@ impl DesktopState {
             .avatar_lifecycle
             .lock()
             .map_err(|_| "avatar lifecycle mutex poisoned")?;
-        let current = self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .as_ref()
-            .map(|process| process.placement);
-        if !cfg!(feature = "unity-avatar") {
-            if placement == AvatarPlacement::InApp {
-                desktop_avatar::detach(app);
-            }
-            let _ = self.start_avatar_locked(app, placement)?;
-        } else if current != Some(placement) {
-            self.stop_avatar_locked();
+        if placement == AvatarPlacement::InApp {
             desktop_avatar::detach(app);
-            let _ = self.start_avatar_locked(app, placement)?;
         }
+        let _ = self.start_avatar_locked(app, placement)?;
         self.avatar_host_status()
     }
 
@@ -965,182 +570,10 @@ impl DesktopState {
             .lock()
             .map_err(|_| "avatar lifecycle mutex poisoned")?;
         let placement = avatar_placement_from_settings(&desktop_data_root(&self.root));
-        self.stop_avatar_locked();
+        self.stop_bloom_host();
         desktop_avatar::detach(app);
         let _ = self.start_avatar_locked(app, placement)?;
         self.avatar_host_status()
-    }
-
-    fn set_avatar_in_app_bounds(
-        &self,
-        app: &AppHandle,
-        bounds: AvatarInAppBounds,
-    ) -> Result<(), String> {
-        let _update = self
-            .in_app_avatar_update
-            .lock()
-            .map_err(|_| "in-app avatar update mutex poisoned")?;
-        if bounds.width < 1 || bounds.height < 1 {
-            return Err("Avatar bounds must be positive".into());
-        }
-        if !self.accept_in_app_avatar_revision(bounds.revision)? {
-            return Ok(());
-        }
-        *self
-            .in_app_avatar_bounds
-            .lock()
-            .map_err(|_| "avatar bounds mutex poisoned")? = Some(bounds.clone());
-        self.apply_in_app_avatar_host(app).map(|_| ())
-    }
-
-    /// An owned popup does not reliably follow a Tauri/WebView owner while
-    /// Windows is dragging it. Move it natively from the latest DOM rectangle
-    /// instead of waiting for React to re-render after a navigation change.
-    fn move_in_app_avatar_with_parent(&self, app: &AppHandle) -> Result<(), String> {
-        let is_visible = self
-            .in_app_avatar_visible
-            .lock()
-            .map_err(|_| "in-app avatar visibility mutex poisoned")?
-            .as_ref()
-            .map(|request| request.visible)
-            .unwrap_or(false);
-        if !is_visible {
-            return Ok(());
-        }
-        let Ok(_update) = self.in_app_avatar_update.try_lock() else {
-            return Ok(());
-        };
-        let bounds = self
-            .in_app_avatar_bounds
-            .lock()
-            .map_err(|_| "avatar bounds mutex poisoned")?
-            .clone();
-        let embedded_window = self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .as_ref()
-            .filter(|process| process.placement == AvatarPlacement::InApp)
-            .and_then(|process| process.embedded_window);
-        #[cfg(windows)]
-        if let (Some(bounds), Some(window)) = (bounds.as_ref(), embedded_window) {
-            move_embedded_avatar_window(app, window, bounds)?;
-        }
-        Ok(())
-    }
-
-    fn apply_in_app_avatar_host(&self, app: &AppHandle) -> Result<bool, String> {
-        let embedded_window = self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .as_ref()
-            .filter(|process| process.placement == AvatarPlacement::InApp)
-            .and_then(|process| process.embedded_window);
-        let Some(window) = embedded_window else {
-            return Ok(false);
-        };
-        let bounds = self
-            .in_app_avatar_bounds
-            .lock()
-            .map_err(|_| "avatar bounds mutex poisoned")?
-            .clone();
-        let fallback_visible = *self
-            .avatar_visible
-            .lock()
-            .map_err(|_| "avatar visibility mutex poisoned")?;
-        let visibility = self
-            .in_app_avatar_visible
-            .lock()
-            .map_err(|_| "in-app avatar visibility mutex poisoned")?
-            .clone();
-        let requested_visible = visibility
-            .as_ref()
-            .map(|request| request.visible)
-            .unwrap_or(fallback_visible);
-        // A visible request is valid only together with a geometry request of
-        // the same revision (or a newer one). This prevents a popup from
-        // briefly reappearing in an old chat rectangle while IPC catches up.
-        let has_current_bounds = matches!(
-            (&bounds, &visibility),
-            (Some(bounds), Some(visibility)) if bounds.revision >= visibility.revision
-        ) || (bounds.is_some() && visibility.is_none());
-        let should_show = requested_visible && has_current_bounds;
-        #[cfg(windows)]
-        {
-            if let Some(bounds) = bounds.as_ref().filter(|_| should_show) {
-                resize_embedded_avatar_window(app, window, bounds)?;
-            }
-            set_embedded_avatar_visibility(window, should_show);
-        }
-        Ok(should_show)
-    }
-
-    fn accept_in_app_avatar_revision(&self, revision: u64) -> Result<bool, String> {
-        if revision == 0 {
-            return Err("Avatar host revision must be positive".into());
-        }
-        let mut latest = self
-            .in_app_avatar_revision
-            .lock()
-            .map_err(|_| "in-app avatar revision mutex poisoned")?;
-        if revision < *latest {
-            return Ok(false);
-        }
-        *latest = revision;
-        Ok(true)
-    }
-
-    fn set_avatar_in_app_visible(
-        &self,
-        app: &AppHandle,
-        visible: bool,
-        revision: u64,
-    ) -> Result<(), String> {
-        // Serialize the sleep command with attachment and placement changes so
-        // a late in-app hide cannot put a newly launched overlay to sleep.
-        let _lifecycle = self
-            .avatar_lifecycle
-            .lock()
-            .map_err(|_| "avatar lifecycle mutex poisoned")?;
-        let _update = self
-            .in_app_avatar_update
-            .lock()
-            .map_err(|_| "in-app avatar update mutex poisoned")?;
-        if !self.accept_in_app_avatar_revision(revision)? {
-            return Ok(());
-        }
-        let previous_visible = self
-            .in_app_avatar_visible
-            .lock()
-            .map_err(|_| "in-app avatar visibility mutex poisoned")?
-            .as_ref()
-            .map(|request| request.visible);
-        *self
-            .in_app_avatar_visible
-            .lock()
-            .map_err(|_| "in-app avatar visibility mutex poisoned")? =
-            Some(AvatarInAppVisibility { visible, revision });
-        let in_app_attached = self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .as_ref()
-            .filter(|process| process.placement == AvatarPlacement::InApp)
-            .map(|process| process.embedded_window.is_some());
-        if let Some(attached) = in_app_attached {
-            *self
-                .avatar_visible
-                .lock()
-                .map_err(|_| "avatar visibility mutex poisoned")? = visible;
-            if attached {
-                self.apply_in_app_avatar_host(app)?;
-                if previous_visible != Some(visible) {
-                    let _ = avatar_sleep_request(&self.runtime(), !visible);
-                }
-            }
-        }
-        Ok(())
     }
 
     fn toggle_avatar(&self, app: &AppHandle) -> Result<bool, String> {
@@ -1148,6 +581,28 @@ impl DesktopState {
             .avatar_lifecycle
             .lock()
             .map_err(|_| "avatar lifecycle mutex poisoned")?;
+        if self.safe_mode.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let engine = avatar_engine_from_settings(&desktop_data_root(&self.root));
+        if engine == "none" {
+            return Ok(false);
+        }
+        if engine == "bloom" {
+            let running = self
+                .bloom_process
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            if running {
+                self.stop_bloom_host();
+                self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
+                return Ok(false);
+            }
+            self.start_bloom_host(app)?;
+            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
+            return Ok(true);
+        }
         let configured_placement = avatar_placement_from_settings(&desktop_data_root(&self.root));
         if configured_placement == AvatarPlacement::InApp {
             let next = !avatar_in_app_visible_from_settings(&desktop_data_root(&self.root));
@@ -1155,47 +610,9 @@ impl DesktopState {
             let _ = app.emit("desktop-avatar-visibility", next);
             return Ok(next);
         }
-        if !cfg!(feature = "unity-avatar") {
-            if self.safe_mode.load(Ordering::SeqCst) {
-                return Ok(false);
-            }
-            let next = !avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
-            avatar_overlay_visibility_request(&self.runtime(), next)?;
-            return Ok(next);
-        }
-        let placement = self
-            .avatar
-            .lock()
-            .map_err(|_| "avatar mutex poisoned")?
-            .as_ref()
-            .map(|process| process.placement);
-        let running = placement.is_some();
-        if running {
-            if placement == Some(AvatarPlacement::InApp) {
-                // The embedded player is only allowed to be visible while its
-                // React chat host exists.  The tray shortcut changes the
-                // persisted preference and lets React mount or unmount that
-                // host; showing the native child directly here could place it
-                // over Settings or another non-chat screen.
-                let next = !avatar_in_app_visible_from_settings(&desktop_data_root(&self.root));
-                avatar_in_app_visibility_request(&self.runtime(), next)?;
-                let _ = app.emit("desktop-avatar-visibility", next);
-                return Ok(next);
-            }
-            let next = {
-                let mut visible = self
-                    .avatar_visible
-                    .lock()
-                    .map_err(|_| "avatar visibility mutex poisoned")?;
-                *visible = !*visible;
-                *visible
-            };
-            avatar_overlay_visibility_request(&self.runtime(), next)?;
-            self.emit_avatar_status(app);
-            Ok(next)
-        } else {
-            self.start_avatar_locked(app, configured_placement)
-        }
+        let next = !avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
+        avatar_overlay_visibility_request(&self.runtime(), next)?;
+        Ok(next)
     }
 
     fn enable_safe_mode(&self) {
@@ -1260,7 +677,6 @@ impl DesktopState {
             runtime.core_status = "closing".into();
         }
         self.stop_bloom_host();
-        self.stop_avatar();
         self.stop_core();
     }
 }
@@ -1306,7 +722,6 @@ fn run_maintenance(app: &AppHandle, option: &str, value: &str, stop: bool) -> Re
     let data_root = desktop_data_root(&state.root);
     if stop {
         state.set_core_status(app, "starting");
-        state.stop_avatar();
         state.stop_core();
     }
     let operation = (|| {
@@ -1428,7 +843,7 @@ fn take_ui_draft(app: AppHandle) -> Option<serde_json::Value> {
 
 #[tauri::command]
 async fn configure_avatar_engine(app: AppHandle, engine: String) -> Result<AvatarHostStatus, String> {
-    if !matches!(engine.as_str(), "2d" | "3d" | "bloom") {
+    if !matches!(engine.as_str(), "2d" | "bloom" | "none") {
         return Err("Unsupported avatar engine".into());
     }
     let state = app.state::<DesktopState>();
@@ -1436,14 +851,16 @@ async fn configure_avatar_engine(app: AppHandle, engine: String) -> Result<Avata
     let body = format!(r#"{{"avatar_engine":"{engine}"}}"#);
     let _ = core_request_body(&runtime, "PATCH", "/settings/runtime", &body);
     let placement = avatar_placement_from_settings(&desktop_data_root(&state.root));
-    if engine == "bloom" {
-        state.stop_avatar();
+    if engine == "none" {
+        state.stop_bloom_host();
+        desktop_avatar::destroy_host(&app);
+        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Disabled, None);
+    } else if engine == "bloom" {
         desktop_avatar::destroy_host(&app);
         state.start_bloom_host(&app)?;
         state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
-    } else if engine == "2d" {
+    } else {
         state.stop_bloom_host();
-        state.stop_avatar();
         let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&state.root));
         if placement == AvatarPlacement::DesktopOverlay && visible {
             desktop_avatar::create_host(&app)?;
@@ -1451,10 +868,6 @@ async fn configure_avatar_engine(app: AppHandle, engine: String) -> Result<Avata
             desktop_avatar::destroy_host(&app);
         }
         state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
-    } else {
-        state.stop_bloom_host();
-        desktop_avatar::destroy_host(&app);
-        let _ = state.start_avatar(&app, placement)?;
     }
     state.avatar_host_status()
 }
@@ -1564,22 +977,6 @@ fn get_avatar_host_status(app: AppHandle) -> Result<AvatarHostStatus, String> {
 #[tauri::command]
 async fn restart_avatar(app: AppHandle) -> Result<AvatarHostStatus, String> {
     app.state::<DesktopState>().restart_avatar(&app)
-}
-
-#[tauri::command]
-async fn set_avatar_in_app_bounds(app: AppHandle, bounds: AvatarInAppBounds) -> Result<(), String> {
-    app.state::<DesktopState>()
-        .set_avatar_in_app_bounds(&app, bounds)
-}
-
-#[tauri::command]
-async fn set_avatar_in_app_visible(app: AppHandle, visible: bool, revision: u64) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        app.state::<DesktopState>()
-            .set_avatar_in_app_visible(&app, visible, revision)
-    })
-    .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1853,16 +1250,6 @@ fn main() {
                     }
                     request_hide_main_to_tray(window.app_handle());
                 }
-                WindowEvent::Moved(_) => {
-                    // Keep the transparent Unity popup in its chat slot while
-                    // Iris is being dragged. This uses only a native position
-                    // update (no resize or Z-order change), so it does not
-                    // compete with Windows' drag loop.
-                    let app = window.app_handle();
-                    let _ = app
-                        .state::<DesktopState>()
-                        .move_in_app_avatar_with_parent(app);
-                }
                 WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                     // The owned Unity popup moves together with Iris. Calling
                     // SetWindowPos for every native `Moved` event fights the
@@ -1957,8 +1344,6 @@ fn main() {
             configure_avatar_placement,
             get_avatar_host_status,
             restart_avatar,
-            set_avatar_in_app_bounds,
-            set_avatar_in_app_visible,
             is_avatar_ready,
             save_api_key,
             open_api_key_portal,
@@ -2144,7 +1529,6 @@ fn restart_in_safe_mode(app: &AppHandle) {
         state.enable_safe_mode();
         let locale = interface_locale_from_settings(&desktop_data_root(&state.root));
         let _ = set_interface_locale(handle.clone(), locale);
-        state.stop_avatar();
         desktop_avatar::detach(&handle);
         state.set_avatar_lifecycle(&handle, AvatarLifecyclePhase::Disabled, None);
         state.stop_core();
@@ -2209,8 +1593,8 @@ fn avatar_engine_from_settings(data_root: &PathBuf) -> String {
                 .ok()
                 .and_then(|p| p.get("settings")?.get("avatar_engine")?.as_str().map(str::to_owned))
         })
-        .filter(|e| matches!(e.as_str(), "2d" | "3d" | "bloom"))
-        .unwrap_or_else(|| if cfg!(feature = "unity-avatar") { "3d".into() } else { "2d".into() })
+        .filter(|e| matches!(e.as_str(), "2d" | "bloom" | "none"))
+        .unwrap_or_else(|| "2d".into())
 }
 
 fn resolve_rust_core_executable(root: &PathBuf, app: &AppHandle) -> Option<PathBuf> {
@@ -2379,23 +1763,6 @@ fn avatar_placement_from_json(json: &str) -> AvatarPlacement {
     }
 }
 
-fn avatar_quality_from_settings(data_root: &PathBuf, placement: AvatarPlacement) -> String {
-    let json = std::fs::read_to_string(data_root.join("settings.json")).unwrap_or_default();
-    avatar_quality_from_json(&json, placement).to_owned()
-}
-
-fn avatar_quality_from_json(json: &str, placement: AvatarPlacement) -> &'static str {
-    let field = if placement == AvatarPlacement::InApp { "avatar_in_app_quality" } else { "avatar_desktop_quality" };
-    let payload = serde_json::from_str::<serde_json::Value>(json).unwrap_or_default();
-    match payload.get("settings").and_then(|s| s.get(field)).and_then(|v| v.as_str()) {
-        Some("low") => "low",
-        Some("medium") => "medium",
-        Some("high") => "high",
-        _ if placement == AvatarPlacement::InApp => "high",
-        _ => "medium",
-    }
-}
-
 fn avatar_overlay_visible_from_settings(data_root: &PathBuf) -> bool {
     std::fs::read_to_string(data_root.join("settings.json"))
         .map(|json| avatar_overlay_visible_from_json(&json))
@@ -2430,154 +1797,6 @@ fn avatar_in_app_visible_from_json(json: &str) -> bool {
                 .as_bool()
         })
         .unwrap_or(true)
-}
-
-#[cfg(windows)]
-fn discover_avatar_window(process_id: u32, started_at: Instant) -> Result<usize, String> {
-    loop {
-        if let Some(window) = unity_window_for_process(process_id) {
-            return Ok(window.0 as usize);
-        }
-        if started_at.elapsed() >= UNITY_WINDOW_DISCOVERY_TIMEOUT {
-            return Err(
-                "Unity avatar did not create an embeddable window within 30 seconds".into(),
-            );
-        }
-        thread::sleep(UNITY_WINDOW_POLL_INTERVAL);
-    }
-}
-
-#[cfg(windows)]
-fn prepare_avatar_warmup_window(window: usize) -> Result<(), String> {
-    let window = HWND(window as *mut core::ffi::c_void);
-    unsafe {
-        // Unity must remain renderable until it has presented real frames. Keep
-        // the tiny window active off-screen instead of hiding it during Mono,
-        // VRM and shader initialization.
-        let extended = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-        SetWindowLongPtrW(
-            window,
-            GWL_EXSTYLE,
-            (extended | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize,
-        );
-        SetWindowPos(
-            window,
-            Some(HWND_TOP),
-            -32_000,
-            -32_000,
-            UNITY_WARMUP_SIZE,
-            UNITY_WARMUP_SIZE,
-            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        )
-        .map_err(|error| format!("Could not prepare Unity warmup window: {error}"))?;
-        let _ = ShowWindowAsync(window, SW_SHOWNA);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn attach_embedded_avatar_window(app: &AppHandle, window: usize) -> Result<(), String> {
-    attach_native_avatar_window(app, window, "main")
-}
-
-#[cfg(windows)]
-fn attach_native_avatar_window(app: &AppHandle, window: usize, owner: &str) -> Result<(), String> {
-    let parent = app
-        .get_webview_window(owner)
-        .ok_or("Could not find Iris main window")?
-        .hwnd()
-        .map_err(|error| format!("Could not get Iris native window handle: {error}"))?;
-    let window = HWND(window as *mut core::ffi::c_void);
-
-    unsafe {
-        // Readiness has already been acknowledged after real rendered frames;
-        // hiding and converting the window can no longer stall cold startup.
-        let _ = ShowWindow(window, SW_HIDE);
-
-        // Direct3D child windows cannot reliably expose their coverage alpha
-        // through DWM. Convert it to a popup before detaching it, following
-        // Win32's child/popup transition rules.
-        // Replace the complete overlapped-window style, not only WS_CHILD.
-        // Keeping Unity's caption bits was the source of the white native
-        // title bar above an otherwise embedded avatar.
-        SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP.0 as isize);
-        if GetParent(window)
-            .map(|current| !current.0.is_null())
-            .unwrap_or(false)
-        {
-            SetParent(window, None).map_err(|error| {
-                format!("Could not detach Unity avatar window from Iris: {error}")
-            })?;
-        }
-        // Keep Unity as an owned popup: it has no Alt+Tab or taskbar presence.
-        let extended = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-        let embedded_extended = extended
-            | WS_EX_LAYERED.0
-            | WS_EX_TRANSPARENT.0
-            | WS_EX_TOOLWINDOW.0
-            | WS_EX_NOACTIVATE.0;
-        SetWindowLongPtrW(window, GWL_EXSTYLE, embedded_extended as isize);
-        SetWindowLongPtrW(window, GWLP_HWNDPARENT, parent.0 as isize);
-        // A colour key discards only exact background pixels, leaving the dark
-        // matte in every anti-aliased hair pixel. DWM instead composes Unity's
-        // premultiplied RGBA directly over the live WebView visualizer.
-        SetLayeredWindowAttributes(window, Default::default(), 255, LWA_ALPHA)
-            .map_err(|error| format!("Could not configure Unity avatar opacity: {error}"))?;
-        DwmExtendFrameIntoClientArea(window, &MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        }).map_err(|error| format!("Could not enable Unity avatar alpha composition: {error}"))?;
-        SetWindowPos(
-            window,
-            Some(HWND_TOP),
-            -32_000,
-            -32_000,
-            UNITY_WARMUP_SIZE,
-            UNITY_WARMUP_SIZE,
-            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        )
-        .map_err(|error| format!("Could not initialize Unity avatar host bounds: {error}"))?;
-        let _ = ShowWindow(window, SW_HIDE);
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn resize_embedded_avatar_window(
-    app: &AppHandle,
-    window: usize,
-    bounds: &AvatarInAppBounds,
-) -> Result<(), String> {
-    let parent = app
-        .get_webview_window("main")
-        .ok_or("Could not find Iris main window")?
-        .hwnd()
-        .map_err(|error| format!("Could not get Iris native window handle: {error}"))?;
-    unsafe {
-        // DOM rectangles start at the WebView client origin; owned popups use
-        // physical screen coordinates.  ClientToScreen accounts for the title
-        // bar, window movement, and Windows DPI scaling.
-        let mut position = POINT {
-            x: bounds.x,
-            y: bounds.y,
-        };
-        ClientToScreen(parent, &mut position)
-            .ok()
-            .map_err(|error| format!("Could not map avatar host bounds to screen: {error}"))?;
-        SetWindowPos(
-            HWND(window as *mut core::ffi::c_void),
-            None,
-            position.x,
-            position.y,
-            bounds.width,
-            bounds.height,
-            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOZORDER,
-        )
-        .map_err(|error| format!("Could not resize Unity avatar host: {error}"))?;
-    }
-    Ok(())
 }
 
 fn maintenance_copy(app: &AppHandle, ru: &'static str, en: &'static str) -> &'static str {
@@ -2674,87 +1893,6 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
 }
 
 #[cfg(windows)]
-fn move_embedded_avatar_window(
-    app: &AppHandle,
-    window: usize,
-    bounds: &AvatarInAppBounds,
-) -> Result<(), String> {
-    let parent = app
-        .get_webview_window("main")
-        .ok_or("Could not find Iris main window")?
-        .hwnd()
-        .map_err(|error| format!("Could not get Iris native window handle: {error}"))?;
-    unsafe {
-        let mut position = POINT {
-            x: bounds.x,
-            y: bounds.y,
-        };
-        ClientToScreen(parent, &mut position)
-            .ok()
-            .map_err(|error| format!("Could not map avatar move to screen: {error}"))?;
-        SetWindowPos(
-            HWND(window as *mut core::ffi::c_void),
-            None,
-            position.x,
-            position.y,
-            0,
-            0,
-            SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
-        )
-        .map_err(|error| format!("Could not move Unity avatar host: {error}"))?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn set_embedded_avatar_visibility(window: usize, visible: bool) {
-    unsafe {
-        let hwnd = HWND(window as *mut core::ffi::c_void);
-        let _ = ShowWindowAsync(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
-    }
-}
-
-#[cfg(windows)]
-fn unity_window_for_process(process_id: u32) -> Option<HWND> {
-    struct Search {
-        process_id: u32,
-        window: Option<HWND>,
-    }
-    unsafe extern "system" fn visit(window: HWND, lparam: LPARAM) -> BOOL {
-        let search = &mut *(lparam.0 as *mut Search);
-        let mut owner = 0_u32;
-        GetWindowThreadProcessId(window, Some(&mut owner));
-        if owner == search.process_id && is_unity_render_window(window) {
-            search.window = Some(window);
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-
-    let mut search = Search {
-        process_id,
-        window: None,
-    };
-    unsafe {
-        // The player starts as a normal tiny top-level window. Its rendering
-        // surface is always a UnityWndClass; helper and splash windows are
-        // skipped by the class-name check.
-        let _ = EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize));
-    }
-    search.window
-}
-
-#[cfg(windows)]
-unsafe fn is_unity_render_window(window: HWND) -> bool {
-    let mut class_name = [0_u16; 128];
-    let length = GetClassNameW(window, &mut class_name);
-    if length <= 0 {
-        return false;
-    }
-    let class_name = String::from_utf16_lossy(&class_name[..length as usize]);
-    class_name.contains("UnityWndClass")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2792,7 +1930,7 @@ mod tests {
         assert!(state.safe_mode.load(Ordering::SeqCst));
         assert!(state.runtime().safe_mode);
         assert!(state.core.lock().unwrap().is_none());
-        assert!(state.avatar.lock().unwrap().is_none());
+        assert!(state.bloom_process.lock().unwrap().is_none());
         let mut command = Command::new("unused-test-core");
         configure_core_command(&mut command, &state.root, &PathBuf::from("qa-profile"), "12345", "qa-token", state.safe_mode.load(Ordering::SeqCst), false);
         let environment: std::collections::HashMap<_, _> = command.get_envs().map(|(key, value)| (key.to_string_lossy().into_owned(), value.map(|value| value.to_string_lossy().into_owned()))).collect();
@@ -2832,17 +1970,6 @@ mod tests {
     }
 
     #[test]
-    fn avatar_quality_is_independent_per_placement_and_defaults_safely() {
-        let json = r#"{"settings":{"avatar_in_app_quality":"low","avatar_desktop_quality":"high"}}"#;
-        assert_eq!(avatar_quality_from_json(json, AvatarPlacement::InApp), "low");
-        assert_eq!(avatar_quality_from_json(json, AvatarPlacement::DesktopOverlay), "high");
-        for invalid in ["{}", "invalid", r#"{"settings":{"avatar_in_app_quality":null,"avatar_desktop_quality":"ultra"}}"#] {
-            assert_eq!(avatar_quality_from_json(invalid, AvatarPlacement::InApp), "high");
-            assert_eq!(avatar_quality_from_json(invalid, AvatarPlacement::DesktopOverlay), "medium");
-        }
-    }
-
-    #[test]
     fn avatar_placement_json_accepts_only_the_embedded_value() {
         assert_eq!(
             avatar_placement_from_json(r#"{"settings":{"avatar_placement":"in_app"}}"#),
@@ -2871,51 +1998,11 @@ mod tests {
     }
 
     #[test]
-    fn avatar_host_revisions_reject_stale_ipc() {
-        let state = DesktopState::new();
-        assert!(state.accept_in_app_avatar_revision(41).unwrap());
-        assert!(state.accept_in_app_avatar_revision(41).unwrap());
-        assert!(!state.accept_in_app_avatar_revision(40).unwrap());
-        assert!(state.accept_in_app_avatar_revision(42).unwrap());
-        assert!(state.accept_in_app_avatar_revision(0).is_err());
-    }
-
-    #[test]
     fn avatar_ready_defaults_to_false_at_startup() {
         let state = DesktopState::new();
         let status = state.avatar_host_status().unwrap();
         assert!(!status.ready);
         assert_ne!(status.phase, AvatarLifecyclePhase::Ready);
-    }
-
-    #[test]
-    fn avatar_backend_requires_explicit_renderer_readiness() {
-        let ignored = HashSet::new();
-        assert!(!avatar_status_body_has_new_ready_client(
-            r#"{"client_count":1,"ready_client_count":0,"clients":[{"client_id":"new","renderer_ready":false}]}"#,
-            &ignored,
-        ));
-        assert!(avatar_status_body_has_new_ready_client(
-            r#"{"client_count":1,"ready_client_count":1,"clients":[{"client_id":"new","renderer_ready":true}]}"#,
-            &ignored,
-        ));
-        assert!(!avatar_status_body_has_new_ready_client(
-            r#"{"client_count":1}"#,
-            &ignored,
-        ));
-    }
-
-    #[test]
-    fn avatar_backend_ignores_ready_clients_from_an_older_process() {
-        let ignored = HashSet::from(["stale".to_string()]);
-        assert!(!avatar_status_body_has_new_ready_client(
-            r#"{"ready_client_count":1,"clients":[{"client_id":"stale","renderer_ready":true}]}"#,
-            &ignored,
-        ));
-        assert!(avatar_status_body_has_new_ready_client(
-            r#"{"ready_client_count":2,"clients":[{"client_id":"stale","renderer_ready":true},{"client_id":"fresh","renderer_ready":true}]}"#,
-            &ignored,
-        ));
     }
 }
 
@@ -3035,113 +2122,6 @@ fn configure_core_command(
     }
 }
 
-fn core_health_is_ready(runtime: &DesktopRuntime) -> bool {
-    core_request(runtime, "GET", "/health").is_ok()
-}
-
-fn avatar_backend_status_body(runtime: &DesktopRuntime) -> Option<String> {
-    let address = runtime.api_base_url.trim_start_matches("http://");
-    let Ok(mut stream) = TcpStream::connect(address) else {
-        return None;
-    };
-    if stream
-        .set_read_timeout(Some(Duration::from_millis(600)))
-        .is_err()
-    {
-        return None;
-    }
-    let request = format!(
-        "GET /avatar/status HTTP/1.1\r\nHost: {address}\r\nX-NeuroAsist-Token: {}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-        runtime.api_token
-    );
-    if stream.write_all(request.as_bytes()).is_err() {
-        return None;
-    }
-    let mut response = String::new();
-    if stream.read_to_string(&mut response).is_err() {
-        return None;
-    }
-    if !response.starts_with("HTTP/1.1 2") {
-        return None;
-    }
-    response
-        .find("\r\n\r\n")
-        .map(|body_start| response[body_start + 4..].to_string())
-}
-
-fn avatar_backend_client_ids(runtime: &DesktopRuntime) -> HashSet<String> {
-    avatar_backend_status_body(runtime)
-        .map(|body| avatar_status_body_client_ids(&body))
-        .unwrap_or_default()
-}
-
-fn avatar_backend_has_new_ready_client(
-    runtime: &DesktopRuntime,
-    ignored_client_ids: &HashSet<String>,
-) -> bool {
-    avatar_backend_status_body(runtime)
-        .is_some_and(|body| avatar_status_body_has_new_ready_client(&body, ignored_client_ids))
-}
-
-fn avatar_status_body_ready_client_ids(body: &str) -> HashSet<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("clients")
-                .and_then(|clients| clients.as_array())
-                .cloned()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|client| {
-            client
-                .get("renderer_ready")
-                .and_then(|ready| ready.as_bool())
-                .unwrap_or(false)
-        })
-        .filter_map(|client| {
-            client
-                .get("client_id")
-                .and_then(|client_id| client_id.as_str())
-                .map(str::to_owned)
-        })
-        .collect()
-}
-
-fn avatar_status_body_client_ids(body: &str) -> HashSet<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("clients")
-                .and_then(|clients| clients.as_array())
-                .cloned()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|client| {
-            client
-                .get("client_id")
-                .and_then(|client_id| client_id.as_str())
-                .map(str::to_owned)
-        })
-        .collect()
-}
-
-fn avatar_status_body_has_new_ready_client(
-    body: &str,
-    ignored_client_ids: &HashSet<String>,
-) -> bool {
-    avatar_status_body_ready_client_ids(body)
-        .iter()
-        .any(|client_id| !ignored_client_ids.contains(client_id))
-}
-
-fn core_shutdown_request(runtime: &DesktopRuntime) -> Result<(), String> {
-    core_request(runtime, "POST", "/internal/shutdown")
-}
-
 fn core_request(runtime: &DesktopRuntime, method: &str, path: &str) -> Result<(), String> {
     let address = runtime.api_base_url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
@@ -3162,6 +2142,7 @@ fn core_request(runtime: &DesktopRuntime, method: &str, path: &str) -> Result<()
         Err(response.lines().next().unwrap_or("No HTTP response").into())
     }
 }
+
 
 fn core_request_json(
     runtime: &DesktopRuntime,
@@ -3216,6 +2197,16 @@ fn core_request_json(
     serde_json::from_str(body).map_err(|error| format!("Invalid voice model response: {error}"))
 }
 
+
+fn core_shutdown_request(runtime: &DesktopRuntime) -> Result<(), String> {
+    core_request(runtime, "POST", "/internal/shutdown")
+}
+
+
+fn core_health_is_ready(runtime: &DesktopRuntime) -> bool {
+    core_request(runtime, "GET", "/health").is_ok()
+}
+
 fn avatar_overlay_visibility_request(
     runtime: &DesktopRuntime,
     visible: bool,
@@ -3263,24 +2254,3 @@ fn avatar_in_app_visibility_request(runtime: &DesktopRuntime, visible: bool) -> 
     }
 }
 
-fn avatar_sleep_request(runtime: &DesktopRuntime, sleep: bool) -> Result<(), String> {
-    let address = runtime.api_base_url.trim_start_matches("http://");
-    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .map_err(|error| error.to_string())?;
-    let body = format!(r#"{{"sleep":{sleep}}}"#);
-    let request = format!("POST /avatar/sleep HTTP/1.1\r\nHost: {address}\r\nX-NeuroAsist-Token: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", runtime.api_token, body.len());
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| error.to_string())?;
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|error| error.to_string())?;
-    if response.starts_with("HTTP/1.1 2") {
-        Ok(())
-    } else {
-        Err(response.lines().next().unwrap_or("No HTTP response").into())
-    }
-}

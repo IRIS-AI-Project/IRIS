@@ -1,4 +1,4 @@
-//! Positions the transparent desktop host and, in the 3D profile, the Unity window.
+//! Positions the transparent Iris Pixel (2D) desktop avatar host.
 use crate::DesktopState;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -69,7 +69,7 @@ impl Default for Config {
             visible: true,
             always_on_top: true,
             locked: false,
-            desktop_mode: if cfg!(feature = "unity-avatar") { "waist" } else { "full_body" }.into(),
+            desktop_mode: "full_body".into(),
             layouts: HashMap::new(),
             monitor: "primary".into(),
             x: 80.,
@@ -112,14 +112,12 @@ struct Inner {
     geometry: Option<Geometry>,
     regions: Vec<Rect>,
     gesture: Option<Gesture>,
-    window: Option<usize>,
     active: bool,
     click_through: Option<bool>,
     hovered: Option<bool>,
     last_cursor: Option<(f64, f64)>,
     topology: Vec<Monitor>,
     last_topology_check: Option<Instant>,
-    last_foreground: Option<usize>,
     physics: Option<physics::Body>,
     floors: Vec<physics::Surface>,
     window_edges: Vec<physics::Surface>,
@@ -236,7 +234,7 @@ const SPRITE_FULL_HEIGHT: f64 = 288.;
 const SPRITE_WAIST_HEIGHT: f64 = 148.;
 
 fn uses_physics(config: &Config) -> bool {
-    cfg!(windows) && !cfg!(feature = "unity-avatar") && config.desktop_mode == "full_body"
+    cfg!(windows) && config.desktop_mode == "full_body"
 }
 
 #[cfg(windows)]
@@ -294,14 +292,7 @@ fn physics_geometry(inner: &mut Inner, scale: f64) -> bool {
 }
 
 fn aspect(mode: &str) -> f64 {
-    if !cfg!(feature = "unity-avatar") {
-        return SPRITE_WIDTH / if mode == "full_body" { SPRITE_FULL_HEIGHT } else { SPRITE_WAIST_HEIGHT };
-    }
-    if mode == "full_body" {
-        0.58
-    } else {
-        0.88
-    }
+    SPRITE_WIDTH / if mode == "full_body" { SPRITE_FULL_HEIGHT } else { SPRITE_WAIST_HEIGHT }
 }
 
 pub fn resolve(config: &Config, monitors: &[Monitor]) -> Option<Geometry> {
@@ -314,13 +305,7 @@ pub fn resolve(config: &Config, monitors: &[Monitor]) -> Option<Geometry> {
         .or_else(|| monitors.first())?
         .clone();
     let a = monitor.area;
-    let default_height = if !cfg!(feature = "unity-avatar") {
-        SPRITE_WIDTH / aspect(&config.desktop_mode) / monitor.scale
-    } else if config.desktop_mode == "full_body" {
-        a.height * 0.7 / monitor.scale
-    } else {
-        config.height / monitor.scale
-    };
+    let default_height = SPRITE_WIDTH / aspect(&config.desktop_mode) / monitor.scale;
     let mut layout = saved.cloned().unwrap_or_else(|| Layout {
         monitor: monitor.id.clone(),
         x_ratio: ratio(
@@ -331,30 +316,20 @@ pub fn resolve(config: &Config, monitors: &[Monitor]) -> Option<Geometry> {
         height_dip: default_height,
     });
     layout.monitor = monitor.id.clone();
-    if cfg!(feature = "unity-avatar") {
-        layout.height_dip = layout.height_dip.clamp(160., (a.height / monitor.scale).max(160.));
-    }
-    let height = if cfg!(feature = "unity-avatar") {
-        (layout.height_dip * monitor.scale).min(a.height)
-    } else {
-        (default_height * monitor.scale).min(a.height)
-    };
+    let height = (default_height * monitor.scale).min(a.height);
     let width = (height * aspect(&config.desktop_mode)).min(a.width);
-    let mut rect = Rect {
-        x: a.x + layout.x_ratio.clamp(0., 1.) * (a.width - width),
-        y: a.y
+    let rect = Rect {
+        x: (a.x + layout.x_ratio.clamp(0., 1.) * (a.width - width)).round(),
+        y: (a.y
             + if config.desktop_mode == "waist" {
                 a.height - height
             } else {
                 layout.y_ratio.clamp(0., 1.) * (a.height - height)
-            },
+            })
+            .round(),
         width,
         height,
     };
-    if !cfg!(feature = "unity-avatar") {
-        rect.x = rect.x.round();
-        rect.y = rect.y.round();
-    }
     Some(Geometry {
         desktop_mode: config.desktop_mode.clone(),
         monitor,
@@ -399,7 +374,7 @@ pub fn create_host(app: &AppHandle) -> Result<(), String> {
         !was_active
     };
     state.wake_polling.notify_one();
-    if reactivated && !cfg!(feature = "unity-avatar") {
+    if reactivated {
         let _ = app.emit_to("desktop_avatar", "desktop-avatar-reactivated", ());
     }
     if !state.polling.swap(true, Ordering::SeqCst) {
@@ -451,7 +426,7 @@ pub fn create_host(app: &AppHandle) -> Result<(), String> {
 pub fn visible_geometry(app: &AppHandle) -> Option<Geometry> {
     let state = app.state::<DesktopAvatarState>();
     let inner = state.inner.lock().ok()?;
-    if inner.active && inner.config.visible && (!cfg!(feature = "unity-avatar") || inner.window.is_some()) {
+    if inner.active && inner.config.visible {
         inner.geometry.clone()
     } else {
         None
@@ -463,14 +438,12 @@ pub fn detach(app: &AppHandle) {
     {
         let mut inner = state.inner.lock().unwrap();
         inner.active = false;
-        inner.window = None;
         inner.gesture = None;
         inner.physics = None;
         inner.regions.clear();
         inner.click_through = None;
         inner.hovered = None;
         inner.last_cursor = None;
-        inner.last_foreground = None;
     }
     if let Some(host) = app.get_webview_window("desktop_avatar") {
         let _ = host.emit("text-editor-close-requested", ());
@@ -479,103 +452,15 @@ pub fn detach(app: &AppHandle) {
     }
 }
 
-pub fn attach(app: &AppHandle, window: usize) -> Result<(), String> {
-    crate::attach_native_avatar_window(app, window, "desktop_avatar")?;
-    app.state::<DesktopAvatarState>()
-        .inner
-        .lock()
-        .unwrap()
-        .window = Some(window);
-    apply(app)
-}
-
-#[cfg(windows)]
-fn maintain_native_z_order(
-    host: windows::Win32::Foundation::HWND,
-    avatar: windows::Win32::Foundation::HWND,
-    always_on_top: bool,
-    foreground_changed: bool,
-) -> Result<bool, String> {
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    unsafe {
-        if !IsWindow(Some(host)).as_bool() || !IsWindow(Some(avatar)).as_bool() {
-            return Ok(false);
-        }
-        // Tauri's is_always_on_top() reads cached window flags. Windows can
-        // demote an owned popup and its owner without updating that cache.
-        let is_topmost =
-            |window| GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-        let repair = is_topmost(host) != always_on_top || is_topmost(avatar) != always_on_top;
-        if !repair && !(always_on_top && foreground_changed) {
-            return Ok(false);
-        }
-        // Restore the owner first, then Unity above it. Reassert on app
-        // switches too: another topmost app can cover a still-topmost avatar.
-        // Never activate, move, resize, or show either window here.
-        for window in [host, avatar] {
-            SetWindowPos(
-                window,
-                Some(if always_on_top {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                }),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        Ok(true)
-    }
-}
-
-#[cfg(windows)]
-fn maintain_z_order(app: &AppHandle) {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::GetForegroundWindow};
-    let foreground = unsafe { GetForegroundWindow() }.0 as usize;
-    let state = app.state::<DesktopAvatarState>();
-    let (window, always_on_top, foreground_changed) = {
-        let inner = state.inner.lock().unwrap();
-        if !inner.active || !inner.config.visible {
-            return;
-        }
-        let Some(window) = inner.window else { return };
-        (
-            window,
-            inner.config.always_on_top,
-            inner.last_foreground != Some(foreground),
-        )
-    };
-    let Some(host) = app.get_webview_window("desktop_avatar") else {
-        return;
-    };
-    let Ok(host) = host.hwnd() else { return };
-    // Release the controller mutex before cross-thread native window calls.
-    if maintain_native_z_order(
-        host,
-        HWND(window as *mut _),
-        always_on_top,
-        foreground_changed,
-    )
-    .is_ok()
-    {
-        state.inner.lock().unwrap().last_foreground = Some(foreground);
-    }
-}
-
 fn apply(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<DesktopAvatarState>();
     // Native Tauri operations can wait for the UI thread. Never hold the
     // controller mutex while dispatching: an IPC handler may need that mutex.
-    let (config, geometry, window, active) = {
+    let (config, geometry, active) = {
         let inner = state.inner.lock().unwrap();
         (
             inner.config.clone(),
             inner.geometry.clone(),
-            inner.window,
             inner.active,
         )
     };
@@ -602,7 +487,7 @@ fn apply(app: &AppHandle) -> Result<(), String> {
         host.set_always_on_top(config.always_on_top)
             .map_err(|e| e.to_string())?;
     }
-    let show = config.visible && (!cfg!(feature = "unity-avatar") || window.is_some());
+    let show = config.visible;
     if host.is_visible().ok() != Some(show) {
         let _ = host.emit("desktop-avatar-render-visible", show);
         // Keep the native window and WebView2 visibility lifecycle aligned.
@@ -611,31 +496,6 @@ fn apply(app: &AppHandle) -> Result<(), String> {
         } else {
             let _ = host.emit("text-editor-close-requested", ());
             let _ = host.hide();
-        }
-    }
-    #[cfg(windows)]
-    if let Some(window) = window {
-        use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
-        let r = g.rect;
-        unsafe {
-            SetWindowPos(
-                HWND(window as *mut _),
-                Some(if config.always_on_top {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                }),
-                r.x.round() as i32,
-                r.y.round() as i32,
-                r.width.round() as i32,
-                r.height.round() as i32,
-                SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE,
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = ShowWindowAsync(
-                HWND(window as *mut _),
-                if show { SW_SHOWNA } else { SW_HIDE },
-            );
         }
     }
     let mut rendered = g.clone();
@@ -681,8 +541,6 @@ fn tick(app: &AppHandle) {
             return;
         }
         crate::text_editor::poll_avatar_source(app);
-        // Z-order maintenance must run even when geometry and cursor stay still.
-        maintain_z_order(app);
         let mut point = POINT::default();
         if unsafe { GetCursorPos(&mut point) }.is_err() {
             return;
@@ -769,46 +627,22 @@ fn tick(app: &AppHandle) {
         if let (Some(gesture), Some(mut g)) = (inner.gesture.clone(), inner.geometry.clone()) {
             let dx = point.x as f64 - gesture.cursor.0;
             let dy = point.y as f64 - gesture.cursor.1;
-            if gesture.kind == "resize" {
-                let a = aspect(&g.desktop_mode);
-                let desired =
-                    (gesture.rect.height + (dx * a - dy) / (a * a + 1.)) / g.monitor.scale;
-                g.layout.height_dip = desired.clamp(160., g.monitor.area.height / g.monitor.scale);
-                // Keep the bottom centre still during proportional resizing.
-                let h = g.layout.height_dip * g.monitor.scale;
-                let w = h * aspect(&g.desktop_mode);
-                g.layout.x_ratio = ratio(
-                    gesture.rect.x + gesture.rect.width / 2. - w / 2. - g.monitor.area.x,
-                    g.monitor.area.width - w,
-                );
-                g.layout.y_ratio = ratio(
-                    gesture.rect.y + gesture.rect.height - h - g.monitor.area.y,
-                    g.monitor.area.height - h,
-                );
-            } else {
-                let x = gesture.rect.x + dx;
-                let y = gesture.rect.y + dy;
-                if !cfg!(feature = "unity-avatar") || g.desktop_mode == "full_body" {
-                    if let Some(next) = gesture_displays
-                        .iter()
-                        .find(|m| m.area.contains(point.x as f64, point.y as f64))
-                    {
-                        g.monitor = next.clone();
-                    }
-                }
-                let h = if cfg!(feature = "unity-avatar") {
-                    (g.layout.height_dip * g.monitor.scale).min(g.monitor.area.height)
-                } else {
-                    g.rect.height
-                };
-                let w = h * aspect(&g.desktop_mode);
-                g.layout.x_ratio = ratio(x - g.monitor.area.x, g.monitor.area.width - w);
-                g.layout.y_ratio = if g.desktop_mode == "waist" {
-                    1.
-                } else {
-                    ratio(y - g.monitor.area.y, g.monitor.area.height - h)
-                };
+            let x = gesture.rect.x + dx;
+            let y = gesture.rect.y + dy;
+            if let Some(next) = gesture_displays
+                .iter()
+                .find(|m| m.area.contains(point.x as f64, point.y as f64))
+            {
+                g.monitor = next.clone();
             }
+            let h = g.rect.height;
+            let w = h * aspect(&g.desktop_mode);
+            g.layout.x_ratio = ratio(x - g.monitor.area.x, g.monitor.area.width - w);
+            g.layout.y_ratio = if g.desktop_mode == "waist" {
+                1.
+            } else {
+                ratio(y - g.monitor.area.y, g.monitor.area.height - h)
+            };
             g.layout.monitor = g.monitor.id.clone();
             inner
                 .config
@@ -976,9 +810,7 @@ pub async fn configure_desktop_avatar(
     ) {
         physics.scale = scale;
     }
-    if !cfg!(feature = "unity-avatar") {
-        let _ = app.emit_to("desktop_avatar", "desktop-avatar-render-visible", active && visible && geometry.is_some());
-    }
+    let _ = app.emit_to("desktop_avatar", "desktop-avatar-render-visible", active && visible && geometry.is_some());
     Ok(geometry)
 }
 
@@ -1017,7 +849,7 @@ pub fn begin_desktop_avatar_transform(
         if inner.config.locked {
             return Err("Avatar placement is locked".into());
         }
-        if kind != "move" && !(kind == "resize" && cfg!(feature = "unity-avatar")) {
+        if kind != "move" {
             return Err("Unknown transform".into());
         }
         let now = Instant::now();
@@ -1093,7 +925,6 @@ pub fn destroy_host(app: &AppHandle) {
     }
     if let Ok(mut inner) = app.state::<DesktopAvatarState>().inner.lock() {
         inner.active = false;
-        inner.window = None;
     }
 }
 
@@ -1107,123 +938,6 @@ mod tests {
 
         let saved: Config = serde_json::from_value(serde_json::json!({ "locked": true })).unwrap();
         assert!(saved.locked);
-    }
-
-    #[cfg(windows)]
-    mod z_order {
-        use super::*;
-        use windows::{
-            core::w,
-            Win32::{
-                Foundation::{HWND, RECT},
-                UI::WindowsAndMessaging::*,
-            },
-        };
-
-        struct TestWindow(HWND);
-        impl TestWindow {
-            fn new(owner: Option<HWND>) -> Self {
-                Self(unsafe {
-                    CreateWindowExW(
-                        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                        w!("STATIC"),
-                        w!("Iris z-order regression"),
-                        WS_POPUP,
-                        -32000,
-                        -32000,
-                        64,
-                        64,
-                        owner,
-                        None,
-                        None,
-                        None,
-                    )
-                    .unwrap()
-                })
-            }
-            fn topmost(&self) -> bool {
-                unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
-            }
-            fn bounds(&self) -> (i32, i32, i32, i32) {
-                let mut rect = RECT::default();
-                unsafe { GetWindowRect(self.0, &mut rect).unwrap() };
-                (rect.left, rect.top, rect.right, rect.bottom)
-            }
-        }
-        impl Drop for TestWindow {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = DestroyWindow(self.0);
-                }
-            }
-        }
-
-        #[test]
-        fn repairs_native_demotion_without_geometry_visibility_or_focus_changes() {
-            let host = TestWindow::new(None);
-            let avatar = TestWindow::new(Some(host.0));
-            let foreground = unsafe { GetForegroundWindow() };
-            let bounds = (host.bounds(), avatar.bounds());
-            assert!(maintain_native_z_order(host.0, avatar.0, true, false).unwrap());
-            unsafe {
-                SetWindowPos(
-                    avatar.0,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                )
-                .unwrap();
-            }
-            assert!(!avatar.topmost());
-            assert!(maintain_native_z_order(host.0, avatar.0, true, false).unwrap());
-            assert!(host.topmost() && avatar.topmost());
-            assert!(!maintain_native_z_order(host.0, avatar.0, true, false).unwrap());
-            assert_eq!((host.bounds(), avatar.bounds()), bounds);
-            assert_eq!(unsafe { GetForegroundWindow() }, foreground);
-            assert!(!unsafe { IsWindowVisible(host.0) }.as_bool());
-            assert!(!unsafe { IsWindowVisible(avatar.0) }.as_bool());
-        }
-
-        #[test]
-        fn app_switch_restores_order_above_another_topmost_window() {
-            let host = TestWindow::new(None);
-            let avatar = TestWindow::new(Some(host.0));
-            let other = TestWindow::new(None);
-            maintain_native_z_order(host.0, avatar.0, true, false).unwrap();
-            unsafe {
-                SetWindowPos(
-                    other.0,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                )
-                .unwrap();
-            }
-            assert!(host.topmost() && avatar.topmost());
-            assert!(maintain_native_z_order(host.0, avatar.0, true, true).unwrap());
-            // EnumWindows follows native Z-order, including these hidden fixtures.
-            let mut next = unsafe { GetWindow(avatar.0, GW_HWNDNEXT) }.ok();
-            while next.is_some_and(|window| window != other.0) {
-                next = unsafe { GetWindow(next.unwrap(), GW_HWNDNEXT) }.ok();
-            }
-            assert_eq!(next, Some(other.0));
-        }
-
-        #[test]
-        fn disabled_preference_demotes_both_windows_and_does_not_raise_on_app_switch() {
-            let host = TestWindow::new(None);
-            let avatar = TestWindow::new(Some(host.0));
-            maintain_native_z_order(host.0, avatar.0, true, false).unwrap();
-            assert!(maintain_native_z_order(host.0, avatar.0, false, false).unwrap());
-            assert!(!host.topmost() && !avatar.topmost());
-            assert!(!maintain_native_z_order(host.0, avatar.0, false, true).unwrap());
-        }
     }
 
     fn display() -> Monitor {
@@ -1269,18 +983,13 @@ mod tests {
             },
         );
         let g = resolve(&c, &[display()]).unwrap();
-        if cfg!(feature = "unity-avatar") {
-            assert_eq!(g.rect.height, 600.);
-            assert_eq!(g.rect.y, 132.);
-        } else {
-            assert_eq!(g.rect.width, SPRITE_WIDTH);
-            assert_eq!(g.rect.height, SPRITE_FULL_HEIGHT);
-            assert_eq!(g.rect.y, 226.);
-            c.desktop_mode = "waist".into();
-            let chest = resolve(&c, &[display()]).unwrap();
-            assert_eq!(chest.rect.width, SPRITE_WIDTH);
-            assert_eq!(chest.rect.height, SPRITE_WAIST_HEIGHT);
-        }
+        assert_eq!(g.rect.width, SPRITE_WIDTH);
+        assert_eq!(g.rect.height, SPRITE_FULL_HEIGHT);
+        assert_eq!(g.rect.y, 226.);
+        c.desktop_mode = "waist".into();
+        let chest = resolve(&c, &[display()]).unwrap();
+        assert_eq!(chest.rect.width, SPRITE_WIDTH);
+        assert_eq!(chest.rect.height, SPRITE_WAIST_HEIGHT);
         assert_eq!(g.layout.height_dip, 400.);
     }
     #[test]

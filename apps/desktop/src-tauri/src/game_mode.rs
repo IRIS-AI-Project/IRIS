@@ -317,9 +317,9 @@ fn managed_pids(app: &AppHandle) -> Vec<u32> {
             pids.push(child.id());
         }
     }
-    if let Ok(avatar) = state.avatar.lock() {
-        if let Some(avatar) = &*avatar {
-            pids.push(avatar.child.id());
+    if let Ok(bloom) = state.bloom_process.lock() {
+        if let Some(bloom) = &*bloom {
+            pids.push(bloom.id());
         }
     }
     pids

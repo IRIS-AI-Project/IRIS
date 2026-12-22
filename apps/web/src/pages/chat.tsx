@@ -4,7 +4,6 @@ import { BackgroundConversationControls, BackgroundConversationExpandButton } fr
 import { useDockScale } from "../components/useDockScale";
 import { ChatWelcomeScenery } from "../components/ChatWelcomeScenery";
 import { ChatWelcomePortrait } from "../components/ChatWelcomePortrait";
-import { useAvatarPresentation } from "../components/useAvatarPresentation";
 import { useDesktopConversationBridge, DOCUMENT_CHANGED } from "../desktop-avatar-bridge";
 import { requestJson } from "../api";
 import { openEditor } from "../skills/api";
@@ -19,9 +18,8 @@ import { canSelectAudioOutput, setAudioElementOutput } from "../audio-devices";
 import { BrowserVadRecorder, PcmInputClient } from "../vad";
 import { useShortcutCommands, useShortcutBindings, formatBinding } from "../shortcuts";
 import { DocumentAttachment } from "../components/DocumentAttachment";
-import { isDesktopApp, isUnityAvatarBuild, type AvatarHostStatus } from "../desktop";
+import { isDesktopApp, type AvatarHostStatus } from "../desktop";
 import { AppDialog } from "../components/AppDialog";
-import { InAppAvatarHost } from "../components/InAppAvatarHost";
 import { IrisPortalBackground } from "../components/IrisPortalBackground";
 import { IrisSubtitles } from "../components/IrisSubtitles";
 import { ConversationSurface } from "../components/ConversationSurface";
@@ -686,20 +684,19 @@ export function ChatPage({
   // avatar remains visually in sync but its Unity AudioSource is muted by the
   // backend, so the browser is the only audible playback owner.
   const routeAvatarAudioThroughDesktop = Boolean(selectedOutputDeviceId && canSelectAudioOutput());
-  const unityAvatar = isUnityAvatarBuild();
   const avatarOwnsAudio = Boolean(
-    (!isDesktopApp() || unityAvatar)
+    !isDesktopApp()
     && avatarStatus?.enabled
     && avatarStatus.client_count > 0
     && !routeAvatarAudioThroughDesktop,
   );
 
   useEffect(() => {
-    if (!avatarStatus?.enabled || (isDesktopApp() && !unityAvatar)) return;
+    if (!avatarStatus?.enabled || isDesktopApp()) return;
     muteQueueRef.current = muteQueueRef.current.catch(() => {}).then(() => requestJson("/avatar/audio/mute", {
       method: "POST", body: JSON.stringify({muted: soundMuted}),
     })).catch(() => setError("Не удалось применить выключение звука к аватару."));
-  }, [soundMuted, selectedOutputDeviceId, avatarStatus?.enabled, avatarStatus?.client_count, unityAvatar]);
+  }, [soundMuted, selectedOutputDeviceId, avatarStatus?.enabled, avatarStatus?.client_count]);
 
   useEffect(() => {
     avatarOwnsAudioRef.current = avatarOwnsAudio;
@@ -1865,10 +1862,9 @@ export function ChatPage({
 
   const isDialogActive = isStarted || messages.length > 0 || liveConversation;
   const showConversationAvatar = isDialogActive && showInAppAvatar && isActive;
-  useAvatarPresentation(showConversationAvatar && unityAvatar, avatarHostStatus?.phase);
   const microphoneActive = liveConversation && !microphoneMuted;
   const spriteExpression = irisExpression(voiceState, loading, microphoneActive, soundMuted);
-  const spriteMouth = useIrisMouth(!unityAvatar && spriteExpression === "speaking", activeAudioElement, livePlayerRef);
+  const spriteMouth = useIrisMouth(spriteExpression === "speaking", activeAudioElement, livePlayerRef);
 
   const handleStart = async (event?: React.MouseEvent<HTMLElement>) => {
     if (event) animateButtonPress(event.currentTarget);
@@ -2072,14 +2068,12 @@ export function ChatPage({
         showInAppAvatar={showConversationAvatar}
         isActive={isActive}
       />
-      {showConversationAvatar && (unityAvatar ? (
-        <InAppAvatarHost status={avatarHostStatus} onRetry={onRetryAvatar} suspended={avatarSuspended} />
-      ) : (
+      {showConversationAvatar && (
         <div className="in-app-avatar-stage in-app-avatar-stage-2d" style={{ visibility: avatarSuspended ? "hidden" : undefined }}>
           <IrisSprite visible={!avatarSuspended} chest expression={spriteExpression} mouth={spriteMouth} />
         </div>
-      ))}
-      {settings?.avatar_placement === "desktop_overlay" && isActive && (
+      )}
+      {(settings?.avatar_engine ?? "2d") === "2d" && settings?.avatar_placement === "desktop_overlay" && isActive && (
         <div className="chat-avatar-away">
           <img
             src="/brand/iris-avatar-away.png"

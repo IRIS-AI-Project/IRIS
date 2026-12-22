@@ -47,9 +47,9 @@ export function getStartupProgress(
       ? { ...component, state: "deferred" as const } : component),
   ];
   if (waitingForAvatar || (avatar?.placement === "in_app" && avatar.visible)) {
-    components.push({ id: "avatar", label: "3D-аватар", state: avatar?.phase === "failed" || avatar?.phase === "not_configured" ? "failed"
+    components.push({ id: "avatar", label: "Аватар", state: avatar?.phase === "failed" || avatar?.phase === "not_configured" ? "failed"
       : avatar?.phase === "ready" ? "ready" : waitingForAvatar ? "loading" : "inactive",
-      activity: avatar?.phase === "warming" ? "Подготавливаю первый кадр аватара" : "Запускаю 3D-аватар" });
+      activity: avatar?.phase === "warming" ? "Подготавливаю первый кадр аватара" : "Запускаю аватар" });
   }
   const stage = getStartupStage(coreStatus, readiness, waitingForAvatar, readinessUnavailable);
   const complete = stage === 3;

@@ -248,7 +248,7 @@ export type AvatarOverlaySettings = {
 };
 
 export type AvatarPlacement = "desktop_overlay" | "in_app";
-export type AvatarEngine = "2d" | "3d" | "bloom";
+export type AvatarEngine = "2d" | "bloom" | "none";
 export type AvatarQuality = "low" | "medium" | "high";
 export type InterfaceLocale = "ru" | "en";
 

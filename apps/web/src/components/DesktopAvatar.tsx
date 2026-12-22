@@ -13,10 +13,9 @@ import { ConfirmationRim } from "./ConfirmationRim";
 import { buttonSeed } from "./buttonMaterial";
 import { FigmaMicIcon, FigmaHeadphonesIcon } from "../FigmaIcons";
 import { IconInterfaceCross,
-  IconMailChatBubbleTextSquare, IconInterfacePageControllerSettings, IconInterfaceArrowUp, IconInterfaceArrowUpRight } from "../CustomIcons";
+  IconMailChatBubbleTextSquare, IconInterfacePageControllerSettings, IconInterfaceArrowUp } from "../CustomIcons";
 import { animate, prefersReducedMotion } from "../animations/core";
 import { usePresence } from "../animations/usePresence";
-import { isUnityAvatarBuild } from "../desktop";
 import { type IrisFacing, type IrisPose } from "../iris-poses";
 import { Disclosure } from "./Disclosure";
 import { IrisSprite, irisExpression } from "./IrisSprite";
@@ -52,7 +51,6 @@ function AvatarControl({ children, active = false }: { children: ReactNode; acti
 
 export function DesktopAvatar() {
   const [overlay, setOverlay] = useState<AvatarOverlaySettings | null>(null);
-  const unity = isUnityAvatarBuild();
   const [renderVisible, setRenderVisible] = useState(false);
   const [geometry, setGeometry] = useState<DesktopAvatarGeometry | null>(null);
   const [conversation, setConversation] = useState<Snapshot>(empty);
@@ -273,7 +271,7 @@ export function DesktopAvatar() {
   const controls=desktopAvatarControls(visualRect,work);
   const position=placePanel(visualRect, (displayChat ? 276 : 296)+(controls.size-44)*5, panelHeight, work);
   const poseState = useIrisDesktopPose({
-    enabled: !unity && geometry?.desktop_mode === "full_body" && Boolean(overlay?.visible),
+    enabled: geometry?.desktop_mode === "full_body" && Boolean(overlay?.visible),
     physics: geometry?.physics,
     desktopMode: geometry?.desktop_mode ?? "full_body",
     rect,
@@ -446,22 +444,19 @@ export function DesktopAvatar() {
   }} onFocusCapture={event => setFocused((event.target as HTMLElement).matches(":focus-visible") || Boolean(panel.current?.contains(event.target as Node)))} onBlurCapture={event => {
     if(!event.currentTarget.contains(event.relatedTarget as Node)) setFocused(false);
   }}>
-    {!unity && <IrisSprite visible={renderVisible && overlay.visible} chest={geometry.desktop_mode === "waist"}
+    <IrisSprite visible={renderVisible && overlay.visible} chest={geometry.desktop_mode === "waist"}
       pose={geometry.desktop_mode === "waist" ? "idle" : poseState.pose} facing={poseState.facing}
       grounded={poseState.debugPose === "auto" && (
         physicsPose === "standing" || (physicsPose === "settling" && poseState.autoPose === "idle") ||
         ((physicsPose === "sitting" || physicsPose === "lying") && (physics?.ground_offset ? "window" : true)))}
       angle={poseState.debugPose === "auto" ? physics?.angle : undefined} pixelSnap
-      expression={expression} mouth={conversation.mouth} style={style(rect)} />}
+      expression={expression} mouth={conversation.mouth} style={style(rect)} />
     <div data-avatar-interactive={overlay.locked || geometry.physics ? undefined : true} className={`desktop-avatar-hit${overlay.locked?" is-locked":""}`}
       style={{...style(visualRect),
         top: visualRect.y + (physicsPose === "lying" ? visualRect.height / 2 : 0),
         height: physicsPose === "lying" ? visualRect.height / 2 : visualRect.height,
         transform: physics?.angle ? `rotate(${physics.angle}rad)` : undefined}}
       onPointerDown={event => {if(event.button===0) startTransform("move", event);}} aria-label="Переместить Iris" />
-    {unity && visible && !overlay.locked && <button data-avatar-interactive type="button" className="desktop-avatar-resize"
-      style={{left:rect.x+rect.width-16,top:rect.y+4}} aria-label="Изменить размер Iris"
-      onPointerDown={event => {event.preventDefault(); if(event.button===0) startTransform("resize");}}><IconInterfaceArrowUpRight size={18} aria-hidden="true"/></button>}
     {captions && <div ref={captionElement} className="desktop-avatar-captions desktop-avatar-glass" style={style(caption)} role="region" aria-label="Субтитры Iris" data-i18n-skip>
       <p>{subtitleCue}</p></div>}
     <div ref={presence.ref} hidden={!presence.present} inert={!visible || undefined} className="desktop-avatar-controls"
@@ -531,7 +526,7 @@ export function DesktopAvatar() {
           <div hidden={displayChat} className="desktop-tools">
             {editor && <QuickTextActions skill={editor} voiceSession={voiceEditor} />}
             <DocumentAttachment variant="desktop" sessionId={conversation.session_id} disabled={!ready || conversation.loading} onBusyChange={onFileBusy} onInteractionChange={onPickerInteraction}/>
-            {!unity && geometry.desktop_mode === "full_body" && (
+            {geometry.desktop_mode === "full_body" && (
               <Disclosure materialKey="desktop.pose-debug" label="Позы 2D (отладка)" className="desktop-pose-debug">
                 <div className="desktop-pose-debug-body">
                   <div className="desktop-pose-debug-row" role="group" aria-label="Выбор позы 2D">

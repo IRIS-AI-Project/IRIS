@@ -32,7 +32,6 @@ import { StartupScreen } from "./components/StartupScreen";
 import { IrisLoader } from "./components/IrisLoader";
 import { WindowChrome } from "./components/WindowChrome";
 import { WindowSettings } from "./components/WindowSettings";
-import { shouldWaitForInAppAvatar, type AvatarHostStatus } from "./desktop";
 
 beforeEach(() => {
   windowApi.label = "main";
@@ -198,30 +197,5 @@ describe("эталонное окно", () => {
     expect(screen.getByRole("switch")).toBeChecked();
     await act(async () => completeRead({ ...payload, locked: false }));
     expect(screen.getByRole("switch")).toBeChecked();
-  });
-});
-
-describe("avatar startup gate", () => {
-  const status = (
-    phase: AvatarHostStatus["phase"],
-    placement: AvatarHostStatus["placement"] = "in_app",
-  ): AvatarHostStatus => ({
-    placement,
-    running: phase !== "failed",
-    embedded: phase === "warming" || phase === "ready",
-    visible: true,
-    ready: phase === "ready",
-    phase,
-    error: phase === "failed" ? "timeout" : null,
-  });
-
-  it("ждёт только видимый in-app renderer в состоянии прогрева", () => {
-    expect(shouldWaitForInAppAvatar(true, null)).toBe(true);
-    expect(shouldWaitForInAppAvatar(true, status("starting"))).toBe(true);
-    expect(shouldWaitForInAppAvatar(true, status("warming"))).toBe(true);
-    expect(shouldWaitForInAppAvatar(true, status("ready"))).toBe(false);
-    expect(shouldWaitForInAppAvatar(true, status("failed"))).toBe(false);
-    expect(shouldWaitForInAppAvatar(true, status("starting", "desktop_overlay"))).toBe(false);
-    expect(shouldWaitForInAppAvatar(false, null)).toBe(false);
   });
 });

@@ -949,6 +949,7 @@ export function SettingsPage({
         <ViewActivity mode={activeSection === "avatar" || activeSection === "developer" && developerModeEnabled ? "visible" : "hidden"}><div hidden={activeSection !== "avatar" && !(activeSection === "developer" && developerModeEnabled)}>
           <AvatarControls diagnostics={activeSection === "developer"}
             avatarStatus={avatarStatus}
+            avatarEngine={settings.avatar_engine ?? "2d"}
             overlay={avatarOverlay}
             placement={settings.avatar_placement}
             inAppVisible={settings.avatar_in_app_visible}

@@ -1,6 +1,5 @@
-//! Avatar compatibility service for `/avatar/*` REST endpoints and `/ws/avatar` v1/v2.
-//! Allows both the 2D desktop host and the optional Unity 3D Player to connect directly
-//! to Rust Core without Python.
+//! External avatar protocol service for `/avatar/*` REST endpoints and `/ws/avatar` v1/v2.
+//! Preserves protocol compatibility so future renderers can connect directly to Rust Core.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;

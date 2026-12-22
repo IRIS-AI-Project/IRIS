@@ -71,7 +71,7 @@ export const PRODUCT_TRANSLATIONS: readonly (readonly [string, string])[] = [
   ["Подготавливаю голос и аватар", "Preparing voice and avatar"],
   ["Подготавливаю голосовые сервисы", "Preparing voice services"],
   ["Подготавливаю первый кадр аватара", "Preparing the avatar's first frame"],
-  ["Запускаю 3D-аватар", "Starting the 3D avatar"],
+  ["Запускаю аватар", "Starting the avatar"],
   ["Iris готова · часть функций недоступна", "Iris is ready · some features are unavailable"],
   ["Iris запущена · сведения о сервисах недоступны", "Iris has started · service details are unavailable"],
   ["Всё готово к разговору", "Ready to talk"],

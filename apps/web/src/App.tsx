@@ -16,7 +16,7 @@ import { acknowledgeChangelog, CHANGELOG_NOTICE_ID, watchChangelogNotice } from 
 import { useShortcutCommands } from "./shortcuts";
 import type { SearchFocus } from "./search-navigation";
 import { ReminderDelivery } from "./components/ReminderDelivery";
-import { configureAvatarPlacement, confirmMainHide, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, isUnityAvatarBuild, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, listenForPrepareHide, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
+import { configureAvatarPlacement, confirmMainHide, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, listenForPrepareHide, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { StartupScreen } from "./components/StartupScreen";
 import { getStartupProgress, getStartupStage } from "./startup";
@@ -496,8 +496,9 @@ function MainApp() {
     return () => { disposed = true; stop?.(); };
   }, [desktopManaged]);
 
+  const avatarEngine = settings?.avatar_engine === "bloom" || settings?.avatar_engine === "none" ? settings.avatar_engine : "2d";
   const avatarPlacement = settings?.avatar_placement;
-  const avatarInChat = avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true)
+  const avatarInChat = avatarEngine === "2d" && avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true)
     && !window.__NEUROASIST_DESKTOP_CONFIG__?.safeMode && avatarHostStatus?.phase !== "disabled";
   const avatarStarting = !avatarHostStatus || avatarHostStatus.phase === "starting" || avatarHostStatus.phase === "warming";
   const shouldCheckAvatar = !isClosing && desktopManaged && avatarStarting && (showStartup || (activeView === "chat" && avatarInChat));
@@ -518,7 +519,7 @@ function MainApp() {
     return () => { disposed = true; window.clearTimeout(timer); };
   }, [shouldCheckAvatar]);
 
-  const isWaitingForAvatar = shouldWaitForInAppAvatar(desktopManaged && isUnityAvatarBuild(), avatarHostStatus);
+  const isWaitingForAvatar = false;
   const [managedModels, setManagedModels] = useState<ManagedModel[]>([]);
   const refreshManagedModels = useCallback(async () => {
     const epoch = readinessEpoch.current;

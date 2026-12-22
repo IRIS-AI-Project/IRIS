@@ -7,7 +7,7 @@ import { useMaterialFeedback } from "../components/useMaterialFeedback";
 import { CustomSelect } from "../components/CustomSelect";
 
 import { useEffect, useRef, useState } from "react";
-import { isDesktopApp, isUnityAvatarBuild, configureAvatarEngine } from "../desktop";
+import { isDesktopApp, configureAvatarEngine } from "../desktop";
 import { getDesktopAvatarMonitors, type DesktopMonitor } from "../desktop-avatar";
 import { IconInterfaceSparkles as Sparkles, IconInterfaceRefresh as RefreshCw } from "../CustomIcons";
 
@@ -95,21 +95,23 @@ function AvatarOptionCard({
 export function AvatarControls({
   diagnostics = false,
   avatarStatus,
+  avatarEngine = "2d",
   overlay: initialOverlay,
   placement,
   inAppVisible,
-  inAppQuality,
-  desktopQuality,
+  inAppQuality: _inAppQuality,
+  desktopQuality: _desktopQuality,
   interfaceLocale,
-  developerMode = false,
-  onUnlockRequest,
+  developerMode: _developerMode = false,
+  onUnlockRequest: _onUnlockRequest,
   onRefresh,
   onOverlayChanged,
   onSettingsChanged,
-  onOpenQaStudio,
+  onOpenQaStudio: _onOpenQaStudio,
 }: {
   diagnostics?: boolean;
   avatarStatus: AvatarStatusResponse | null;
+  avatarEngine?: AvatarEngine | "3d";
   overlay: AvatarOverlaySettings | null;
   placement: AvatarPlacement;
   inAppVisible: boolean;
@@ -123,11 +125,6 @@ export function AvatarControls({
   onSettingsChanged: (settings: PublicSettings) => void;
   onOpenQaStudio?: () => void;
 }) {
-  const defaultTestPhrase = interfaceLocale === "en" ? "Avatar test." : "Проверка аватара.";
-  const [phrase, setPhrase] = useState(defaultTestPhrase);
-  const [emotion, setEmotion] = useState("happy");
-  const [gesture, setGesture] = useState("greeting");
-  const [motionIntensity, setMotionIntensity] = useState(0.8);
   const [busy, setBusy] = useState(false);
   const [overlay, setOverlay] = useState<AvatarOverlaySettings | null>(initialOverlay);
   const [monitors, setMonitors] = useState<DesktopMonitor[]>([]);
@@ -137,8 +134,12 @@ export function AvatarControls({
     refresh(); window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
-  const unityAvatarBuild = isUnityAvatarBuild();
-  const [selectedEngine, setSelectedEngine] = useState<AvatarEngine>(unityAvatarBuild ? "3d" : "2d");
+  const normalizeEngine = (value?: AvatarEngine | "3d"): AvatarEngine =>
+    value === "bloom" || value === "none" ? value : "2d";
+  const [selectedEngine, setSelectedEngine] = useState<AvatarEngine>(() => normalizeEngine(avatarEngine));
+  useEffect(() => {
+    setSelectedEngine(normalizeEngine(avatarEngine));
+  }, [avatarEngine]);
   const changeEngine = async (nextEngine: AvatarEngine) => {
     if (nextEngine === selectedEngine) return;
     setBusy(true);
@@ -147,22 +148,15 @@ export function AvatarControls({
       const nextSettings = await updateRuntimeSettings({ avatar_engine: nextEngine });
       onSettingsChanged(nextSettings);
       await configureAvatarEngine(nextEngine);
-      notify.success("Настройки", nextEngine === "bloom" ? "Выбран аватар Bloom." : nextEngine === "3d" ? "Выбран 3D-аватар." : "Выбран 2D-аватар.");
+      notify.success("Настройки", nextEngine === "bloom" ? "Выбран аватар Bloom." : nextEngine === "none" ? "Аватар отключён." : "Выбран аватар Iris Pixel.");
     } catch (error) {
       notify.error("Настройки", error instanceof Error ? error.message : "Не удалось переключить вид аватара.");
     } finally { setBusy(false); }
   };
-  const showUnityDiagnostics = diagnostics && unityAvatarBuild;
-  const enabled = unityAvatarBuild ? Boolean(avatarStatus?.enabled) : isDesktopApp();
-  const client = avatarStatus?.clients[0];
-  const engine = avatarStatus?.emotion_engine;
+  const enabled = selectedEngine === "2d" && isDesktopApp();
+  void interfaceLocale;
 
   useEffect(() => { setOverlay(initialOverlay); }, [initialOverlay]);
-  useEffect(() => {
-    setPhrase((current) => current === "Проверка аватара." || current === "Avatar test."
-      ? defaultTestPhrase
-      : current);
-  }, [defaultTestPhrase]);
   useEffect(() => {
     if (initialOverlay) return;
     void getAvatarOverlay().then((nextOverlay) => {
@@ -170,20 +164,6 @@ export function AvatarControls({
       onOverlayChanged(nextOverlay);
     }).catch(() => setOverlay(null));
   }, [initialOverlay, onOverlayChanged]);
-
-  const run = async (action: () => Promise<unknown>, success: string) => {
-    if (!developerMode) return;
-    setBusy(true);
-    try {
-      await action();
-      notify.success("Настройки", success);
-      await onRefresh();
-    } catch {
-      notify.error("Настройки", "Не удалось выполнить действие с аватаром.");
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const updateOverlay = async (patch: Partial<AvatarOverlaySettings>) => {
     setBusy(true);
@@ -208,17 +188,7 @@ export function AvatarControls({
     } finally { setBusy(false); }
   };
 
-  const changeQuality = async (field: "avatar_in_app_quality" | "avatar_desktop_quality", quality: AvatarQuality) => {
-    setBusy(true);
-    try {
-      const nextSettings = await updateRuntimeSettings({ [field]: quality });
-      onSettingsChanged(nextSettings);
-    } catch (error) {
-      notify.error("Настройки", error instanceof Error ? error.message : "Не удалось сохранить качество аватара.");
-    } finally {
-      setBusy(false);
-    }
-  };
+  void avatarStatus;
 
   const changePlacement = async (nextPlacement: AvatarPlacement) => {
     if (nextPlacement === placement) return;
@@ -249,10 +219,8 @@ export function AvatarControls({
             </div>
           </div>
           <div className="settings-card-header-actions">
-            <span className={`settings-status-pill${enabled ? " is-active" : ""}`}>
-              {unityAvatarBuild
-                ? (enabled ? `${avatarStatus?.client_count ?? 0} подключено` : "Интеграция отключена")
-                : "2D"}
+            <span className={`settings-status-pill${selectedEngine !== "none" ? " is-active" : ""}`}>
+              {selectedEngine === "bloom" ? "Bloom" : selectedEngine === "none" ? "Выключен" : "Iris Pixel"}
             </span>
             <MaterialButton materialKey={"App.button-41"} className="icon-button" onClick={() => void onRefresh()} disabled={busy} aria-label="Обновить статус аватара" title="Обновить статус аватара">
               <RefreshCw size={15} />
@@ -266,8 +234,8 @@ export function AvatarControls({
             <AvatarOptionCard
               materialKey="avatar.render_mode.2d"
               name="avatar-render-mode"
-              label="2D"
-              description="Живой аватар из готовых кадров."
+              label="Iris Pixel"
+              description="Пиксельная Ирис из готовых кадров."
               checked={selectedEngine === "2d"}
               disabled={busy}
               onChange={() => void changeEngine("2d")}
@@ -282,52 +250,60 @@ export function AvatarControls({
               onChange={() => void changeEngine("bloom")}
             />
             <AvatarOptionCard
-              materialKey="avatar.render_mode.3d"
+              materialKey="avatar.render_mode.none"
               name="avatar-render-mode"
-              label="3D"
-              description={unityAvatarBuild ? "Отдельный профиль 3D-сборки." : "Временно недоступно"}
-              checked={selectedEngine === "3d"}
-              disabled={busy || !unityAvatarBuild}
-              onChange={() => void changeEngine("3d")}
+              label="Без аватара"
+              description="Скрыть аватар в диалоге и на рабочем столе."
+              checked={selectedEngine === "none"}
+              disabled={busy}
+              onChange={() => void changeEngine("none")}
             />
           </div>
         </fieldset>
 
-        <fieldset className="avatar-placement" disabled={busy}>
-          <legend>Где показывать аватар</legend>
-          <div className="avatar-placement-grid">
-            <AvatarOptionCard
-              materialKey="avatar.placement.in_app"
-              name="avatar-placement"
-              label="Внутри Iris"
-              description="В левом нижнем углу диалога."
-              checked={placement === "in_app"}
-              disabled={busy}
-              onChange={() => void changePlacement("in_app")}
-            />
-            <AvatarOptionCard
-              materialKey="avatar.placement.desktop_overlay"
-              name="avatar-placement"
-              label="На рабочем столе"
-              description="В отдельном окне поверх рабочего стола."
-              checked={placement === "desktop_overlay"}
-              disabled={busy}
-              onChange={() => void changePlacement("desktop_overlay")}
-            />
-          </div>
-        </fieldset>
+        {selectedEngine === "bloom" && (
+          <p className="settings-card-subtitle">Bloom работает как отдельный нативный маскот IrisTiny на рабочем столе и продолжает отображаться при свёрнутом окне Iris.</p>
+        )}
 
-        <div className="avatar-options">
-          <SettingsSwitch
-            checked={placement === "in_app" ? inAppVisible : (overlay?.visible ?? true)}
-            label={placement === "in_app" ? "Показывать в диалоге" : "Показывать на рабочем столе"}
-            disabled={!enabled || busy}
-            onChange={(checked) => void (placement === "in_app" ? updateInAppVisibility(checked) : updateOverlay({ visible: checked }))}
-          />
-        </div>
+        {selectedEngine === "2d" && (
+          <>
+            <fieldset className="avatar-placement" disabled={busy}>
+              <legend>Где показывать аватар</legend>
+              <div className="avatar-placement-grid">
+                <AvatarOptionCard
+                  materialKey="avatar.placement.in_app"
+                  name="avatar-placement"
+                  label="Внутри Iris"
+                  description="В левом нижнем углу диалога."
+                  checked={placement === "in_app"}
+                  disabled={busy}
+                  onChange={() => void changePlacement("in_app")}
+                />
+                <AvatarOptionCard
+                  materialKey="avatar.placement.desktop_overlay"
+                  name="avatar-placement"
+                  label="На рабочем столе"
+                  description="В отдельном окне поверх рабочего стола."
+                  checked={placement === "desktop_overlay"}
+                  disabled={busy}
+                  onChange={() => void changePlacement("desktop_overlay")}
+                />
+              </div>
+            </fieldset>
+
+            <div className="avatar-options">
+              <SettingsSwitch
+                checked={placement === "in_app" ? inAppVisible : (overlay?.visible ?? true)}
+                label={placement === "in_app" ? "Показывать в диалоге" : "Показывать на рабочем столе"}
+                disabled={!enabled || busy}
+                onChange={(checked) => void (placement === "in_app" ? updateInAppVisibility(checked) : updateOverlay({ visible: checked }))}
+              />
+            </div>
+          </>
+        )}
       </div>
 
-      {placement === "desktop_overlay" && (
+      {selectedEngine === "2d" && placement === "desktop_overlay" && (
         <div className="settings-card avatar-overlay-card" hidden={diagnostics}>
           <fieldset className="avatar-placement" disabled={!enabled || busy}>
             <legend>Вид на рабочем столе</legend>
@@ -344,10 +320,8 @@ export function AvatarControls({
               <AvatarOptionCard
                 materialKey="avatar.desktop_mode.full_body"
                 name="desktop-avatar-mode"
-                label={unityAvatarBuild ? "В полный рост" : "Целиком"}
-                description={unityAvatarBuild
-                  ? "Свободное перемещение по рабочему столу."
-                  : "Показывать Iris целиком."}
+                label="Целиком"
+                description="Показывать Iris целиком."
                 checked={(overlay?.desktop_mode ?? "full_body") === "full_body"}
                 disabled={!enabled || busy}
                 onChange={() => void updateOverlay({ desktop_mode: "full_body" })}
@@ -388,10 +362,8 @@ export function AvatarControls({
             />
             <SettingsSwitch
               checked={overlay?.locked ?? false}
-              label={unityAvatarBuild ? "Закрепить положение и размер" : "Закрепить положение"}
-              description={unityAvatarBuild
-                ? "Наведите на Iris и снимите замок, чтобы переместить её или изменить размер угловым маркером. Положение и размер каждого вида сохраняются отдельно."
-                : "Снимите замок, чтобы переместить Iris. Положение сохраняется отдельно для каждого кадрирования."}
+              label="Закрепить положение"
+              description="Снимите замок, чтобы переместить Iris. Положение сохраняется отдельно для каждого кадрирования."
               disabled={!enabled || busy}
               onChange={(checked) => void updateOverlay({ locked: checked })}
             />
@@ -405,100 +377,6 @@ export function AvatarControls({
           </div>
         </div>
       )}
-
-      <div className="settings-card avatar-quality-card" hidden={diagnostics || !unityAvatarBuild}>
-        <div className="settings-card-header">
-          <div className="settings-card-title-group">
-            <h3 className="settings-card-title">Качество изображения</h3>
-            <p className="settings-card-subtitle">Чем выше качество, тем ровнее контуры и больше нагрузка на видеокарту. Применяется сразу.</p>
-          </div>
-        </div>
-        <div className="settings-card-grid avatar-quality-grid">
-          <label htmlFor="avatar-in-app-quality">
-            Качество внутри Iris
-            <CustomSelect id="avatar-in-app-quality" value={inAppQuality} disabled={busy}
-              onChange={event => void changeQuality("avatar_in_app_quality", event.target.value as AvatarQuality)}>
-              <option value="low">Низкое</option><option value="medium">Среднее</option><option value="high">Высокое</option>
-            </CustomSelect>
-          </label>
-          <label htmlFor="avatar-desktop-quality">
-            Качество на рабочем столе
-            <CustomSelect id="avatar-desktop-quality" value={desktopQuality} disabled={busy}
-              onChange={event => void changeQuality("avatar_desktop_quality", event.target.value as AvatarQuality)}>
-              <option value="low">Низкое</option><option value="medium">Среднее</option><option value="high">Высокое</option>
-            </CustomSelect>
-          </label>
-        </div>
-      </div>
-
-      <div hidden={!showUnityDiagnostics || !developerMode} className="settings-card avatar-qa-studio-callout">
-        <div>
-          <strong style={{ display: "flex", alignItems: "center", gap: 6, color: "#fff", fontSize: "13.5px" }}>
-            <Sparkles size={15} style={{ color: "#a78bfa" }} />
-            Окно тестирования (QA Studio)
-          </strong>
-          <span style={{ display: "block", color: "rgba(255, 255, 255, 0.65)", fontSize: "12px", marginTop: 2 }}>
-            Проверка эмоций, жестов, речи и уведомлений в отдельном окне.
-          </span>
-        </div>
-        <MaterialButton materialKey={"App.button-42"}
-          type="button"
-          className="primary-button"
-          onClick={() => onOpenQaStudio?.()}
-          style={{ padding: "8px 16px", fontSize: "12px", display: "inline-flex", alignItems: "center", gap: "6px" }}
-        >
-          <Sparkles size={14} />
-          Открыть окно тестирования
-        </MaterialButton>
-      </div>
-
-      <Disclosure materialKey="avatar.technical" label="Технические данные" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!showUnityDiagnostics} className="settings-technical-details">
-        <div className="avatar-summary-grid">
-          <InfoRow label="Клиент" value={client?.client_name ?? "не подключён"} />
-          <InfoRow label="Состояние" value={client?.state ?? "Отключён"} />
-          <InfoRow label="Последний сигнал" value={client ? formatTime(client.last_heartbeat_at) : "—"} />
-          <InfoRow label="Целевая эмоция" value={engine?.target_emotion ?? "нейтральная"} />
-        </div>
-
-
-        <div className="avatar-grid" style={{ marginTop: 14 }}>
-          <InfoRow label="Протокол" value={avatarStatus ? `v${avatarStatus.protocol_version}` : "недоступен"} />
-          <InfoRow label="Профиль движения" value={client?.current_motion_profile ?? "нет данных"} />
-          <InfoRow label="Текущий жест" value={client?.current_gesture ?? "нет"} />
-          <InfoRow label="Связь с движком" value={engine ? (engine.mapping_valid ? "настроена" : "резервная") : "недоступна"} />
-        </div>
-      </Disclosure>
-
-      <Disclosure materialKey="avatar.test" label="Тест эмоций и жестов" actions={<DevBadge active={developerMode} onClick={onUnlockRequest} />} hidden={!showUnityDiagnostics || !developerMode} className="settings-technical-details">
-        <div className={`avatar-test-grid${!developerMode ? " dev-locked-field" : ""}`} style={{ marginTop: 14 }}>
-        <label>
-          Тестовая фраза
-          <input value={phrase} onChange={(event) => setPhrase(event.target.value)} disabled={!enabled || busy || !developerMode} />
-        </label>
-        <label>
-          Эмоция
-          <CustomSelect value={emotion} onChange={(event) => setEmotion(event.target.value)} disabled={!enabled || busy || !developerMode}>
-            {Object.entries(AVATAR_EMOTION_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </CustomSelect>
-        </label>
-        <label>
-          Тестовый жест
-          <CustomSelect value={gesture} onChange={(event) => setGesture(event.target.value)} disabled={!enabled || busy || !developerMode}>
-            {Object.entries(AVATAR_GESTURE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </CustomSelect>
-        </label>
-        <label>
-          Интенсивность движения {motionIntensity.toFixed(1)}
-          <input min="0" max="1" step="0.1" type="range" value={motionIntensity} onChange={(event) => setMotionIntensity(Number(event.target.value))} disabled={!enabled || busy || !developerMode} />
-        </label>
-        </div>
-        <div className="avatar-test-actions" style={{ marginTop: 16 }}>
-          <MaterialButton materialKey={"App.button-43"} className="primary-button" onClick={(e) => { animateButtonPress(e.currentTarget); void run(() => sendAvatarTestPhrase({ text: phrase, emotion }), "Тестовая фраза отправлена."); }} disabled={!enabled || busy || !developerMode || !phrase.trim()}>Отправить фразу</MaterialButton>
-          <MaterialButton materialKey={"App.button-44"} className="secondary" onClick={(e) => { animateButtonPress(e.currentTarget); void run(() => sendAvatarTestEmotion({ emotion, intensity: 1 }), "Эмоция отправлена."); }} disabled={!enabled || busy || !developerMode}>Отправить эмоцию</MaterialButton>
-          <MaterialButton materialKey={"App.button-45"} className="secondary" onClick={(e) => { animateButtonPress(e.currentTarget); void run(() => sendAvatarTestGesture({ gesture, intensity: motionIntensity, interrupt: true }), "Тестовый жест отправлен."); }} disabled={!enabled || busy || !developerMode}>Отправить жест</MaterialButton>
-          <MaterialButton materialKey={"App.button-46"} className="secondary" onClick={(e) => { animateButtonPress(e.currentTarget); void run(stopAvatar, "Движение сброшено."); }} disabled={!enabled || busy || !developerMode}>Сбросить движение</MaterialButton>
-        </div>
-      </Disclosure>
     </section>
   );
 }

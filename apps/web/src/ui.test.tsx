@@ -546,50 +546,30 @@ describe("русский интерфейс", () => {
     await waitFor(() => expect(menuButton).toHaveAttribute("aria-expanded", "false"));
   });
 
-  it("показывает картинку до начала и возвращает встроенный аватар в разговоре", async () => {
-    api.getSettings.mockResolvedValue({ ...settings, avatar_placement: "in_app" });
-    window.__NEUROASIST_DESKTOP_CONFIG__ = {
-      apiBaseUrl: "",
-      apiToken: "",
-      wsEventsUrl: "",
-      safeMode: false,
-      unityAvatar: true,
-      coreStatus: "ready",
-    };
+  it("показывает картинку до начала и возвращает Iris Pixel в разговоре", async () => {
+    api.getSettings.mockResolvedValue({ ...settings, avatar_placement: "in_app", avatar_engine: "2d" });
     const { container } = render(<App />);
 
     const chatButton = await screen.findByRole("button", { name: "Диалог" });
-    vi.stubGlobal("__TAURI_INTERNALS__", undefined);
-    mockWindows("main");
-    mockIPC(() => undefined, { shouldMockEvents: true });
-    const presentationModes = () => api.requestJson.mock.calls
-      .filter(([path]) => path === "/avatar/presentation")
-      .map(([, options]) => JSON.parse(options.body).mode);
-    try {
-      fireEvent.click(chatButton);
-      await screen.findByRole("button", { name: "Начать" });
-      expect(container.querySelector(".chat-welcome-portrait img")).toHaveAttribute("src", "/brand/iris-pixel/seated.png");
-      expect(container.querySelector(".in-app-avatar-stage")).not.toBeInTheDocument();
-      expect(presentationModes()).toEqual([]);
-      fireEvent.click(screen.getByRole("button", { name: "Начать" }));
-      expect(presentationModes()).toEqual(["portrait"]);
-      expect(container.querySelector(".chat-welcome-portrait")).not.toBeInTheDocument();
-      expect(container.querySelector(".chat-panel.has-in-app-avatar .in-app-avatar-stage")).toBeInTheDocument();
-      expect(container.querySelector(".chat-avatar-away")).not.toBeInTheDocument();
+    fireEvent.click(chatButton);
+    await screen.findByRole("button", { name: "Начать" });
+    expect(container.querySelector(".chat-welcome-portrait img")).toHaveAttribute("src", "/brand/iris-pixel/seated.png");
+    expect(container.querySelector(".in-app-avatar-stage")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Начать" }));
+    expect(container.querySelector(".chat-welcome-portrait")).not.toBeInTheDocument();
+    expect(container.querySelector(".chat-panel.has-in-app-avatar .in-app-avatar-stage-2d .iris-sprite")).toBeInTheDocument();
+    expect(container.querySelector(".chat-avatar-away")).not.toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
-      fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
-      expect(screen.getByText("Вид аватара")).toBeInTheDocument();
-      expect(screen.getByLabelText("2D")).not.toBeChecked();
-      expect(screen.getByLabelText("3D")).toBeChecked();
-      expect(screen.getByLabelText("3D")).toBeDisabled();
-      expect(screen.getByText("Где показывать аватар")).toBeInTheDocument();
-      expect(screen.getByLabelText("Внутри Iris")).toBeChecked();
-      expect(screen.getByLabelText("На рабочем столе")).not.toBeChecked();
-    } finally {
-      await act(async () => { cleanup(); });
-      vi.unstubAllGlobals();
-    }
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
+    expect(screen.getByText("Вид аватара")).toBeInTheDocument();
+    expect(screen.getByLabelText("Iris Pixel")).toBeChecked();
+    expect(screen.getByLabelText("Bloom")).not.toBeChecked();
+    expect(screen.getByLabelText("Без аватара")).not.toBeChecked();
+    expect(screen.queryByLabelText("3D")).not.toBeInTheDocument();
+    expect(screen.getByText("Где показывать аватар")).toBeInTheDocument();
+    expect(screen.getByLabelText("Внутри Iris")).toBeChecked();
+    expect(screen.getByLabelText("На рабочем столе")).not.toBeChecked();
   });
 
   it("заменяет знак на встроенный аватар при смене размещения в активном диалоге", async () => {
@@ -616,46 +596,23 @@ describe("русский интерфейс", () => {
     render(<App />);
     fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
     fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
-    expect(screen.getByLabelText("2D")).toBeChecked();
-    expect(screen.getByLabelText("3D")).toBeDisabled();
-    expect(screen.getByText("Временно недоступно")).toBeInTheDocument();
+    expect(screen.getByLabelText("Iris Pixel")).toBeChecked();
+    expect(screen.queryByLabelText("3D")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Целиком")).toBeChecked();
     expect(screen.getByLabelText("По пояс")).not.toBeChecked();
   });
 
-  it("сохраняет качество аватара отдельно для приложения и рабочего стола", async () => {
-    window.__NEUROASIST_DESKTOP_CONFIG__ = {
-      apiBaseUrl: "",
-      apiToken: "",
-      wsEventsUrl: "",
-      safeMode: false,
-      unityAvatar: true,
-      coreStatus: "ready",
-    };
-    let confirmed = { ...settings };
-    api.getSettings.mockImplementation(async () => confirmed);
-    api.updateRuntimeSettings.mockImplementation(async patch => {
-      confirmed = { ...confirmed, ...patch };
-      return confirmed;
-    });
-    render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+  it("скрывает аватар в диалоге и заглушку рабочего стола в режиме Без аватара", async () => {
+    api.getSettings.mockResolvedValue({ ...settings, avatar_engine: "none", avatar_placement: "desktop_overlay" });
+    const { container } = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Диалог" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Начать" }));
+    expect(container.querySelector(".in-app-avatar-stage")).not.toBeInTheDocument();
+    expect(container.querySelector(".chat-avatar-away")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
     fireEvent.click(await screen.findByRole("button", { name: "Аватар" }));
-    expect(screen.getByLabelText("По пояс")).toBeInTheDocument();
-    expect(screen.getByLabelText("В полный рост")).toBeChecked();
-    expect(screen.queryByLabelText("Целиком")).not.toBeInTheDocument();
-    const inside = await screen.findByLabelText("Качество внутри Iris");
-    const desktop = screen.getByLabelText("Качество на рабочем столе");
-    expect(inside).toHaveTextContent("Высокое");
-    expect(desktop).toHaveTextContent("Среднее");
-    chooseSelectOption(desktop, "Высокое");
-    await waitFor(() => expect(desktop).toHaveTextContent("Высокое"));
-    expect(api.updateRuntimeSettings).toHaveBeenLastCalledWith({ avatar_desktop_quality: "high" });
-    expect(inside).toHaveTextContent("Высокое");
-    chooseSelectOption(inside, "Низкое");
-    await waitFor(() => expect(inside).toHaveTextContent("Низкое"));
-    expect(api.updateRuntimeSettings).toHaveBeenLastCalledWith({ avatar_in_app_quality: "low" });
-    expect(desktop).toHaveTextContent("Высокое");
+    expect(screen.getByLabelText("Без аватара")).toBeChecked();
+    expect(screen.queryByText("Где показывать аватар")).not.toBeInTheDocument();
   });
 
   it("не связывает встроенный аватар со скрытым внешним оверлеем", async () => {

@@ -1,6 +1,6 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import type { AvatarPlacement, InterfaceLocale } from "./types";
+import type { AvatarEngine, AvatarPlacement, InterfaceLocale } from "./types";
 
 export async function openApiKeyPortal(provider: "deepseek" | "tavily"): Promise<void> {
   if (isDesktopApp()) {
@@ -28,19 +28,8 @@ export type DesktopRuntime = {
   apiToken: string;
   wsEventsUrl: string;
   safeMode: boolean;
-  unityAvatar?: boolean;
   coreStatus: CoreStatus;
   coreError?: string | null;
-};
-
-export type AvatarInAppBounds = {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  // Bounds and visibility carry the same monotonic revision so native code
-  // can discard IPC messages that arrive after the chat host unmounts.
-  revision: number;
 };
 
 export type AvatarHostStatus = {
@@ -53,23 +42,8 @@ export type AvatarHostStatus = {
   error: string | null;
 };
 
-export function shouldWaitForInAppAvatar(
-  desktopManaged: boolean,
-  status: AvatarHostStatus | null,
-): boolean {
-  if (!desktopManaged) return false;
-  if (status === null) return true;
-  return status.placement === "in_app"
-    && status.visible
-    && (status.phase === "starting" || status.phase === "warming");
-}
-
 export function isDesktopApp(): boolean {
   return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
-}
-
-export function isUnityAvatarBuild(): boolean {
-  return typeof window !== "undefined" && window.__NEUROASIST_DESKTOP_CONFIG__?.unityAvatar === true;
 }
 
 export type DesktopWindowPreferences = {
@@ -166,7 +140,7 @@ export async function takeUiDraft(): Promise<Record<string, unknown> | null> {
   }
 }
 
-export async function configureAvatarEngine(engine: "2d" | "3d" | "bloom"): Promise<AvatarHostStatus | null> {
+export async function configureAvatarEngine(engine: AvatarEngine): Promise<AvatarHostStatus | null> {
   if (!isDesktopApp()) return null;
   return invoke<AvatarHostStatus>("configure_avatar_engine", { engine });
 }
@@ -216,16 +190,6 @@ export async function setDesktopInterfaceLocale(locale: InterfaceLocale): Promis
 export async function configureAvatarPlacement(placement: AvatarPlacement): Promise<AvatarHostStatus | null> {
   if (!isDesktopApp()) return null;
   return invoke<AvatarHostStatus>("configure_avatar_placement", { placement });
-}
-
-export async function setAvatarInAppBounds(bounds: AvatarInAppBounds): Promise<void> {
-  if (!isDesktopApp()) return;
-  await invoke<void>("set_avatar_in_app_bounds", { bounds });
-}
-
-export async function setAvatarInAppVisible(visible: boolean, revision: number): Promise<void> {
-  if (!isDesktopApp()) return;
-  await invoke<void>("set_avatar_in_app_visible", { visible, revision });
 }
 
 let browserQaWindow: Window | null = null;

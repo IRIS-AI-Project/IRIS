@@ -230,7 +230,7 @@ export function StepWizard({
               <MaterialButton materialKey="installer.upgrade.changelog" className="secondary installer-upgrade-changelog" onClick={onOpenChangelog}>Что нового в {APP_VERSION}<IconInterfaceArrowRight size={14} aria-hidden="true" /></MaterialButton>
             </div> : <div className="installer-feature-bento" role="list" aria-label="Что нужно для начала">
               <InstallerFeatureCard materialKey="installer.feature.avatar" image="/brand/installer/feature-app-avatar.png" width={640} height={633} title="Приложение и аватар">
-                Iris и 3D-аватар входят в установку.
+                Iris и аватар входят в установку.
               </InstallerFeatureCard>
               <InstallerFeatureCard materialKey="installer.feature.voice" image="/brand/installer/feature-voice-mode.png" width={811} height={611} title="Голосовой режим">
                 Речевые модели скачиваются отдельно — около {VOICE_MODELS_DOWNLOAD_SIZE}.
