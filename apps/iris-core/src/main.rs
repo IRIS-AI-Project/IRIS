@@ -89,9 +89,14 @@ fn run_maintenance(flag: &str, value: &str) -> Result<serde_json::Value> {
             if !target.is_absolute() {
                 anyhow::bail!("Model directory must be absolute");
             }
+            let target = if target.ends_with("Iris-models") { target } else { target.join("Iris-models") };
             std::fs::create_dir_all(&target)?;
+            tempfile::tempfile_in(&target)?.sync_all()?;
             let loc = serde_json::json!({"directory": target.to_string_lossy()});
-            std::fs::write(data_root.join("models-location.json"), serde_json::to_vec_pretty(&loc)?)?;
+            let mut draft = tempfile::NamedTempFile::new_in(&data_root)?;
+            serde_json::to_writer_pretty(&mut draft, &loc)?;
+            draft.as_file().sync_all()?;
+            draft.persist(data_root.join("models-location.json"))?;
             Ok(serde_json::json!({"ok": true, "directory": target.to_string_lossy()}))
         }
         "--maintenance-import" => {
@@ -101,11 +106,15 @@ fn run_maintenance(flag: &str, value: &str) -> Result<serde_json::Value> {
             iris_core::backup::maintenance_restore(&data_root, value)
         }
         "--maintenance-remove-model" => {
-            let models_dir = std::fs::read(data_root.join("models-location.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| v["directory"].as_str().map(std::path::PathBuf::from))
-                .unwrap_or_else(|| data_root.join("models"));
+            let location = data_root.join("models-location.json");
+            let models_dir = if location.try_exists()? {
+                let v: serde_json::Value = serde_json::from_slice(&std::fs::read(location)?)?;
+                let dir = std::path::PathBuf::from(v["directory"].as_str().unwrap_or_default());
+                anyhow::ensure!(dir.is_absolute(), "Invalid model directory");
+                dir
+            } else {
+                data_root.join("models")
+            };
             iris_core::catalog::remove(&models_dir, value)?;
             Ok(serde_json::json!({"ok": true, "removed": value}))
         }

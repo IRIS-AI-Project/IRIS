@@ -119,19 +119,23 @@ impl Config {
             if let Some(parent) = db_path.parent() {
                 fs::create_dir_all(parent).context("Cannot create profile data directory")?;
             }
-            let conn = rusqlite::Connection::open(&db_path)
+            let draft = tempfile::NamedTempFile::new_in(db_path.parent().unwrap())?;
+            let conn = rusqlite::Connection::open(draft.path())
                 .context("Cannot initialize new SQLite v22 profile database")?;
             conn.execute_batch(include_str!("schema_v22.sql"))
                 .context("Cannot apply SQLite v22 schema")?;
             let now = crate::now();
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO companion_relationships (id, character_id, user_id, created_at, updated_at, total_interactions, metadata_json) VALUES ('primary', 'iris', 'default', ?1, ?1, 0, '{}')",
                 [&now],
-            );
-            let _ = conn.execute(
+            )?;
+            conn.execute(
                 "INSERT OR IGNORE INTO conversation_timelines (id, relationship_id, created_at, updated_at, metadata_json) VALUES ('primary-timeline', 'primary', ?1, ?1, '{}')",
                 [&now],
-            );
+            )?;
+            drop(conn);
+            draft.as_file().sync_all()?;
+            draft.persist_noclobber(&db_path)?;
         }
         let db = db_path
             .canonicalize()

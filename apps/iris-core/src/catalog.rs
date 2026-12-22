@@ -100,6 +100,12 @@ struct Job {
 #[derive(Default, Clone)]
 pub struct Catalog(Arc<Mutex<HashMap<String, Job>>>);
 impl Catalog {
+    pub fn close(&self) {
+        for job in self.0.lock().unwrap().values() {
+            job.cancel.cancel();
+        }
+    }
+
     pub fn list(&self, root: &Path) -> Value {
         Value::Array(
             PACKS

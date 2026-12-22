@@ -92,7 +92,7 @@ impl Models {
                     &std::fs::read(profile.join("models-location.json")).ok()?,
                 )
                 .ok()?;
-                Some(PathBuf::from(v["directory"].as_str()?))
+                Some(PathBuf::from(v["directory"].as_str()?)).filter(|dir| dir.is_absolute())
             })
             .unwrap_or_else(|| profile.join("models"));
         let limit = std::thread::available_parallelism()
@@ -265,6 +265,7 @@ impl Models {
         }
     }
     pub async fn close(&self) {
+        self.catalog.close();
         self.budget.close();
         for k in VOICE.into_iter().chain([Kind::E5]) {
             self.stop(k, true).await
