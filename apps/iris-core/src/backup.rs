@@ -351,6 +351,15 @@ pub(crate) fn recover(root: &Path) -> anyhow::Result<()> {
     let transaction = checked(&root, ".restore-transaction")?;
     let journal = checked(&root, ".restore-transaction/journal.json")?;
     if !journal.exists() {
+        // A crash before publishing the journal cannot have changed live
+        // files. Preserve the incomplete copy and allow another restore.
+        if transaction.exists() {
+            ensure!(transaction.is_dir(), "Invalid recovery directory");
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let target = checked(&root, &format!("recovery-snapshots/incomplete-{id}"))?;
+            fs::create_dir_all(target.parent().context("Missing parent")?)?;
+            fs::rename(transaction, target)?;
+        }
         return Ok(());
     }
     let payload: Value = serde_json::from_slice(&fs::read(&journal)?)?;
@@ -551,5 +560,30 @@ mod tests {
             serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
         assert_eq!(settings["settings"]["coding_project_root"], "");
         assert!(!dir.path().join(".restore-transaction").exists());
+    }
+
+    #[test]
+    fn interrupted_restore_rolls_back_and_preserves_unjournalled_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let previous = root.join(".restore-transaction/previous");
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("settings.json"), b"original").unwrap();
+        fs::write(root.join("settings.json"), b"partial").unwrap();
+        let mut files = Map::new();
+        for name in LIVE_FILES {
+            files.insert((*name).into(), json!(*name == "settings.json"));
+        }
+        write_json(
+            &root.join(".restore-transaction/journal.json"),
+            &json!({"phase":"pending","snapshot_id":"0123456789abcdef0123456789abcdef","previous":files}),
+        )
+        .unwrap();
+        recover(root).unwrap();
+        assert_eq!(fs::read(root.join("settings.json")).unwrap(), b"original");
+        fs::create_dir(root.join(".restore-transaction")).unwrap();
+        recover(root).unwrap();
+        assert!(!root.join(".restore-transaction").exists());
+        assert_eq!(fs::read_dir(root.join("recovery-snapshots")).unwrap().count(), 1);
     }
 }
