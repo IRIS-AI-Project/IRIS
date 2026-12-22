@@ -9,6 +9,8 @@ mod config;
 #[cfg(windows)]
 mod glass;
 #[cfg(windows)]
+mod ipc_client;
+#[cfg(windows)]
 mod panel;
 #[cfg(windows)]
 mod quick;

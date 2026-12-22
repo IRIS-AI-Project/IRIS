@@ -563,6 +563,7 @@ pub struct Bloom {
     meter: Option<meter::Meter>,
     music: music::Listener,
     music_enabled: bool,
+    speech_tail_until: Option<Instant>,
     rest: f32,
 }
 struct MenuScene {
@@ -613,6 +614,7 @@ impl Bloom {
             meter: None,
             music: Default::default(),
             music_enabled,
+            speech_tail_until: None,
             rest: 0.,
         }
     }
@@ -818,6 +820,7 @@ impl Bloom {
         listen: bool,
         busy: bool,
         autonomy: crate::config::Autonomy,
+        iris_state: Option<&iris_ipc::IrisBloomState>,
     ) -> (u32, Option<[i32; 2]>) {
         let mut delay = 0;
         let mut save = None;
@@ -868,9 +871,21 @@ impl Bloom {
                 return (if d.awareness.locked() { 500 } else { 350 }, None);
             }
         }
+        let iris_speaking = iris_state.is_some_and(|s| s.iris_speaking);
+        let iris_busy = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Processing);
+        let iris_sleeping = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Sleeping);
+        let iris_interrupted = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Interrupted);
+        let iris_listening = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Listening);
+        let iris_energy = iris_state.map_or(0., |s| s.speech_energy.clamp(0., 1.));
+        let music_suppressed = iris_speaking || self.speech_tail_until.is_some_and(|t| Instant::now() < t);
+        if iris_speaking {
+            self.speech_tail_until = Some(Instant::now() + std::time::Duration::from_millis(600));
+        }
         let music = if self.music_enabled
             && motion
             && self.rest == 0.
+            && !music_suppressed
+            && !iris_sleeping
             && self
                 .desktop
                 .as_ref()
@@ -881,12 +896,27 @@ impl Bloom {
             self.music.stop();
             Default::default()
         };
-        let voice = if listen {
+        let voice = if iris_speaking {
+            (iris_energy * 4.5).clamp(0.18, 1.0)
+        } else if listen {
             self.meter.get_or_insert_with(meter::Meter::new).peak()
         } else {
             self.meter = None;
             0.
         };
+        let effective_busy = busy || iris_busy;
+        let effective_rest = if effective_busy || iris_speaking || iris_listening || iris_interrupted {
+            0.
+        } else if iris_sleeping {
+            self.rest.max(0.85)
+        } else {
+            self.rest
+        };
+        if (iris_speaking || iris_listening || iris_interrupted)
+            && let Some(d) = &mut self.desktop
+        {
+            d.scene.life.wake();
+        }
         let input = Input {
             traits: self.memory.traits(),
             initiative: match autonomy {
@@ -895,10 +925,10 @@ impl Bloom {
                 crate::config::Autonomy::Normal => 0.87,
                 crate::config::Autonomy::Active => 1.,
             },
-            busy,
+            busy: effective_busy,
             voice,
             reduced: !motion,
-            rest: if busy || voice > 0.15 { 0. } else { self.rest },
+            rest: if effective_busy || voice > 0.15 { 0. } else { effective_rest },
             ..Default::default()
         };
         if let Some(d) = &mut self.desktop {

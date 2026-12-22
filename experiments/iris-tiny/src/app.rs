@@ -31,6 +31,8 @@ const FIT: u32 = WM_APP + 6;
 const MATERIAL: u32 = WM_APP + 7;
 const TRAY_MENU: u32 = WM_APP + 8;
 const EXIT: u32 = WM_APP + 9;
+const ATTACH_AVATAR: u32 = WM_APP + 50;
+const DETACH_AVATAR: u32 = WM_APP + 51;
 const BLOOM_TEST_PANEL: u32 = 61;
 
 const BLOOM_DESKTOP: u32 = 21;
@@ -75,7 +77,10 @@ pub fn run() -> io::Result<()> {
         _instance = Instance(mutex);
         if status == ERROR_ALREADY_EXISTS {
             let existing = FindWindowW(CLASS, null());
-            if !existing.is_null() && !config::startup_requested() {
+            let avatar_host = std::env::args().any(|a| a == "--avatar-host");
+            if !existing.is_null() && avatar_host {
+                PostMessageW(existing, ATTACH_AVATAR, 0, 0);
+            } else if !existing.is_null() && !config::startup_requested() {
                 PostMessageW(existing, SHOW, 0, 0);
             }
             return Ok(());
@@ -155,6 +160,8 @@ pub fn run() -> io::Result<()> {
 struct App {
     hwnd: HWND,
     bloom: crate::bloom::Bloom,
+    ipc: crate::ipc_client::IpcClient,
+    hosted_by_iris: bool,
     frames: crate::bloom::clock::FrameClock,
     palette: palette::Palette,
     prompt: Option<prompt::Prompt>,
@@ -181,6 +188,7 @@ impl App {
         }
         let panel = Panel::new(hwnd)?;
         let tray = Tray::new(hwnd, config.exe.with_file_name("IrisTiny.ico"))?;
+        let hosted_by_iris = std::env::args().any(|a| a == "--avatar-host");
         let mut app = Self {
             hwnd,
             bloom: crate::bloom::Bloom::new(
@@ -188,6 +196,8 @@ impl App {
                 !config.settings.bloom_adaptation_disabled,
                 config.settings.bloom_music,
             ),
+            ipc: crate::ipc_client::IpcClient::start(),
+            hosted_by_iris,
             frames: crate::bloom::clock::FrameClock::new()?,
             panel,
             palette: palette::Palette::new()?,
@@ -238,11 +248,13 @@ impl App {
                 self.panel.update(self.hwnd, feedback, self.motion);
             }
         }
+        let iris_state = self.ipc.poll_state();
         let (delay, position) = self.bloom.tick(
             self.motion,
             self.config.settings.bloom_voice,
             self.quick.busy(),
             self.config.settings.bloom_autonomy,
+            iris_state.as_ref(),
         );
         self.frames.schedule(start, delay)?;
         if let Some(position) = position {
@@ -466,6 +478,11 @@ impl App {
     }
 
     fn open_iris(&mut self) -> io::Result<()> {
+        if self.ipc.is_connected() {
+            self.ipc.request_open_main_ui();
+            self.dismiss_tools();
+            return Ok(());
+        }
         let path = match self.config.iris() {
             Some(path) => Some(path),
             None => self.select_iris()?,
@@ -771,6 +788,18 @@ impl App {
             }
             panel::COMMAND => self.command(msg.wParam as u32),
             EXIT => self.command(QUIT),
+            ATTACH_AVATAR => {
+                let _ = self
+                    .bloom
+                    .desktop(true, self.config.settings.avatar_position);
+                self.bloom_tick()
+            }
+            DETACH_AVATAR => {
+                if self.hosted_by_iris {
+                    unsafe { PostQuitMessage(0) };
+                }
+                Ok(())
+            }
             widget::HIDE => widget::Kind::from_id(msg.wParam)
                 .filter(|kind| self.widget_visible(*kind))
                 .map_or(Ok(()), |kind| self.toggle_widget(kind)),
