@@ -25,7 +25,14 @@ class Worker(base.FixtureProvider):
                 assert "fixture-docker" in str(messages)
                 answer = dict(action="finish", summary="review", tests="fixture")
         elif "архивист" in system:
-            source, text = json.loads(messages[-1]["content"])["DIALOGUE"][-1]
+            dialogue = json.loads(messages[-1]["content"])["DIALOGUE"]
+            user_entries = [e for e in dialogue if isinstance(e, dict) and e.get("role") == "U"]
+            if user_entries:
+                source, text = user_entries[-1]["id"], user_entries[-1]["text"]
+            elif isinstance(dialogue[-1], dict):
+                source, text = dialogue[-1]["id"], dialogue[-1]["text"]
+            else:
+                source, text = dialogue[-1]
             known = json.loads(messages[-1]["content"])["KNOWN"]
             prior = next((v["id"] for v in known if v["predicate"] == "likes"), None)
             fruit = "вишни" if "вишни" in text else "рябины"
