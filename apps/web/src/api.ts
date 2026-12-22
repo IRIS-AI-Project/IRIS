@@ -249,7 +249,10 @@ export function updateRuntimeSettings(payload: {
   live_conversation_mood_recovery?: PublicSettings["live_conversation_mood_recovery"];
   live_conversation_recent_event_weight?: PublicSettings["live_conversation_recent_event_weight"];
   live_conversation_echo_mode?: PublicSettings["live_conversation_echo_mode"];
+  avatar_engine?: PublicSettings["avatar_engine"];
   avatar_placement?: AvatarPlacement;
+  voice_volume?: number;
+  voice_muted?: boolean;
   avatar_in_app_visible?: boolean;
   avatar_in_app_quality?: PublicSettings["avatar_in_app_quality"];
   avatar_desktop_quality?: PublicSettings["avatar_desktop_quality"];
@@ -384,6 +387,76 @@ export function interruptVoiceSession(
   return requestJson<{ status: string }>("/voice/interrupt", {
     method: "POST",
     body: JSON.stringify({ session_id: sessionId, utterance_id: utteranceId }),
+  });
+}
+
+export type NativeAudioDeviceInfo = {
+  device_id: string;
+  label: string;
+  is_default: boolean;
+};
+
+export type NativeAudioDevices = {
+  inputs: NativeAudioDeviceInfo[];
+  outputs: NativeAudioDeviceInfo[];
+  native: boolean;
+};
+
+export type NativeVoiceState = {
+  active: boolean;
+  muted: boolean;
+  volume: number;
+  phase: string;
+  iris_speaking: boolean;
+  speech_energy: number;
+  input_device_id: string;
+  output_device_id: string;
+  session_id: string | null;
+  native_audio: boolean;
+  error: string | null;
+};
+
+export function getNativeAudioDevices(): Promise<NativeAudioDevices> {
+  return requestJson<NativeAudioDevices>("/voice/devices");
+}
+
+export function getNativeVoiceState(): Promise<NativeVoiceState> {
+  return requestJson<NativeVoiceState>("/voice/state");
+}
+
+export function startNativeVoice(sessionId?: string): Promise<NativeVoiceState> {
+  return requestJson<NativeVoiceState>("/voice/start", {
+    method: "POST",
+    body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
+  });
+}
+
+export function stopNativeVoice(): Promise<NativeVoiceState> {
+  return requestJson<NativeVoiceState>("/voice/stop", { method: "POST" });
+}
+
+export function setNativeVoiceMute(muted: boolean): Promise<NativeVoiceState> {
+  return requestJson<NativeVoiceState>("/voice/mute", {
+    method: "POST",
+    body: JSON.stringify({ muted }),
+  });
+}
+
+export function setNativeVoiceVolume(volume: number): Promise<NativeVoiceState> {
+  return requestJson<NativeVoiceState>("/voice/volume", {
+    method: "PUT",
+    body: JSON.stringify({ volume }),
+  });
+}
+
+export function getUiState(): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>("/ui/state");
+}
+
+export function putUiState(state: Record<string, unknown>): Promise<Record<string, unknown>> {
+  return requestJson<Record<string, unknown>>("/ui/state", {
+    method: "PUT",
+    body: JSON.stringify(state),
   });
 }
 

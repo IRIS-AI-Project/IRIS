@@ -7,12 +7,12 @@ import { useMaterialFeedback } from "../components/useMaterialFeedback";
 import { CustomSelect } from "../components/CustomSelect";
 
 import { useEffect, useRef, useState } from "react";
-import { isDesktopApp, isUnityAvatarBuild } from "../desktop";
+import { isDesktopApp, isUnityAvatarBuild, configureAvatarEngine } from "../desktop";
 import { getDesktopAvatarMonitors, type DesktopMonitor } from "../desktop-avatar";
 import { IconInterfaceSparkles as Sparkles, IconInterfaceRefresh as RefreshCw } from "../CustomIcons";
 
 import { getAvatarOverlay, updateRuntimeSettings, sendAvatarTestEmotion, sendAvatarTestGesture, sendAvatarTestPhrase, stopAvatar, updateAvatarOverlay } from "../api";
-import type { AvatarStatusResponse, AvatarOverlaySettings, AvatarPlacement, AvatarQuality, PublicSettings, InterfaceLocale } from "../types";
+import type { AvatarEngine, AvatarStatusResponse, AvatarOverlaySettings, AvatarPlacement, AvatarQuality, PublicSettings, InterfaceLocale } from "../types";
 
 import { InfoRow } from "../components/InfoRow";
 
@@ -138,6 +138,20 @@ export function AvatarControls({
     return () => window.removeEventListener("focus", refresh);
   }, []);
   const unityAvatarBuild = isUnityAvatarBuild();
+  const [selectedEngine, setSelectedEngine] = useState<AvatarEngine>(unityAvatarBuild ? "3d" : "2d");
+  const changeEngine = async (nextEngine: AvatarEngine) => {
+    if (nextEngine === selectedEngine) return;
+    setBusy(true);
+    try {
+      setSelectedEngine(nextEngine);
+      const nextSettings = await updateRuntimeSettings({ avatar_engine: nextEngine });
+      onSettingsChanged(nextSettings);
+      await configureAvatarEngine(nextEngine);
+      notify.success("Настройки", nextEngine === "bloom" ? "Выбран аватар Bloom." : nextEngine === "3d" ? "Выбран 3D-аватар." : "Выбран 2D-аватар.");
+    } catch (error) {
+      notify.error("Настройки", error instanceof Error ? error.message : "Не удалось переключить вид аватара.");
+    } finally { setBusy(false); }
+  };
   const showUnityDiagnostics = diagnostics && unityAvatarBuild;
   const enabled = unityAvatarBuild ? Boolean(avatarStatus?.enabled) : isDesktopApp();
   const client = avatarStatus?.clients[0];
@@ -246,7 +260,7 @@ export function AvatarControls({
           </div>
         </div>
 
-        <fieldset className="avatar-placement avatar-render-mode" disabled>
+        <fieldset className="avatar-placement avatar-render-mode" disabled={busy}>
           <legend>Вид аватара</legend>
           <div className="avatar-placement-grid">
             <AvatarOptionCard
@@ -254,18 +268,27 @@ export function AvatarControls({
               name="avatar-render-mode"
               label="2D"
               description="Живой аватар из готовых кадров."
-              checked={!unityAvatarBuild}
-              disabled
-              onChange={() => undefined}
+              checked={selectedEngine === "2d"}
+              disabled={busy}
+              onChange={() => void changeEngine("2d")}
+            />
+            <AvatarOptionCard
+              materialKey="avatar.render_mode.bloom"
+              name="avatar-render-mode"
+              label="Bloom"
+              description="Маскот IrisTiny на рабочем столе."
+              checked={selectedEngine === "bloom"}
+              disabled={busy}
+              onChange={() => void changeEngine("bloom")}
             />
             <AvatarOptionCard
               materialKey="avatar.render_mode.3d"
               name="avatar-render-mode"
               label="3D"
               description={unityAvatarBuild ? "Отдельный профиль 3D-сборки." : "Временно недоступно"}
-              checked={unityAvatarBuild}
-              disabled
-              onChange={() => undefined}
+              checked={selectedEngine === "3d"}
+              disabled={busy || !unityAvatarBuild}
+              onChange={() => void changeEngine("3d")}
             />
           </div>
         </fieldset>

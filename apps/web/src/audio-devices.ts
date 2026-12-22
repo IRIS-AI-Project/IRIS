@@ -1,3 +1,5 @@
+import { getNativeAudioDevices, isDesktopManaged } from "./api";
+
 export const DEFAULT_AUDIO_DEVICE_ID = "";
 
 export type AudioDeviceOption = {
@@ -40,6 +42,21 @@ export function canSelectAudioOutput(): boolean {
  * for that access is deliberately opt-in from the settings screen.
  */
 export async function getAudioDeviceCatalog(requestMicrophoneAccess = false): Promise<AudioDeviceCatalog> {
+  if (isDesktopManaged()) {
+    try {
+      const native = await getNativeAudioDevices();
+      if (native.native) {
+        return {
+          inputs: native.inputs.map((d) => ({ deviceId: d.device_id, label: d.label })),
+          outputs: native.outputs.map((d) => ({ deviceId: d.device_id, label: d.label })),
+          canEnumerate: true,
+          canSelectOutput: true,
+        };
+      }
+    } catch {
+      // Fall through to browser enumeration when running against Python core or tests.
+    }
+  }
   if (!canUseMediaDevices()) {
     return { inputs: [], outputs: [], canEnumerate: false, canSelectOutput: false };
   }

@@ -245,6 +245,7 @@ fn build_window(app: &AppHandle) -> Result<WebviewWindow, String> {
         serde_json::to_string(&app.state::<DesktopState>().runtime()).map_err(|_| CLOSED)?,
     );
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
+        .data_directory(crate::webview_data_dir(&app.state::<crate::DesktopState>().root))
         .title("Редактор текста · Iris")
         .inner_size(380.0, 448.0)
         .decorations(false)

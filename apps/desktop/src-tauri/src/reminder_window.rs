@@ -43,6 +43,7 @@ pub async fn show_reminder_window(
     );
     let popup = WebviewWindowBuilder::new(app, label, WebviewUrl::App("reminder.html".into()))
         .title("Iris · Напоминание")
+        .data_directory(crate::webview_data_dir(&app.state::<crate::DesktopState>().root))
         .initialization_script(script)
         .decorations(false)
         .transparent(true)

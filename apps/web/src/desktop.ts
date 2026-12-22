@@ -143,6 +143,34 @@ export async function listenForAppCloseRequest(
   return listen("desktop-request-close", () => listener());
 }
 
+export async function listenForPrepareHide(
+  listener: () => void | Promise<void>,
+): Promise<UnlistenFn> {
+  if (!isDesktopApp()) return () => undefined;
+  return listen("desktop-prepare-hide", () => {
+    void listener();
+  });
+}
+
+export async function confirmMainHide(draft: Record<string, unknown> | null = null): Promise<void> {
+  if (!isDesktopApp()) return;
+  await invoke<void>("confirm_main_hide", { draft });
+}
+
+export async function takeUiDraft(): Promise<Record<string, unknown> | null> {
+  if (!isDesktopApp()) return null;
+  try {
+    return (await invoke<Record<string, unknown> | null>("take_ui_draft")) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function configureAvatarEngine(engine: "2d" | "3d" | "bloom"): Promise<AvatarHostStatus | null> {
+  if (!isDesktopApp()) return null;
+  return invoke<AvatarHostStatus>("configure_avatar_engine", { engine });
+}
+
 export async function listenForAvatarVisibility(
   listener: (visible: boolean) => void,
 ): Promise<UnlistenFn> {

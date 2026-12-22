@@ -16,7 +16,7 @@ import { acknowledgeChangelog, CHANGELOG_NOTICE_ID, watchChangelogNotice } from 
 import { useShortcutCommands } from "./shortcuts";
 import type { SearchFocus } from "./search-navigation";
 import { ReminderDelivery } from "./components/ReminderDelivery";
-import { configureAvatarPlacement, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, isUnityAvatarBuild, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
+import { configureAvatarPlacement, confirmMainHide, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, isUnityAvatarBuild, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, listenForPrepareHide, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, shouldWaitForInAppAvatar, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { StartupScreen } from "./components/StartupScreen";
 import { getStartupProgress, getStartupStage } from "./startup";
@@ -353,6 +353,18 @@ function MainApp() {
     });
     return () => stop?.();
   }, [handleAppClose]);
+
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    void listenForPrepareHide(async () => {
+      const activeEl = document.querySelector<HTMLTextAreaElement>("textarea");
+      const draft = activeEl ? { composerDraft: activeEl.value, page: window.location.hash || "" } : null;
+      await confirmMainHide(draft);
+    }).then((unlisten) => {
+      stop = unlisten;
+    });
+    return () => stop?.();
+  }, []);
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
   const [readinessUnavailable, setReadinessUnavailable] = useState(false);

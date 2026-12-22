@@ -368,9 +368,12 @@ pub fn resolve(config: &Config, monitors: &[Monitor]) -> Option<Geometry> {
 
 pub fn create_host(app: &AppHandle) -> Result<(), String> {
     if app.get_webview_window("desktop_avatar").is_none() {
+        let data_dir = crate::webview_data_dir(&app.state::<DesktopState>().root);
         let bootstrap = format!("window.__NEUROASIST_DESKTOP_CONFIG__ = {}; window.__IRIS_VIEW__ = 'desktop-avatar'; document.addEventListener('DOMContentLoaded', () => document.body.classList.add('desktop-avatar-body'));",
             serde_json::to_string(&app.state::<DesktopState>().runtime()).map_err(|e| e.to_string())?);
-        let host = WebviewWindowBuilder::new(app, "desktop_avatar", WebviewUrl::App("index.html".into()))
+        let builder = WebviewWindowBuilder::new(app, "desktop_avatar", WebviewUrl::App("index.html".into()))
+            .data_directory(data_dir);
+        let host = builder
             .title("Iris")
             .decorations(false)
             .transparent(true)
@@ -1080,8 +1083,18 @@ pub fn desktop_avatar_snapshot(app: AppHandle, snapshot: serde_json::Value) -> R
 }
 #[tauri::command]
 pub fn open_main_from_avatar(app: AppHandle) {
-    crate::show_main_window(&app);
+    crate::show_or_create_main_window(&app);
     let _ = app.emit_to("main", "desktop-avatar-open-chat", ());
+}
+
+pub fn destroy_host(app: &AppHandle) {
+    if let Some(host) = app.get_webview_window("desktop_avatar") {
+        let _ = host.destroy();
+    }
+    if let Ok(mut inner) = app.state::<DesktopAvatarState>().inner.lock() {
+        inner.active = false;
+        inner.window = None;
+    }
 }
 
 #[cfg(test)]

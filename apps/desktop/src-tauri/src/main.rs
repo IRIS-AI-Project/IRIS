@@ -25,6 +25,7 @@ use tauri::{
 mod shortcut_preferences;
 use shortcut_preferences::{get_shortcut_preferences, set_shortcut_preferences, set_shortcut_recording, ShortcutPreferences};
 
+mod core_events;
 mod window_preferences;
 mod desktop_avatar;
 mod game_mode;
@@ -173,6 +174,9 @@ struct DesktopState {
     core_generation: AtomicU64,
     closing_requested: AtomicBool,
     maintenance: Mutex<()>,
+    ui_draft: Mutex<Option<serde_json::Value>>,
+    hide_in_progress: AtomicBool,
+    bloom_process: Mutex<Option<Child>>,
 }
 
 enum CoreProcess {
@@ -223,6 +227,9 @@ impl DesktopState {
             core_generation: AtomicU64::new(0),
             closing_requested: AtomicBool::new(false),
             maintenance: Mutex::new(()),
+            ui_draft: Mutex::new(None),
+            hide_in_progress: AtomicBool::new(false),
+            bloom_process: Mutex::new(None),
         }
     }
 
@@ -286,18 +293,13 @@ impl DesktopState {
 
     fn try_start_core(&self, app: &AppHandle) -> Result<(), String> {
         if self.closing_requested.load(Ordering::SeqCst) { return Err("Iris is closing".into()); }
-        let rust_core = env::var_os("NEUROASIST_RUST_CORE_EXECUTABLE");
-        if rust_core.is_some() {
-            let profile = env::var_os("NEUROASIST_APP_DATA_DIR")
-                .filter(|value| !value.is_empty())
-                .ok_or("Rust Core requires an explicit NEUROASIST_APP_DATA_DIR")?;
-            if !PathBuf::from(profile).is_absolute() {
-                return Err("Rust Core requires an absolute NEUROASIST_APP_DATA_DIR".into());
-            }
-            if env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
-                return Err("Select only one Core executable override".into());
-            }
-        }
+        let use_python = env::var("NEUROASIST_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("python"))
+            || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some();
+        let resolved_rust_core = if use_python {
+            None
+        } else {
+            resolve_rust_core_executable(&self.root, app)
+        };
         if self
             .core
             .lock()
@@ -325,69 +327,86 @@ impl DesktopState {
         let avatar_enabled = !safe_mode
             && !self.avatar_suspended_for_game.load(Ordering::SeqCst)
             && (!cfg!(feature = "unity-avatar") || self.avatar_executable(app).is_some());
-        let process =
-            if rust_core.is_some() || cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
-                let mut command = match rust_core {
-                    Some(executable) => Command::new(executable),
-                    None => core_command(&self.root)?,
-                };
-                configure_core_command(
-                    &mut command,
-                    &self.root,
-                    &data_root,
-                    port,
-                    &runtime.api_token,
-                    safe_mode,
-                    avatar_enabled,
-                );
-                command.env(
-                    "NEUROASIST_INITIAL_GAME_PROFILE",
-                    game_profile.map_or("", game_mode::Profile::as_str),
-                );
-                let mut child = command
-                    .spawn()
-                    .map_err(|error| format!("Could not start Neuro Core: {error}"))?;
-                write_core_credentials(&mut child, api_key.as_deref(), coding_api_key.as_deref(), &search_api_keys)?;
-                CoreProcess::Native(child)
-            } else {
-                let executable = app
-                    .path()
-                    .resource_dir()
-                    .map_err(|error| format!("Could not resolve Iris resources: {error}"))?
-                    .join("core")
-                    .join("neuroasist-core.exe");
-                if !executable.exists() {
-                    return Err(format!(
-                        "Bundled Neuro Core is missing: {}",
-                        executable.display()
-                    ));
-                }
-                let mut command = Command::new(&executable);
-                configure_core_command(
-                    &mut command,
-                    &self.root,
-                    &data_root,
-                    port,
-                    &runtime.api_token,
-                    safe_mode,
-                    avatar_enabled,
-                );
-                command.env(
-                    "NEUROASIST_INITIAL_GAME_PROFILE",
-                    game_profile.map_or("", game_mode::Profile::as_str),
-                );
-                // PyInstaller onedir resolves its bundled DLLs relative to
-                // the resource directory. The source checkout root is only
-                // valid for the development Python launcher.
-                if let Some(resource_root) = executable.parent() {
-                    command.current_dir(resource_root);
-                }
-                let mut child = command
-                    .spawn()
-                    .map_err(|error| format!("Could not start bundled Neuro Core: {error}"))?;
-                write_core_credentials(&mut child, api_key.as_deref(), coding_api_key.as_deref(), &search_api_keys)?;
-                CoreProcess::Native(child)
-            };
+        let process = if let Some(rust_exe) = resolved_rust_core {
+            let mut command = Command::new(&rust_exe);
+            configure_core_command(
+                &mut command,
+                &self.root,
+                &data_root,
+                port,
+                &runtime.api_token,
+                safe_mode,
+                avatar_enabled,
+            );
+            configure_rust_core_env(&mut command, &rust_exe, &self.root);
+            command.env(
+                "NEUROASIST_INITIAL_GAME_PROFILE",
+                game_profile.map_or("", game_mode::Profile::as_str),
+            );
+            let mut child = command
+                .spawn()
+                .map_err(|error| format!("Could not start Iris Rust Core: {error}"))?;
+            assign_child_to_job(child.id());
+            write_core_credentials(&mut child, api_key.as_deref(), coding_api_key.as_deref(), &search_api_keys)?;
+            CoreProcess::Native(child)
+        } else if cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() || use_python {
+            let mut command = core_command(&self.root)?;
+            configure_core_command(
+                &mut command,
+                &self.root,
+                &data_root,
+                port,
+                &runtime.api_token,
+                safe_mode,
+                avatar_enabled,
+            );
+            command.env(
+                "NEUROASIST_INITIAL_GAME_PROFILE",
+                game_profile.map_or("", game_mode::Profile::as_str),
+            );
+            let mut child = command
+                .spawn()
+                .map_err(|error| format!("Could not start Neuro Core: {error}"))?;
+            assign_child_to_job(child.id());
+            write_core_credentials(&mut child, api_key.as_deref(), coding_api_key.as_deref(), &search_api_keys)?;
+            CoreProcess::Native(child)
+        } else {
+            let executable = app
+                .path()
+                .resource_dir()
+                .map_err(|error| format!("Could not resolve Iris resources: {error}"))?
+                .join("core")
+                .join("neuroasist-core.exe");
+            if !executable.exists() {
+                return Err(format!(
+                    "Bundled Neuro Core is missing: {}",
+                    executable.display()
+                ));
+            }
+            let mut command = Command::new(&executable);
+            configure_core_command(
+                &mut command,
+                &self.root,
+                &data_root,
+                port,
+                &runtime.api_token,
+                safe_mode,
+                avatar_enabled,
+            );
+            command.env(
+                "NEUROASIST_INITIAL_GAME_PROFILE",
+                game_profile.map_or("", game_mode::Profile::as_str),
+            );
+            if let Some(resource_root) = executable.parent() {
+                command.current_dir(resource_root);
+            }
+            let mut child = command
+                .spawn()
+                .map_err(|error| format!("Could not start bundled Neuro Core: {error}"))?;
+            assign_child_to_job(child.id());
+            write_core_credentials(&mut child, api_key.as_deref(), coding_api_key.as_deref(), &search_api_keys)?;
+            CoreProcess::Native(child)
+        };
         *self.core.lock().map_err(|_| "core mutex poisoned")? = Some(process);
 
         for attempt in 0..CORE_STARTUP_ATTEMPTS {
@@ -553,12 +572,25 @@ impl DesktopState {
         if self.safe_mode.load(Ordering::SeqCst)
             || self.avatar_suspended_for_game.load(Ordering::SeqCst)
         {
+            self.stop_bloom_host();
+            desktop_avatar::destroy_host(app);
             self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Disabled, None);
             return Ok(false);
         }
-        if !cfg!(feature = "unity-avatar") {
-            if placement == AvatarPlacement::DesktopOverlay {
+        let engine = avatar_engine_from_settings(&desktop_data_root(&self.root));
+        if engine == "bloom" {
+            desktop_avatar::destroy_host(app);
+            self.start_bloom_host(app)?;
+            self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
+            return Ok(true);
+        }
+        self.stop_bloom_host();
+        if engine == "2d" || !cfg!(feature = "unity-avatar") {
+            let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
+            if placement == AvatarPlacement::DesktopOverlay && visible {
                 desktop_avatar::create_host(app)?;
+            } else {
+                desktop_avatar::destroy_host(app);
             }
             self.set_avatar_lifecycle(app, AvatarLifecyclePhase::Ready, None);
             return Ok(true);
@@ -1171,6 +1203,54 @@ impl DesktopState {
         if let Ok(mut runtime) = self.runtime.lock() { runtime.safe_mode = true; }
     }
 
+    fn start_bloom_host(&self, app: &AppHandle) -> Result<(), String> {
+        if let Ok(mut guard) = self.bloom_process.lock() {
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    return Ok(());
+                }
+                *guard = None;
+            }
+        }
+        let Some(exe) = resolve_bloom_executable(&self.root, app) else {
+            return Err("IrisTiny.exe not found for Bloom avatar mode".into());
+        };
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--avatar-host");
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not launch Bloom (IrisTiny): {e}"))?;
+        assign_child_to_job(child.id());
+        if let Ok(mut guard) = self.bloom_process.lock() {
+            *guard = Some(child);
+        }
+        Ok(())
+    }
+
+    fn stop_bloom_host(&self) {
+        if let Ok(mut guard) = self.bloom_process.lock() {
+            if let Some(mut child) = guard.take() {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::core::w;
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
+                    if let Ok(hwnd) = FindWindowW(w!("IrisTiny.Avatar"), None) {
+                        if !hwnd.0.is_null() {
+                            let _ = PostMessageW(Some(hwnd), WM_APP + 51, WPARAM(0), LPARAM(0));
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     fn shutdown(&self) {
         self.closing_requested.store(true, Ordering::SeqCst);
         // Finish stopped-core maintenance before exiting; do not orphan a restore worker.
@@ -1179,6 +1259,7 @@ impl DesktopState {
             if runtime.core_status == "closing" { return; }
             runtime.core_status = "closing".into();
         }
+        self.stop_bloom_host();
         self.stop_avatar();
         self.stop_core();
     }
@@ -1229,7 +1310,17 @@ fn run_maintenance(app: &AppHandle, option: &str, value: &str, stop: bool) -> Re
         state.stop_core();
     }
     let operation = (|| {
-        let mut command = if cfg!(debug_assertions) || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some() {
+        let mut command = if env::var("NEUROASIST_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("python"))
+            || env::var_os("NEUROASIST_CORE_EXECUTABLE").is_some()
+        {
+            let mut command = core_command(&state.root)?;
+            command.current_dir(&state.root);
+            command
+        } else if let Some(rust_exe) = resolve_rust_core_executable(&state.root, app) {
+            let mut command = Command::new(rust_exe);
+            command.current_dir(&state.root);
+            command
+        } else if cfg!(debug_assertions) {
             let mut command = core_command(&state.root)?;
             command.current_dir(&state.root);
             command
@@ -1308,6 +1399,110 @@ async fn export_backup(app: AppHandle, name: String) -> Result<bool, String> {
         if destination != source { std::fs::copy(source, destination).map_err(|e| e.to_string())?; }
         Ok(true)
     }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn confirm_main_hide(app: AppHandle, draft: Option<serde_json::Value>) {
+    let state = app.state::<DesktopState>();
+    if let Ok(mut slot) = state.ui_draft.lock() {
+        *slot = draft.clone();
+    }
+    if let Some(payload) = draft {
+        let runtime = state.runtime();
+        let body = payload.to_string();
+        thread::spawn(move || {
+            let _ = core_request_body(&runtime, "PUT", "/ui/state", &body);
+        });
+    }
+    finish_destroy_main_window(&app);
+}
+
+#[tauri::command]
+fn take_ui_draft(app: AppHandle) -> Option<serde_json::Value> {
+    app.state::<DesktopState>()
+        .ui_draft
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
+#[tauri::command]
+async fn configure_avatar_engine(app: AppHandle, engine: String) -> Result<AvatarHostStatus, String> {
+    if !matches!(engine.as_str(), "2d" | "3d" | "bloom") {
+        return Err("Unsupported avatar engine".into());
+    }
+    let state = app.state::<DesktopState>();
+    let runtime = state.runtime();
+    let body = format!(r#"{{"avatar_engine":"{engine}"}}"#);
+    let _ = core_request_body(&runtime, "PATCH", "/settings/runtime", &body);
+    let placement = avatar_placement_from_settings(&desktop_data_root(&state.root));
+    if engine == "bloom" {
+        state.stop_avatar();
+        desktop_avatar::destroy_host(&app);
+        state.start_bloom_host(&app)?;
+        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
+    } else if engine == "2d" {
+        state.stop_bloom_host();
+        state.stop_avatar();
+        let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&state.root));
+        if placement == AvatarPlacement::DesktopOverlay && visible {
+            desktop_avatar::create_host(&app)?;
+        } else {
+            desktop_avatar::destroy_host(&app);
+        }
+        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
+    } else {
+        state.stop_bloom_host();
+        desktop_avatar::destroy_host(&app);
+        let _ = state.start_avatar(&app, placement)?;
+    }
+    state.avatar_host_status()
+}
+
+fn finish_destroy_main_window(app: &AppHandle) {
+    let state = app.state::<DesktopState>();
+    if state.is_closing() {
+        return;
+    }
+    state.hide_in_progress.store(false, Ordering::SeqCst);
+    // Detach embedded Unity avatar if attached to main window before destroying it.
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.destroy();
+    }
+    // Close secondary WebView2 windows that aren't needed in tray mode so WebView2 releases RAM.
+    if let Some(qa) = app.get_webview_window("qa_studio") {
+        let _ = qa.destroy();
+    }
+    if let Some(ed) = app.get_webview_window("text_editor") {
+        let _ = ed.destroy();
+    }
+    let engine = avatar_engine_from_settings(&desktop_data_root(&state.root));
+    if engine != "2d" || !avatar_overlay_visible_from_settings(&desktop_data_root(&state.root)) {
+        desktop_avatar::destroy_host(app);
+    }
+}
+
+fn request_hide_main_to_tray(app: &AppHandle) {
+    let state = app.state::<DesktopState>();
+    if state.is_closing() {
+        return;
+    }
+    if state.hide_in_progress.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("desktop-prepare-hide", ());
+    }
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        if handle.state::<DesktopState>().hide_in_progress.load(Ordering::SeqCst) {
+            let _ = handle.run_on_main_thread({
+                let inner = handle.clone();
+                move || finish_destroy_main_window(&inner)
+            });
+        }
+    });
 }
 
 #[tauri::command]
@@ -1590,6 +1785,7 @@ async fn open_qa_studio(app: AppHandle) -> Result<(), String> {
     );
     WebviewWindowBuilder::new(&app, "qa_studio", WebviewUrl::App("index.html".into()))
         .title("Лаборатория тестирования аватара — QA Studio")
+        .data_directory(webview_data_dir(&app.state::<DesktopState>().root))
         .icon(tauri::include_image!("./icons/128x128.png"))
         .map_err(|e| e.to_string())?
         .decorations(true)
@@ -1620,7 +1816,7 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            show_main_window(app)
+            show_or_create_main_window(app)
         }))
         .on_window_event(|window, event| {
             if matches!(window.label(), "text_editor" | "desktop_avatar") {
@@ -1652,7 +1848,10 @@ fn main() {
                 }
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = window.emit("desktop-request-close", ());
+                    if window.app_handle().state::<DesktopState>().is_closing() {
+                        return;
+                    }
+                    request_hide_main_to_tray(window.app_handle());
                 }
                 WindowEvent::Moved(_) => {
                     // Keep the transparent Unity popup in its chat slot while
@@ -1718,6 +1917,7 @@ fn main() {
                     let Ok(_guard) = state.maintenance.lock() else { return; };
                     let _ = state.start_core(&core_handle);
                 });
+                core_events::spawn(app.clone());
             });
             #[cfg(desktop)]
             app.handle().plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
@@ -1738,6 +1938,9 @@ fn main() {
             set_reference_window_locked,
             reset_reference_window,
             desktop_runtime,
+            confirm_main_hide,
+            take_ui_draft,
+            configure_avatar_engine,
             voice_unload_models,
             voice_restore_models,
             restart_core,
@@ -1799,8 +2002,10 @@ fn create_main_window(app: &AppHandle, runtime: DesktopRuntime) -> tauri::Result
             window_preferences::REFERENCE_HEIGHT + 16.0,
         ),
     };
+    let data_dir = webview_data_dir(&app.state::<DesktopState>().root);
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Iris")
+        .data_directory(data_dir)
         .icon(tauri::include_image!("./icons/128x128.png"))?
         .decorations(false)
         .inner_size(reference.width, reference.height)
@@ -1825,7 +2030,31 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .tooltip(tray_tooltip(&locale))
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_main_window(app),
+            "show" => show_or_create_main_window(app),
+            "voice-toggle" => {
+                let handle = app.clone();
+                thread::spawn(move || {
+                    let rt = handle.state::<DesktopState>().runtime();
+                    let active = core_request_json(&rt, "GET", "/voice/state")
+                        .ok()
+                        .and_then(|v| v["active"].as_bool())
+                        .unwrap_or(false);
+                    let path = if active { "/voice/stop" } else { "/voice/start" };
+                    let _ = core_request(&rt, "POST", path);
+                });
+            }
+            "voice-mute" => {
+                let handle = app.clone();
+                thread::spawn(move || {
+                    let rt = handle.state::<DesktopState>().runtime();
+                    let muted = core_request_json(&rt, "GET", "/voice/state")
+                        .ok()
+                        .and_then(|v| v["muted"].as_bool())
+                        .unwrap_or(false);
+                    let body = format!(r#"{{"muted":{}}}"#, !muted);
+                    let _ = core_request_body(&rt, "POST", "/voice/mute", &body);
+                });
+            }
             "avatar" => {
                 let handle=app.clone();
                 thread::spawn(move || {let _=handle.state::<DesktopState>().toggle_avatar(&handle);});
@@ -1842,18 +2071,11 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
             "models-restore" => set_tray_model_unload(app, None),
             "safe-mode" => restart_in_safe_mode(app),
             "quit" => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                    let _ = window.emit("desktop-request-close", ());
-                } else {
-                    let shutdown_handle = app.clone();
-                    thread::spawn(move || {
-                        shutdown_handle.state::<DesktopState>().shutdown();
-                        shutdown_handle.exit(0);
-                    });
-                }
+                let shutdown_handle = app.clone();
+                thread::spawn(move || {
+                    shutdown_handle.state::<DesktopState>().shutdown();
+                    shutdown_handle.exit(0);
+                });
             }
             _ => {}
         })
@@ -1866,7 +2088,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     ..
                 }
             ) {
-                show_main_window(tray.app_handle());
+                show_or_create_main_window(tray.app_handle());
             }
         })
         .build(app)?;
@@ -1879,12 +2101,27 @@ fn set_tray_model_unload(app: &AppHandle, profile: Option<game_mode::Profile>) {
     }
 }
 
+pub(crate) fn show_or_create_main_window(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = handle.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        } else {
+            let runtime = handle.state::<DesktopState>().runtime();
+            if create_main_window(&handle, runtime).is_ok() {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }
+        }
+    });
+}
+
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
+    show_or_create_main_window(app);
 }
 
 fn restart_in_safe_mode(app: &AppHandle) {
@@ -1947,6 +2184,165 @@ fn desktop_data_root(root: &PathBuf) -> PathBuf {
         .map(PathBuf::from)
         .map(|path| path.join("NeuroAsist"))
         .unwrap_or_else(|| root.join("data")))
+}
+
+pub(crate) fn webview_data_dir(root: &PathBuf) -> PathBuf {
+    if let Some(dir) = env::var_os("WEBVIEW2_USER_DATA_FOLDER").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    desktop_data_root(root).join("webview2")
+}
+
+fn avatar_engine_from_settings(data_root: &PathBuf) -> String {
+    std::fs::read_to_string(data_root.join("settings.json"))
+        .ok()
+        .and_then(|json| {
+            serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|p| p.get("settings")?.get("avatar_engine")?.as_str().map(str::to_owned))
+        })
+        .filter(|e| matches!(e.as_str(), "2d" | "3d" | "bloom"))
+        .unwrap_or_else(|| if cfg!(feature = "unity-avatar") { "3d".into() } else { "2d".into() })
+}
+
+fn resolve_rust_core_executable(root: &PathBuf, app: &AppHandle) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("NEUROASIST_RUST_CORE_EXECUTABLE").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        let bundled = res.join("core").join("iris-core.exe");
+        if bundled.exists() {
+            return Some(bundled);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("iris-core.exe");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    let dev = root.join("apps").join("iris-core").join("target").join("release").join("iris-core.exe");
+    if dev.exists() {
+        return Some(dev);
+    }
+    None
+}
+
+fn resolve_bloom_executable(root: &PathBuf, app: &AppHandle) -> Option<PathBuf> {
+    if let Some(p) = env::var_os("IRIS_TINY_EXECUTABLE").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("IrisTiny.exe");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Ok(res) = app.path().resource_dir() {
+        let bundled = res.join("IrisTiny.exe");
+        if bundled.exists() {
+            return Some(bundled);
+        }
+    }
+    let dev = root.join("experiments").join("iris-tiny").join("target").join("release").join("IrisTiny.exe");
+    if dev.exists() {
+        return Some(dev);
+    }
+    None
+}
+
+fn configure_rust_core_env(command: &mut Command, rust_exe: &PathBuf, root: &PathBuf) {
+    if env::var_os("IRIS_MODEL_WORKER").is_none() {
+        if let Some(parent) = rust_exe.parent() {
+            let sibling = parent.join("iris-model.exe");
+            if sibling.exists() {
+                command.env("IRIS_MODEL_WORKER", sibling);
+            }
+        }
+    }
+    if env::var_os("ORT_DYLIB_PATH").is_none() {
+        if let Some(parent) = rust_exe.parent() {
+            let dll = parent.join("onnxruntime.dll");
+            if dll.exists() {
+                command.env("ORT_DYLIB_PATH", dll);
+            }
+        } else {
+            let dll = root.join("artifacts").join("iris-model-runtime").join("onnxruntime.dll");
+            if dll.exists() {
+                command.env("ORT_DYLIB_PATH", dll);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn assign_child_to_job(pid: u32) {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    struct Job(isize);
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    static JOB: OnceLock<Option<Job>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        Some(Job(h.0 as isize))
+    });
+    if let Some(job) = job {
+        unsafe {
+            if let Ok(proc_h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+                let _ = AssignProcessToJobObject(HANDLE(job.0 as *mut _), proc_h);
+                let _ = CloseHandle(proc_h);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn assign_child_to_job(_pid: u32) {}
+
+fn core_request_body(runtime: &DesktopRuntime, method: &str, path: &str, body: &str) -> Result<(), String> {
+    let address = runtime.api_base_url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(address).map_err(|error| error.to_string())?;
+    stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e| e.to_string())?;
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nX-NeuroAsist-Token: {}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        runtime.api_token,
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response).map_err(|e| e.to_string())?;
+    if response.starts_with("HTTP/1.1 2") {
+        Ok(())
+    } else {
+        Err(response.lines().next().unwrap_or("No HTTP response").into())
+    }
 }
 
 /// The backend owns this persisted preference. The shell reads it only before
@@ -2229,6 +2625,13 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
 ) -> tauri::Result<tauri::menu::Menu<R>> {
     let (show_label, avatar_label, safe_mode_label, quit_label) = tray_copy(locale);
     let show = MenuItemBuilder::with_id("show", show_label).build(manager)?;
+    let (voice_toggle_label, voice_mute_label) = if locale == "en" {
+        ("Start / stop voice", "Mute / unmute microphone")
+    } else {
+        ("Голосовой режим (вкл/выкл)", "Микрофон (выкл/вкл)")
+    };
+    let voice_toggle = MenuItemBuilder::with_id("voice-toggle", voice_toggle_label).build(manager)?;
+    let voice_mute = MenuItemBuilder::with_id("voice-mute", voice_mute_label).build(manager)?;
     let avatar = MenuItemBuilder::with_id("avatar", avatar_label).build(manager)?;
     let (models_label, tts_label, voice_label, all_label, restore_label) = if locale == "en" {
         (
@@ -2258,7 +2661,7 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     let safe_mode = MenuItemBuilder::with_id("safe-mode", safe_mode_label).build(manager)?;
     let quit = MenuItemBuilder::with_id("quit", quit_label).build(manager)?;
     MenuBuilder::new(manager)
-        .items(&[&show, &avatar, &models, &safe_mode, &quit])
+        .items(&[&show, &voice_toggle, &voice_mute, &avatar, &models, &safe_mode, &quit])
         .build()
 }
 

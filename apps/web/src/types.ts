@@ -175,6 +175,7 @@ export type ReadinessResponse = {
   models?: ManagedModel[];
   api_key_configured?: boolean;
   fast_startup_enabled?: boolean;
+  native_audio?: boolean;
   voice_preparation?: VoicePreparation;
   game_mode_voice_paused?: boolean;
   tts_paused?: boolean;
@@ -247,6 +248,7 @@ export type AvatarOverlaySettings = {
 };
 
 export type AvatarPlacement = "desktop_overlay" | "in_app";
+export type AvatarEngine = "2d" | "3d" | "bloom";
 export type AvatarQuality = "low" | "medium" | "high";
 export type InterfaceLocale = "ru" | "en";
 
@@ -270,6 +272,8 @@ export type PublicSettings = {
   voice_microphone_profile: "headset" | "balanced" | "speakers";
   voice_input_device_id: string;
   voice_output_device_id: string;
+  voice_volume?: number;
+  voice_muted?: boolean;
   voice_vad: {
     configured_provider: string;
     active_provider: string;
@@ -288,6 +292,7 @@ export type PublicSettings = {
   voice_tts_model: string | null;
   voice_tts_device: string | null;
   avatar_enabled: boolean;
+  avatar_engine?: AvatarEngine;
   avatar_placement: AvatarPlacement;
   avatar_in_app_visible: boolean;
   avatar_in_app_quality: AvatarQuality;
