@@ -1,5 +1,15 @@
 # Iris — полная миграция ядра на Rust
 
+## Этап 6. Локальная 0.10.0-rc.2, 22 декабря 2026 года
+
+Рабочая ветка `codex/iris-rust-migration`. Восстановлен функциональный паритет Rust Core с оригинальной Python-реализацией без возврата обязательных зависимостей от Python и Unity:
+
+- **Личность и характер**: `character_state.rs` (12 эмоций с полураспадом, эскалация, извинение/прощение, отношения и дневные бюджеты, рефлексии и дневник `in_turn_v1` / `in_turn_auto_grievance`), `dialogue.rs` (регистр эпизода `street|restrained|clean`, ритм, обратная связь по нежелательным словам), `memes.rs` (`meme-library.json` v2, 8 базовых карточек, CRUD, фильтрация мата и повторов), `opinions.rs` (`iris-opinions.sqlite3`, история ревизий, оптимистическая блокировка).
+- **Память и контекст**: `memory_policy.rs` (32 канонических слота, пофактовое подавление, редактирование секретов, уточнения для чувствительных/заблокированных фактов, свежесть и срок действия), обновлённые `memory.rs`, `extraction.rs` и `storage.rs` (учёт `user` и `assistant` реплик, версии тем, статусы планов, сохранение `canonical` в `evidence`, явный `cardinality: "single"` при замещении).
+- **Телеметрия, история и UI-контракты**: `telemetry.rs` (`conversation_usage` и `data/llmdebug.db`), эндпоинты `/conversation/usage`, `/debug/llm/*`, `/maintenance/preview`, `/timeline/range`, `/timeline/messages/{id}/context`, `/episodes*`, `/memory/index/status`, `/memory-context/*`, `/memory/topics/{id}`, `/memory/commitments/{key}`, согласованные контракты `/avatar/status`, `/avatar/overlay`, `/models`, `/environment/status` и `/environment/search/check`.
+- **Coding Agent и напоминания**: встроенный `coding.Dockerfile`, `GET /coding/image`, `POST /coding/image/prepare|cancel`, `PATCH /skills/plugins/{skill_id}` (`when_active: "wait"|"stop"`, `409 skill_busy`), `DELETE /coding/tasks`, построчный LCS unified diff, автоделегирование из чата при `coding_auto_delegate`, расширенный разбор напоминаний («через полчаса», «завтра в 10», «в 18:30»).
+- **Проверки**: добавлен интеграционный скрипт `scripts/check_iris_rc2_parity.py`. Пройдены тесты `iris-core`, `iris-model`, `iris-tiny`, `desktop/src-tauri`, `apps/web`, а также `check_native_profile.py`, `check_iris_rust_core.py`, `check_iris_rust_text.py` и `check_iris_rust_workers.py`. Испытания GPU, живого голоса, длительной стабильности и чистой установки Windows остаются следующим этапом.
+
 ## Этап 5. Локальная 0.10.0-rc.1, 22 декабря 2026 года
 
 Рабочая ветка `codex/iris-rust-migration`, базовая точка ревизии `34dc613a`. Ранние разделы ниже описывают промежуточные состояния. Активны Rust Core, Iris Pixel, Bloom и вариант без аватара. Unity остаётся в архиве. Сборка использует [нативный процесс выпуска](release-runbook.md) и [ручную приёмку](rc-windows.md). Публичная готовность не подтверждена.
