@@ -2,7 +2,7 @@
 
 Usage: python scripts/stage_native_runtime.py APP_DIR [--vc-redist-dir DIR]
 VC redist files must come from a licensed Visual Studio installation.
-The default is the pinned VS 2019 x64 CRT directory. Set IRIS_VC_REDIST_DIR
+The default is artifacts/iris-model-runtime/vc (14.44.35211.0 x64). Set IRIS_VC_REDIST_DIR
 to use an equivalent local copy. No Python packages are required.
 """
 import argparse
@@ -22,12 +22,12 @@ RUNTIME_HASHES = {
     "silero-vad/6.2.1/silero_vad.onnx": "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3",
 }
 VC_HASHES = {
-    "vcruntime140.dll": "270ba17bf89cc2eb6e6ce536eb78e4614ab5499f653ab7e07fe9e3d33bf3b6e3",
-    "vcruntime140_1.dll": "f3754fc6ec87bcf84e05f3287b5de7bd305a30a0e1db7d478cb6353600682784",
-    "msvcp140.dll": "75872c426555ac8af55b5a7f6d4aea8831af74353b22612850a2bfc40e3b67e1",
-    "msvcp140_1.dll": "9d6a0264a41ef8b3e758cfcced8ab3270c76211b75af6981c991b50cb00f2a85",
+    "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+    "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+    "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+    "msvcp140_1.dll": "bfad5aef4c63a669e3c140655cdfdf395b6c979b400a447bd5dcb65ed8826c3d",
 }
-VC_DEFAULT = Path("C:/Program Files (x86)/Microsoft Visual Studio/2019/BuildTools/VC/Redist/MSVC/14.29.30133/x64/Microsoft.VC142.CRT")
+VC_DEFAULT = RUNTIME / "vc"
 FONT_HASH = "9124d9e88ac6c11d761f35241713a51d68e2c4ebedce0edaca834717a00959ec"
 SYSTEM_DLLS = {
     "kernel32.dll", "advapi32.dll", "dbghelp.dll", "setupapi.dll", "dxgi.dll",

@@ -18,10 +18,10 @@ Geologica
 See licenses/fonts/Geologica-OFL.txt for the copyright and SIL Open Font
 License. https://github.com/google/fonts/tree/main/ofl/geologica
 
-Microsoft Visual C++ runtime
+Microsoft Visual C++ runtime 14.44.35211.0 x64
 Unmodified application-local redistributable DLLs are subject to the
 Microsoft Visual Studio software license terms and REDIST list.
-https://learn.microsoft.com/en-us/visualstudio/releases/2019/redistribution
+https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
 https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files
 
 Optional model licenses are supplied with their respective components.

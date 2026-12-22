@@ -26,7 +26,10 @@ function Set-IrisSignature([string]$File) {
 }
 Push-Location $root
 try {
-    if (($RequireCleanWorktree -or $ReleaseTag) -and (git status --porcelain --untracked-files=all)) { throw 'Clean worktree required' }
+    if ($RequireCleanWorktree -or $ReleaseTag) {
+        $changes = git status --porcelain --untracked-files=all
+        if ($LASTEXITCODE -or $changes) { throw 'Clean worktree required' }
+    }
     if ($ReleaseTag) { Invoke-VerifiedStep $python scripts/sync_version.py --release-tag $ReleaseTag }
     Invoke-VerifiedStep $python scripts/check_docs.py
     Invoke-VerifiedStep $python scripts/avatar_assets.py check-public
@@ -54,6 +57,7 @@ try {
     foreach ($crate in 'iris-core','iris-model') { Copy-Item "apps/$crate/target/release/$crate.exe" "$app/core" }
     foreach ($file in Get-ChildItem $app -File -Recurse -Filter *.exe) { Set-IrisSignature $file.FullName }
     if ((& "$app/core/iris-core.exe" --version) -ne "iris-core $version") { throw "Wrong bundled core version" }
+    Invoke-VerifiedStep $python scripts/check_native_worker.py $app
     Invoke-VerifiedStep $python scripts/check_preinstaller_app.py --app $app --source-record $source --output "$output/application.json"
     if (!$AppOnly) {
         $theme = Join-Path $work 'theme'
@@ -81,6 +85,7 @@ try {
         $signature = if ($SigningCertificateThumbprint) {'authenticode'} else {'unsigned'}
         Invoke-VerifiedStep $python scripts/check_release_artifact.py --artifact $installer --staging $app --version $version --avatar-profile 2D --signing-status $signature --source-record $source --output "$output/iris-$version-release-manifest.json"
     }
+    Copy-Item Docs/rc-windows.md "$output/INSTALL.md"
     Get-ChildItem $output -Recurse -File -Exclude SHA256SUMS.txt | Sort-Object FullName | ForEach-Object {
         "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/'))"
     } | Set-Content "$output/SHA256SUMS.txt" -Encoding ascii

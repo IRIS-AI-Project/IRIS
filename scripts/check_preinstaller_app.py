@@ -97,7 +97,7 @@ def manifest(directory: Path, source_record: Path | None = None, avatar_profile:
             "avatar_profile": avatar_profile,
             "created_at_utc": datetime.now(UTC).isoformat(), "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
             "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)),
-            **source, "files": files, "installer": False, "distribution_approved": False}
+            "source_tree_sha256": source["source_tree_sha256"], "files": files, "installer": False, "distribution_approved": False}
 
 
 if __name__ == "__main__":

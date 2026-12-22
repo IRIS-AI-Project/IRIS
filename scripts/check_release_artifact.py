@@ -252,7 +252,7 @@ def build_manifest(
         },
         "privacy_scan": {
             "method": "pre-nsis-resource-tree",
-            "scanned_roots": [str(root) for root in scanned_roots],
+            "scanned_roots": [root.name for root in scanned_roots],
             "forbidden_files": [],
         },
         "dependency_scan": {
