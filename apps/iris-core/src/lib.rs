@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod audio_dsp;
+pub mod avatar;
 mod backup;
 mod coding;
 mod coding_history;
@@ -18,6 +19,7 @@ pub mod ipc;
 mod jobs;
 mod memory;
 pub mod models;
+pub mod pipe_ipc;
 mod provider;
 mod recall;
 mod reminder_http;

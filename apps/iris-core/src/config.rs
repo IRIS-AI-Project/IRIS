@@ -111,9 +111,27 @@ impl Config {
             .context("NEUROASIST_DESKTOP_TOKEN is required")?;
         let port = env_value("NEUROASIST_PORT", 8000)?;
         let db_path = profile.join("data/neuroasist.sqlite3");
+        if !db_path.exists() {
+            if let Some(parent) = db_path.parent() {
+                fs::create_dir_all(parent).context("Cannot create profile data directory")?;
+            }
+            let conn = rusqlite::Connection::open(&db_path)
+                .context("Cannot initialize new SQLite v22 profile database")?;
+            conn.execute_batch(include_str!("schema_v22.sql"))
+                .context("Cannot apply SQLite v22 schema")?;
+            let now = crate::now();
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO companion_relationships (id, display_name, status, created_at, updated_at) VALUES ('primary', 'Iris', 'active', ?1, ?1)",
+                [&now],
+            );
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO conversation_timelines (id, relationship_id, title, created_at, updated_at) VALUES ('primary-timeline', 'primary', 'Primary Timeline', ?1, ?1)",
+                [&now],
+            );
+        }
         let db = db_path
             .canonicalize()
-            .context("Initialize the profile with Python Core before starting Rust Core")?;
+            .context("Cannot resolve profile database")?;
         ensure!(db.starts_with(&profile), "Database is outside the profile");
         if let Some(override_path) = env::var_os("SQLITE_PATH") {
             let path = PathBuf::from(override_path);
@@ -231,13 +249,34 @@ const PATCHABLE: &[&str] = &[
     "voice_live_playback_prebuffer_ms",
     "voice_input_device_id",
     "voice_output_device_id",
+    "voice_volume",
+    "voice_muted",
+    "live_conversation_enabled",
+    "live_conversation_interruption_sensitivity",
+    "live_conversation_pause_tolerance",
+    "live_conversation_echo_mode",
+    "game_mode",
     "reminder_voice_enabled",
     "reminder_system_notifications_enabled",
     "reminder_snooze_minutes",
+    "avatar_engine",
     "avatar_placement",
     "avatar_in_app_visible",
     "avatar_in_app_quality",
     "avatar_desktop_quality",
+    "avatar_overlay_visible",
+    "avatar_overlay_always_on_top",
+    "avatar_overlay_locked",
+    "avatar_overlay_desktop_mode",
+    "avatar_overlay_layouts",
+    "avatar_overlay_subtitles_enabled",
+    "avatar_overlay_subtitle_position",
+    "avatar_overlay_scale",
+    "avatar_overlay_monitor",
+    "avatar_overlay_x",
+    "avatar_overlay_y",
+    "avatar_overlay_width",
+    "avatar_overlay_height",
     "location_mode",
     "location_city",
     "weather_enabled",
@@ -541,6 +580,7 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
         "voice_playback_rate" => {
             rounded_range(value, 0.70, 1.30, "Unsupported voice playback rate")
         }
+        "voice_volume" => rounded_range(value, 0.0, 1.5, "Unsupported voice volume"),
         "voice_live_playback_prebuffer_segments" => {
             integer_range(value, 1, 4, "Unsupported live playback prebuffer segments")
         }
@@ -551,6 +591,7 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
             &["background", "startup", "ask", "dialog"],
             "Unsupported voice preparation mode",
         ),
+        "avatar_engine" => allowed(&["2d", "3d", "bloom"], "Unsupported avatar engine"),
         "avatar_placement" => allowed(
             &["desktop_overlay", "in_app"],
             "Unsupported avatar placement",

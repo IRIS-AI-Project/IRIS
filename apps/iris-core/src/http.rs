@@ -107,6 +107,16 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/voice/volume", axum::routing::put(voice_volume))
         .route("/voice/preview", post(voice_preview))
         .route("/debug/voice/latency", get(voice_latency))
+        .route("/ui/state", get(get_ui_state).put(put_ui_state))
+        .route("/avatar/status", get(avatar_status))
+        .route("/avatar/overlay", get(avatar_overlay_get).put(avatar_overlay_put))
+        .route("/avatar/sleep", post(avatar_sleep))
+        .route("/avatar/audio/mute", post(avatar_audio_mute))
+        .route("/avatar/presentation", post(avatar_presentation))
+        .route("/avatar/stop", post(avatar_stop))
+        .route("/avatar/test/emotion", post(avatar_test_emotion))
+        .route("/avatar/test/gesture", post(avatar_test_gesture))
+        .route("/avatar/test/speak", post(avatar_test_speak))
         .route("/events", get(events))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/models", get(models))
@@ -119,6 +129,7 @@ pub fn router(core: Arc<Core>) -> Router {
     rest.route("/ws/events", get(events_socket))
         .route("/ws/voice/{session_id}", get(voice_socket))
         .route("/ws/voice-input/{session_id}", get(voice_input_socket))
+        .route("/ws/avatar", get(avatar_socket))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(
             CorsLayer::new()
@@ -479,6 +490,146 @@ fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(&byte_len.to_le_bytes());
     out.extend_from_slice(pcm);
     out
+}
+
+async fn get_ui_state(State(core): State<Arc<Core>>) -> Json<Value> {
+    let val = core.ui_state.lock().map(|g| g.clone()).unwrap_or_else(|_| json!({}));
+    Json(val)
+}
+
+async fn put_ui_state(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    if let Ok(mut g) = core.ui_state.lock() {
+        *g = body.clone();
+    }
+    Json(body)
+}
+
+async fn avatar_status(State(core): State<Arc<Core>>) -> Json<Value> {
+    Json(core.avatar.status())
+}
+
+async fn avatar_overlay_get(State(core): State<Arc<Core>>) -> HttpResult {
+    let s = core.settings().await?;
+    Ok(Json(json!({
+        "visible": s["avatar_overlay_visible"].as_bool().unwrap_or(true),
+        "always_on_top": s["avatar_overlay_always_on_top"].as_bool().unwrap_or(true),
+        "locked": s["avatar_overlay_locked"].as_bool().unwrap_or(false),
+        "desktop_mode": s["avatar_overlay_desktop_mode"].as_str().unwrap_or("full_body"),
+        "layouts": s["avatar_overlay_layouts"],
+        "subtitles_enabled": s["avatar_overlay_subtitles_enabled"].as_bool().unwrap_or(true),
+        "subtitle_position": s["avatar_overlay_subtitle_position"].as_str().unwrap_or("bottom"),
+        "scale": s["avatar_overlay_scale"].as_f64().unwrap_or(1.0),
+        "monitor": s["avatar_overlay_monitor"].as_str().unwrap_or("primary"),
+        "x": s["avatar_overlay_x"].as_f64().unwrap_or(80.0),
+        "y": s["avatar_overlay_y"].as_f64().unwrap_or(80.0),
+        "width": s["avatar_overlay_width"].as_f64().unwrap_or(320.0),
+        "height": s["avatar_overlay_height"].as_f64().unwrap_or(480.0),
+    })))
+}
+
+async fn avatar_overlay_put(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    let mut patch = Map::new();
+    if let Some(obj) = body.as_object() {
+        for (k, v) in obj {
+            patch.insert(format!("avatar_overlay_{k}"), v.clone());
+        }
+    }
+    let _ = core.patch_settings(patch).await;
+    let overlay = avatar_overlay_get(State(core.clone())).await?;
+    core.avatar.broadcast("overlay.updated", overlay.0.clone());
+    Ok(overlay)
+}
+
+async fn avatar_sleep(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    let sleep = body["sleep"].as_bool().unwrap_or(false);
+    if sleep {
+        core.voice.set_phase(iris_ipc::IrisBloomPhase::Sleeping, false);
+    } else {
+        core.voice.set_phase(iris_ipc::IrisBloomPhase::Idle, false);
+    }
+    Json(core.avatar.set_sleep(sleep, body["session_id"].as_str()))
+}
+
+async fn avatar_audio_mute(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    let muted = body["muted"].as_bool().unwrap_or(false);
+    Json(core.avatar.set_muted(muted))
+}
+
+async fn avatar_presentation(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    Json(core.avatar.set_presentation(
+        body["mode"].as_str().unwrap_or("desktop_overlay"),
+        body["revision"].as_u64().unwrap_or(0),
+    ))
+}
+
+async fn avatar_stop(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    Json(core.avatar.stop(body["session_id"].as_str(), body["utterance_id"].as_str()))
+}
+
+async fn avatar_test_emotion(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    Json(core.avatar.set_emotion(
+        body["session_id"].as_str(),
+        body["emotion"].as_str().unwrap_or("neutral"),
+        body["intensity"].as_f64().unwrap_or(0.8),
+    ))
+}
+
+async fn avatar_test_gesture(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
+    Json(core.avatar.gesture(
+        body["session_id"].as_str(),
+        body["gesture"].as_str().unwrap_or("greeting"),
+        body["intensity"].as_f64().unwrap_or(0.8),
+        body["interrupt"].as_bool().unwrap_or(false),
+    ))
+}
+
+async fn avatar_test_speak(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let text = body["text"].as_str().unwrap_or("Проверка аватара.").to_owned();
+    let req_id = crate::id();
+    let sent = core.avatar.broadcast("speak", json!({"voice_request_id": req_id, "text": text}));
+    (StatusCode::ACCEPTED, Json(json!({"voice_request_id": req_id, "status": "queued", "sent": sent})))
+}
+
+async fn avatar_socket(
+    State(core): State<Arc<Core>>,
+    Query(options): Query<SocketOptions>,
+    socket: WebSocketUpgrade,
+) -> Result<Response> {
+    authenticate_socket(&core, &options)?;
+    let version = options.version.unwrap_or(1);
+    if !matches!(version, 1 | 2) {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Unsupported avatar WebSocket version",
+        ));
+    }
+    let client_id = crate::id();
+    let mut rx = core.avatar.register(client_id.clone(), version);
+    core.events.publish("avatar.connected", "info", "Avatar client connected", json!({"client_id": client_id}));
+    Ok(socket.max_message_size(64 * 1024).on_upgrade(move |mut socket| async move {
+        let shutdown = core.shutdown_token();
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                input = socket.recv() => match input {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            core.avatar.handle_inbound(&client_id, &v);
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    _ => {}
+                },
+                msg = rx.recv() => match msg {
+                    Ok(payload) => if !send(&mut socket, payload).await { break; },
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        core.avatar.unregister(&client_id);
+        core.events.publish("avatar.disconnected", "info", "Avatar client disconnected", json!({"client_id": client_id}));
+    }))
 }
 
 async fn voice_input_socket(

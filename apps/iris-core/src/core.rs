@@ -116,6 +116,8 @@ pub struct Core {
     pub config: Config,
     pub models: Arc<crate::models::Models>,
     pub voice: Arc<crate::voice::VoiceRuntime>,
+    pub avatar: Arc<crate::avatar::AvatarService>,
+    pub ui_state: SyncMutex<Value>,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
@@ -197,6 +199,8 @@ impl Core {
             config,
             models,
             voice: Arc::new(crate::voice::VoiceRuntime::new()),
+            avatar: Arc::new(crate::avatar::AvatarService::new()),
+            ui_state: SyncMutex::new(json!({})),
             store,
             documents: Default::default(),
             provider,
@@ -227,6 +231,7 @@ impl Core {
         }
         tokio::spawn(crate::reminders::schedule(core.clone()));
         crate::coding::start(&core);
+        crate::pipe_ipc::spawn(core.clone());
         Ok(core)
     }
 
@@ -346,6 +351,33 @@ impl Core {
             .structured(messages, max_tokens)
             .await
             .map_err(Error::from)
+    }
+
+    pub async fn quick_text_transform(&self, instruction: &str, text: &str) -> std::result::Result<String, String> {
+        if !self.key_configured {
+            return Err("DeepSeek API key is not configured".into());
+        }
+        let user_content = if text.trim().is_empty() {
+            instruction.to_owned()
+        } else {
+            format!("{instruction}\n\n{text}")
+        };
+        let messages = vec![
+            json!({"role": "system", "content": "Отвечай точно и кратко в формате JSON: {\"result\": \"...\"}."}),
+            json!({"role": "user", "content": user_content}),
+        ];
+        let val = self
+            .provider
+            .structured(messages, 1024)
+            .await
+            .map_err(|e| e.message.to_owned())?;
+        if let Some(s) = val["result"].as_str() {
+            return Ok(s.to_owned());
+        }
+        if let Some(s) = val["text"].as_str() {
+            return Ok(s.to_owned());
+        }
+        Ok(val.to_string())
     }
     pub async fn settings(&self) -> Result<Value> {
         self.store
