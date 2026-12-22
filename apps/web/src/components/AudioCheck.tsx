@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createTimer } from "animejs";
 import { MaterialButton } from "./MaterialButton";
 import { getVoicePreview } from "../api";
-import { setAudioElementOutput } from "../audio-devices";
+import { isWasapiDeviceId, resolveBrowserDeviceId, setAudioElementOutput } from "../audio-devices";
 import { useGameModeStatus } from "../game-mode";
 
 export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRate = 1, checks = ["microphone", "voice"] }: {
@@ -43,7 +43,19 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
     const token = generation.current;
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error("Проверка микрофона недоступна в этом окне");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true, video: false });
+      const resolvedInput = isWasapiDeviceId(inputDeviceId)
+        ? await resolveBrowserDeviceId("audioinput", inputDeviceId)
+        : inputDeviceId;
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: resolvedInput ? { deviceId: { exact: resolvedInput } } : true, video: false });
+      } catch (err) {
+        if (resolvedInput && err instanceof Error && (err.name === "OverconstrainedError" || err.name === "NotFoundError")) {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        } else {
+          throw err;
+        }
+      }
       if (token !== generation.current || voiceUnavailableRef.current) { stream.getTracks().forEach(track => track.stop()); return; }
       resources.current.stream = stream;
       const context = new AudioContext();

@@ -726,6 +726,56 @@ export function ChatPage({
     return () => { cancelled = true; };
   }, [selectedOutputDeviceId]);
 
+  const activeInputDeviceRef = useRef(selectedInputDeviceId);
+  useEffect(() => {
+    if (activeInputDeviceRef.current === selectedInputDeviceId) return;
+    activeInputDeviceRef.current = selectedInputDeviceId;
+    if (!liveConversation || !vadRecorderRef.current || !pcmInputRef.current || voicePausedRef.current || liveConnectingRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const switchInputDevice = async () => {
+      const oldRecorder = vadRecorderRef.current;
+      const input = pcmInputRef.current;
+      if (!oldRecorder || !input) return;
+      oldRecorder.stop();
+      const nextRecorder = new BrowserVadRecorder();
+      vadRecorderRef.current = nextRecorder;
+      try {
+        const capture = await nextRecorder.start(
+          (pcm16) => { if (!cancelled && !voicePausedRef.current) pcmInputRef.current?.sendPcm(pcm16); },
+          (nextState, event) => {
+            if (cancelled || voicePausedRef.current) return;
+            if (nextState !== "speech") cancelPendingBargeIn();
+            if (event === "speech_started") {
+              setVoiceState("recording");
+              updateConversationStatus("Слышу вас");
+            } else if (event === "speech_ended") {
+              setVoiceState("transcribing");
+            }
+          },
+          "live",
+          selectedInputDeviceId,
+        );
+        if (cancelled) {
+          nextRecorder.stop();
+          return;
+        }
+        await input.connect(capture.sampleRate, settings?.voice_language ?? "ru", capture);
+        if (!cancelled) {
+          updateConversationStatus("Микрофон включён");
+        }
+      } catch {
+        if (!cancelled) {
+          nextRecorder.stop();
+          setError("Не удалось переключить микрофон.");
+        }
+      }
+    };
+    void switchInputDevice();
+    return () => { cancelled = true; };
+  }, [cancelPendingBargeIn, liveConversation, selectedInputDeviceId, settings?.voice_language, updateConversationStatus]);
+
   const stopVoicePlayback = useCallback((except?: HTMLAudioElement) => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -1768,9 +1818,12 @@ export function ChatPage({
         } else if (event.type === "conversation.cancelled") {
           clearLiveSttTranscript();
           updateConversationStatus("Микрофон включён");
+        } else if (event.type === "voice.input.vad_changed") {
+          updateConversationStatus("Микрофон включён");
         } else if (event.type === "voice.input.error") {
           clearLiveSttTranscript();
           setError(event.message ?? "Не удалось обработать голосовой ввод");
+          setVoiceState((current) => (current === "transcribing" || current === "thinking" ? "idle" : current));
         }
       });
       pcmInputRef.current = input;

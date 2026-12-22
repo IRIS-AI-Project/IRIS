@@ -1,4 +1,5 @@
 import workletUrl from "./audio/neuro-vad.worklet.js?url&no-inline";
+import { resolveBrowserDeviceId } from "./audio-devices";
 
 export type VadState = "idle" | "listening" | "speech_candidate" | "speech" | "end_pending";
 export type VadEvent = "speech_started" | "speech_ended" | null;
@@ -97,13 +98,14 @@ export class BrowserVadRecorder {
     if (!globalThis.AudioWorkletNode || !navigator.mediaDevices?.getUserMedia) {
       throw new Error("AudioWorklet VAD is unavailable in this browser");
     }
-    const requestedConstraints = microphoneConstraints(profile, inputDeviceId);
+    const resolvedDeviceId = await resolveBrowserDeviceId("audioinput", inputDeviceId);
+    const requestedConstraints = microphoneConstraints(profile, resolvedDeviceId);
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: requestedConstraints,
       });
     } catch (err) {
-      if (inputDeviceId) {
+      if (resolvedDeviceId) {
         this.stream = await navigator.mediaDevices.getUserMedia({
           audio: microphoneConstraints(profile, ""),
         });

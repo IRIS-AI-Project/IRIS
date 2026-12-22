@@ -12,7 +12,11 @@ vi.mock("./ReminderDelivery", () => ({ allowReminderNotifications: vi.fn().mockR
 vi.mock("./AppDialog", () => ({ AppDialog: ({ open, children, headerContent }: { open: boolean; children: ReactNode; headerContent?: ReactNode }) => open ? <div role="dialog">{headerContent}{children}</div> : null }));
 vi.mock("./MaterialButton", () => ({ MaterialButton: ({ materialKey: _key, appearance: _appearance, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { materialKey?: string; appearance?: string }) => <button {...props} /> }));
 vi.mock("animejs", () => ({ createTimer: vi.fn(() => ({ cancel: vi.fn() })) }));
-vi.mock("../audio-devices", () => ({ setAudioElementOutput: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("../audio-devices", () => ({
+  setAudioElementOutput: vi.fn().mockResolvedValue(undefined),
+  isWasapiDeviceId: (id: string) => /^\{[0-9.]+\}\./i.test(id),
+  resolveBrowserDeviceId: vi.fn(async (_kind: string, id: string) => id),
+}));
 
 import { GlobalSearch } from "./GlobalSearch";
 import { AudioCheck } from "./AudioCheck";
