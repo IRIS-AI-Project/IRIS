@@ -112,6 +112,74 @@ impl Chat {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum LiveFrame {
+    Json(Value),
+    AudioSegment {
+        session_id: String,
+        utterance_id: String,
+        generation: Option<i64>,
+        segment_id: usize,
+        text: String,
+        wav: Arc<[u8]>,
+        duration_seconds: f64,
+        sample_rate: u32,
+    },
+}
+
+impl Clone for LiveFrame {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Json(v) => Self::Json(v.clone()),
+            Self::AudioSegment {
+                session_id,
+                utterance_id,
+                generation,
+                segment_id,
+                text,
+                wav,
+                duration_seconds,
+                sample_rate,
+            } => Self::AudioSegment {
+                session_id: session_id.clone(),
+                utterance_id: utterance_id.clone(),
+                generation: *generation,
+                segment_id: *segment_id,
+                text: text.clone(),
+                wav: wav.clone(),
+                duration_seconds: *duration_seconds,
+                sample_rate: *sample_rate,
+            },
+        }
+    }
+}
+
+pub(crate) fn sanitize_for_tts(clause: &str) -> Option<String> {
+    let mut cleaned = clause
+        .replace("**", " ")
+        .replace("__", " ")
+        .replace('`', " ");
+    // Strip markdown heading prefixes like "## "
+    let trimmed_start = cleaned.trim_start();
+    if trimmed_start.starts_with('#') {
+        cleaned = trimmed_start.trim_start_matches('#').to_owned();
+    }
+    // Replace bare '<' and '>' outside explicit <ru>...</ru> / <en>...</en> tags
+    if cleaned.contains('<') || cleaned.contains('>') {
+        let lower = cleaned.to_lowercase();
+        let has_valid_tag = (lower.contains("<ru>") && lower.contains("</ru>"))
+            || (lower.contains("<en>") && lower.contains("</en>"));
+        if !has_valid_tag {
+            cleaned = cleaned.replace(['<', '>'], " ");
+        }
+    }
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !normalized.chars().any(|c| c.is_alphanumeric()) {
+        return None;
+    }
+    Some(normalized)
+}
+
 pub struct Core {
     pub config: Config,
     pub models: Arc<crate::models::Models>,
@@ -136,7 +204,7 @@ pub struct Core {
     shutdown: CancellationToken,
     submissions: Arc<Semaphore>,
     active: Mutex<Option<ActiveTurn>>,
-    live: broadcast::Sender<Value>,
+    live: broadcast::Sender<LiveFrame>,
     pub(crate) audio: broadcast::Sender<crate::voice::Audio>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
     pub(crate) events: Arc<Events>,
@@ -161,7 +229,7 @@ impl ActiveTurn {
 }
 
 pub(crate) struct LiveSubscription {
-    pub rx: broadcast::Receiver<Value>,
+    pub rx: broadcast::Receiver<LiveFrame>,
     clients: Arc<SyncMutex<HashMap<String, usize>>>,
     session: String,
 }
@@ -233,8 +301,8 @@ impl Core {
             shutdown: CancellationToken::new(),
             submissions: Arc::new(Semaphore::new(16)),
             active: Mutex::new(None),
-            live: broadcast::channel(128).0,
-            audio: broadcast::channel(4).0,
+            live: broadcast::channel(256).0,
+            audio: broadcast::channel(32).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
             events: Arc::new(Events::new()),
             extraction_wake: Default::default(),
@@ -816,15 +884,30 @@ impl Core {
             "timestamp_ms".to_owned(),
             json!(self.start_time.elapsed().as_millis() as u64),
         );
-        let _ = self.live.send(payload);
+        let _ = self.live.send(LiveFrame::Json(payload));
     }
 
     async fn generate(&self, turn: &Turn, live: bool, cancel: CancellationToken) -> Result<Value> {
+        let pre_settings = if live { self.settings().await.ok() } else { None };
+        let settings_wants_tts = pre_settings
+            .as_ref()
+            .is_some_and(|s| s["voice_tts_enabled"] == true);
+        let pre_tts_epoch = if live && settings_wants_tts {
+            self.models.epoch(crate::models::Kind::Tts).ok()
+        } else {
+            None
+        };
+        let native_playback = self.voice.active.load(std::sync::atomic::Ordering::Acquire);
+        let ws_audio_enabled = pre_tts_epoch.is_some() && !native_playback;
         if live {
+            self.voice.update_diagnostics(|d| {
+                d.utterances_started += 1;
+                d.last_stage = Some("utterance_started".into());
+            });
             self.emit_live(
                 turn,
                 "voice.utterance.started",
-                json!({"audio_enabled":false}),
+                json!({"audio_enabled": ws_audio_enabled}),
             );
         }
         let context_turn = turn.clone();
@@ -892,6 +975,7 @@ impl Core {
                     })
             })
             .await;
+        let mut pending_tts_task: Option<JoinHandle<()>> = None;
         let result = match context {
             Ok((mut messages, memory, mut settings, guide, eid, ep_style, recent_assistant, ctx_mems)) => {
                 last_event_id = eid;
@@ -1010,24 +1094,26 @@ impl Core {
                 let msg_count = messages.len();
                 let mut first_token_ms = None;
                 let mut segmenter = crate::voice::IncrementalSegmenter::default();
-                let tts_enabled = live && settings["voice_tts_enabled"] == true;
+                let tts_enabled = live && settings["voice_tts_enabled"] == true && pre_tts_epoch.is_some();
                 let (tts_tx, tts_task) = if tts_enabled {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String)>(16);
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                     let core_models = self.models.clone();
                     let core_audio = self.audio.clone();
+                    let core_live = self.live.clone();
                     let core_voice = self.voice.clone();
                     let core_events = self.events.clone();
                     let tts_cancel = cancel.clone();
-                    let tts_epoch = self.models.epoch(crate::models::Kind::Tts).ok();
+                    let model_epoch = pre_tts_epoch.clone().unwrap();
                     let tts_settings = settings.clone();
                     let lexicon = self.load_pronunciation_lexicon().await;
                     let playback_epoch = self.voice.shared.current_epoch();
                     let session_name = turn.user.session_id.clone().unwrap_or_default();
                     let utterance_name = turn.assistant.utterance_id.clone().unwrap_or_default();
+                    let turn_generation = turn.user.generation;
                     let task = tokio::spawn(async move {
-                        let Some(model_epoch) = tts_epoch else { return; };
+                        let mut emitted_seg_id = 0usize;
                         let mut first_audio_ms = None;
-                        while let Some((idx, segment)) = tokio::select! {
+                        while let Some(raw_clause) = tokio::select! {
                             biased;
                             _ = tts_cancel.cancelled() => None,
                             _ = model_epoch.cancelled() => None,
@@ -1036,6 +1122,10 @@ impl Core {
                             if playback_epoch != core_voice.shared.current_epoch() {
                                 break;
                             }
+                            let Some(segment) = sanitize_for_tts(&raw_clause) else {
+                                continue;
+                            };
+                            let seg_started = Instant::now();
                             let run = async {
                                 let (m, _) = core_models
                                     .request(
@@ -1064,13 +1154,22 @@ impl Core {
                                 r = run => match r {
                                     Ok(b) => b,
                                     Err(err) => {
+                                        let msg = err.to_string();
+                                        core_voice.update_diagnostics(|d| {
+                                            d.tts_errors += 1;
+                                            d.last_stage = Some("tts_error".into());
+                                            d.last_error = Some(msg.clone());
+                                        });
                                         core_events.publish(
                                             "voice.tts_error",
                                             "warning",
                                             "TTS segment failed",
-                                            json!({"message": err.to_string()}),
+                                            json!({"message": msg}),
                                         );
-                                        break;
+                                        if tts_cancel.is_cancelled() || model_epoch.is_cancelled() {
+                                            break;
+                                        }
+                                        continue;
                                     }
                                 }
                             };
@@ -1080,23 +1179,49 @@ impl Core {
                             {
                                 break;
                             }
+                            if pcm.is_empty() {
+                                continue;
+                            }
+                            let tts_ms = seg_started.elapsed().as_millis() as u64;
+                            let duration_seconds = pcm.len() as f64 / (44_100.0 * 2.0);
+                            let wav: Arc<[u8]> = crate::http::pcm16_to_wav(&pcm, 44_100).into();
                             let arc: Arc<[u8]> = pcm.into();
+                            if ws_audio_enabled {
+                                let _ = core_live.send(LiveFrame::AudioSegment {
+                                    session_id: session_name.clone(),
+                                    utterance_id: utterance_name.clone(),
+                                    generation: turn_generation,
+                                    segment_id: emitted_seg_id,
+                                    text: segment.clone(),
+                                    wav,
+                                    duration_seconds,
+                                    sample_rate: 44_100,
+                                });
+                            }
                             let _ = core_audio.send(crate::voice::Audio {
                                 session: session_name.clone(),
                                 utterance: utterance_name.clone(),
-                                index: idx,
+                                index: emitted_seg_id,
                                 pcm: arc.clone(),
                                 cancelled: tts_cancel.clone(),
                                 epoch: model_epoch.clone(),
                             });
-                            if core_voice
-                                .shared
-                                .enqueue_playback(utterance_name.clone(), arc, playback_epoch)
-                                && first_audio_ms.is_none()
+                            if native_playback
+                                && core_voice
+                                    .shared
+                                    .enqueue_playback(utterance_name.clone(), arc, playback_epoch)
                             {
-                                first_audio_ms = Some(started_at.elapsed().as_millis() as u64);
                                 core_voice.set_phase(iris_ipc::IrisBloomPhase::Speaking, true);
                             }
+                            core_voice.update_diagnostics(|d| {
+                                d.tts_segments_synthesized += 1;
+                                d.last_tts_ms = Some(tts_ms);
+                                d.last_stage = Some("tts_segment_ready".into());
+                            });
+                            if first_audio_ms.is_none() {
+                                first_audio_ms = Some(started_at.elapsed().as_millis() as u64);
+                            }
+                            emitted_seg_id += 1;
                         }
                         if first_audio_ms.is_some() {
                             core_voice.record_latency(crate::voice::LatencySample {
@@ -1112,7 +1237,6 @@ impl Core {
                 } else {
                     (None, None)
                 };
-                let mut seg_idx = 0usize;
                 let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
@@ -1129,8 +1253,7 @@ impl Core {
                             self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
                             if let Some(tx) = &tts_tx {
                                 for clause in segmenter.push(delta) {
-                                    let _ = tx.try_send((seg_idx, clause));
-                                    seg_idx += 1;
+                                    let _ = tx.send(clause);
                                 }
                             }
                         }
@@ -1139,7 +1262,7 @@ impl Core {
                 if let Some(tx) = tts_tx {
                     if !cancel.is_cancelled() {
                         if let Some(tail) = segmenter.flush() {
-                            let _ = tx.try_send((seg_idx, tail));
+                            let _ = tx.send(tail);
                         }
                     }
                     drop(tx);
@@ -1148,6 +1271,8 @@ impl Core {
                     if let Some(task) = tts_task {
                         task.abort();
                     }
+                } else {
+                    pending_tts_task = tts_task;
                 }
                 let _ = first_token_ms;
                 let elapsed_secs = started_at.elapsed().as_secs_f64();
@@ -1354,25 +1479,28 @@ impl Core {
                 }
             }
             "completed" if live => {
+                if let Some(emo) = assistant.metadata["companion"]["emotion"].as_str() {
+                    let intensity = assistant.metadata["companion"]["intensity"].as_f64().unwrap_or(0.7);
+                    self.avatar.set_emotion(turn.user.session_id.as_deref(), emo, intensity);
+                }
+                if let Some(gesture) = assistant.metadata["companion"]["gesture"].as_str().filter(|g| *g != "none" && *g != "auto") {
+                    self.avatar.gesture(turn.user.session_id.as_deref(), gesture, 0.8, false);
+                }
                 self.emit_live(
                     turn,
                     "voice.text.completed",
                     json!({"reply":assistant.content,
                     "memory_updates":[],"usage":assistant.metadata["tokens"]}),
                 );
-                if let (Some(session), Some(id)) =
-                    (&turn.user.session_id, &turn.assistant.utterance_id)
-                    && self
-                        .speak(session, id, &assistant.content, &cancel)
-                        .await
-                        .is_err()
-                    && !cancel.is_cancelled()
-                {
-                    self.emit_live(
-                        turn,
-                        "voice.error",
-                        json!({"code":"tts_unavailable","message":"Voice synthesis unavailable"}),
-                    );
+                if let Some(mut task) = pending_tts_task.take() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            task.abort();
+                            let _ = task.await;
+                        }
+                        _ = &mut task => {}
+                    }
                 }
                 self.emit_live(
                     turn,
@@ -1448,4 +1576,50 @@ fn live_response(turn: &Turn) -> Value {
         "assistant_message_id":turn.assistant.id,
         "reply":turn.replay.then_some(&turn.assistant.content),"replayed":turn.replay
     })
+}
+
+#[cfg(test)]
+mod live_audio_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_for_tts_cleans_markdown_and_skips_punctuation() {
+        assert_eq!(sanitize_for_tts("  ... !  "), None);
+        assert_eq!(sanitize_for_tts("**Привет**, мир!"), Some("Привет , мир!".into()));
+        assert_eq!(
+            sanitize_for_tts("<en>Hello</en>"),
+            Some("<en>Hello</en>".into())
+        );
+        assert_eq!(sanitize_for_tts("a < b > c"), Some("a b c".into()));
+    }
+
+    #[test]
+    fn live_frame_broadcast_preserves_event_order() {
+        let (tx, mut rx) = broadcast::channel::<LiveFrame>(16);
+        tx.send(LiveFrame::Json(json!({"type": "voice.utterance.started"}))).unwrap();
+        tx.send(LiveFrame::AudioSegment {
+            session_id: "s1".into(),
+            utterance_id: "u1".into(),
+            generation: Some(1),
+            segment_id: 0,
+            text: "Привет".into(),
+            wav: crate::http::pcm16_to_wav(&[0u8; 4410], 44_100).into(),
+            duration_seconds: 0.05,
+            sample_rate: 44_100,
+        }).unwrap();
+        tx.send(LiveFrame::Json(json!({"type": "voice.utterance.finished"}))).unwrap();
+
+        assert!(matches!(rx.try_recv().unwrap(), LiveFrame::Json(v) if v["type"] == "voice.utterance.started"));
+        match rx.try_recv().unwrap() {
+            LiveFrame::AudioSegment { segment_id, wav, sample_rate, .. } => {
+                assert_eq!(segment_id, 0);
+                assert_eq!(sample_rate, 44_100);
+                assert_eq!(&wav[..4], b"RIFF");
+                assert_eq!(&wav[8..12], b"WAVE");
+                assert_eq!(wav.len(), 44 + 4410);
+            }
+            _ => panic!("expected AudioSegment"),
+        }
+        assert!(matches!(rx.try_recv().unwrap(), LiveFrame::Json(v) if v["type"] == "voice.utterance.finished"));
+    }
 }

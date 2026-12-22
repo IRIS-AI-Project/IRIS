@@ -539,7 +539,7 @@ async fn voice_preview(State(core): State<Arc<Core>>) -> std::result::Result<Res
         .into_response())
 }
 
-fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+pub(crate) fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     let byte_len = pcm.len() as u32;
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
@@ -1352,26 +1352,128 @@ async fn voice_socket(
         .await
         .map_err(|_| HttpError::new(StatusCode::FORBIDDEN, "Session is no longer active"))?;
     let mut subscription = core.subscribe_live(session.clone())?;
-    Ok(socket.max_message_size(4096).on_upgrade(move |mut socket| async move {
+    Ok(socket.max_message_size(16 * 1024).on_upgrade(move |mut socket| async move {
         let shutdown = core.shutdown_token();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 frame = socket.recv() => match frame {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(value) = serde_json::from_str::<Value>(&text)
-                            && value["type"] == "voice.cancel"
-                            && (value["utterance_id"].is_null() || value["utterance_id"].is_string())
-                        {
-                            let _ = core.cancel(&session, value["utterance_id"].as_str()).await;
+                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            match value["type"].as_str() {
+                                Some("voice.cancel")
+                                    if value["utterance_id"].is_null() || value["utterance_id"].is_string() =>
+                                {
+                                    core.voice.update_diagnostics(|d| {
+                                        d.cancels += 1;
+                                        d.last_stage = Some("voice_cancel".into());
+                                    });
+                                    let _ = core.cancel(&session, value["utterance_id"].as_str()).await;
+                                }
+                                Some("playback.started") => {
+                                    core.voice.set_browser_speaking(true);
+                                    core.voice.set_phase(iris_ipc::IrisBloomPhase::Speaking, true);
+                                    core.voice.update_diagnostics(|d| {
+                                        d.playback_started += 1;
+                                        d.last_stage = Some("playback_started".into());
+                                    });
+                                    core.events.publish(
+                                        "voice.playback_started",
+                                        "info",
+                                        "Live playback started",
+                                        json!({"session_id": session, "utterance_id": value["utterance_id"]}),
+                                    );
+                                }
+                                Some("playback.finished") => {
+                                    core.voice.set_browser_speaking(false);
+                                    let next = if core.voice.is_any_voice_active() {
+                                        iris_ipc::IrisBloomPhase::Listening
+                                    } else {
+                                        iris_ipc::IrisBloomPhase::Idle
+                                    };
+                                    core.voice.set_phase(next, false);
+                                    core.voice.update_diagnostics(|d| {
+                                        d.playback_finished += 1;
+                                        d.last_stage = Some("playback_finished".into());
+                                    });
+                                    core.events.publish(
+                                        "voice.playback_finished",
+                                        "info",
+                                        "Live playback finished",
+                                        json!({"session_id": session, "utterance_id": value["utterance_id"]}),
+                                    );
+                                }
+                                Some("playback.underrun") => {
+                                    core.voice.update_diagnostics(|d| {
+                                        d.playback_underruns += 1;
+                                    });
+                                    core.events.publish(
+                                        "voice.playback_underrun",
+                                        "warning",
+                                        "Live playback underrun",
+                                        json!({
+                                            "session_id": session,
+                                            "utterance_id": value["utterance_id"],
+                                            "underrun_ms": value["underrun_ms"],
+                                        }),
+                                    );
+                                }
+                                Some("playback.owner" | "playback.timing" | "playback.segment.started" | "playback.segment.finished" | "playback.segment.decoded") => {}
+                                _ => {}
+                            }
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 },
                 event = subscription.rx.recv() => match event {
-                    Ok(message) if message["session_id"] == session => {
+                    Ok(crate::core::LiveFrame::Json(message)) if message["session_id"] == session => {
                         if !send(&mut socket, message).await { break; }
+                    }
+                    Ok(crate::core::LiveFrame::AudioSegment {
+                        session_id,
+                        utterance_id,
+                        generation,
+                        segment_id,
+                        text,
+                        wav,
+                        duration_seconds,
+                        sample_rate,
+                    }) if session_id == session => {
+                        let started = json!({
+                            "version": 1,
+                            "type": "tts.segment.started",
+                            "session_id": session_id,
+                            "utterance_id": utterance_id,
+                            "generation": generation,
+                            "segment_id": segment_id,
+                            "format": "wav",
+                            "sample_rate": sample_rate,
+                            "channels": 1,
+                            "text": text,
+                            "text_length": text.chars().count(),
+                            "provider": "teratts",
+                        });
+                        if !send(&mut socket, started).await { break; }
+                        let wav_len = wav.len();
+                        if !send_binary(&mut socket, wav.to_vec()).await { break; }
+                        let finished = json!({
+                            "version": 1,
+                            "type": "tts.segment.finished",
+                            "session_id": session_id,
+                            "utterance_id": utterance_id,
+                            "generation": generation,
+                            "segment_id": segment_id,
+                            "format": "wav",
+                            "sample_rate": sample_rate,
+                            "audio_bytes": wav_len,
+                            "duration_seconds": duration_seconds,
+                        });
+                        if !send(&mut socket, finished).await { break; }
+                        core.voice.update_diagnostics(|d| {
+                            d.tts_segments_sent += 1;
+                            d.last_stage = Some("tts_segment_sent".into());
+                        });
                     }
                     Ok(_) => {}
                     // The client must reload the canonical timeline after losing stream data.
@@ -1379,6 +1481,7 @@ async fn voice_socket(
                 }
             }
         }
+        core.voice.set_browser_speaking(false);
         drop(subscription);
         core.live_disconnected(&session).await;
     }))
@@ -1402,6 +1505,17 @@ async fn send(socket: &mut WebSocket, message: Value) -> bool {
         tokio::time::timeout(
             Duration::from_secs(2),
             socket.send(Message::Text(message.to_string().into()))
+        )
+        .await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send_binary(socket: &mut WebSocket, data: Vec<u8>) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.send(Message::Binary(data.into()))
         )
         .await,
         Ok(Ok(()))
