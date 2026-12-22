@@ -262,10 +262,13 @@ impl AudioShared {
 
     /// Immediately invalidates any queued or in-flight playback audio (barge-in stop).
     pub fn interrupt_playback(&self, utterance_id: Option<String>) -> u64 {
+        let mut queue = self
+            .playback_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let next = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Ok(mut queue) = self.playback_queue.lock() {
-            queue.clear();
-        }
+        queue.clear();
+        drop(queue);
         self.speaking.store(false, Ordering::Release);
         self.speech_energy_bits
             .store(0.0f32.to_bits(), Ordering::Release);
@@ -279,10 +282,11 @@ impl AudioShared {
     }
 
     pub fn enqueue_playback(&self, utterance_id: String, pcm_44k: Arc<[u8]>, epoch: u64) -> bool {
-        if epoch != self.playback_epoch.load(Ordering::Acquire) {
-            return false;
-        }
         if let Ok(mut queue) = self.playback_queue.lock() {
+            // Check while holding the same lock used by interruption.
+            if epoch != self.playback_epoch.load(Ordering::Acquire) {
+                return false;
+            }
             // Bound queue to ~30s of 44.1 kHz PCM16 (~2.6 MB) to prevent unbounded growth.
             while queue.len() > 64 {
                 queue.pop_front();
@@ -1014,11 +1018,15 @@ mod wasapi_impl {
 
                     // Pull more queued 44.1 kHz TTS segments if needed.
                     while pending_out.len() < avail {
-                        let next_chunk = shared
-                            .playback_queue
-                            .lock()
-                            .ok()
-                            .and_then(|mut q| q.pop_front());
+                        let next_chunk = shared.playback_queue.lock().ok().and_then(|mut q| {
+                            // An interruption may have queued a new epoch since the
+                            // snapshot above. Leave it for the next render pass.
+                            if shared.current_epoch() == epoch {
+                                q.pop_front()
+                            } else {
+                                None
+                            }
+                        });
                         let Some(chunk) = next_chunk else {
                             break;
                         };
@@ -1134,5 +1142,31 @@ mod tests {
         assert!(v.shared.enqueue_playback("utt-2".into(), pcm, e2));
         let drained = v.drain_playback();
         assert_eq!(drained, 1024);
+    }
+
+    #[test]
+    fn concurrent_interrupt_cannot_leave_stale_chunks() {
+        let shared = AudioShared::new();
+        let writer = Arc::clone(&shared);
+        let thread = std::thread::spawn(move || {
+            let pcm: Arc<[u8]> = vec![0, 0].into();
+            for _ in 0..10_000 {
+                let epoch = writer.current_epoch();
+                writer.enqueue_playback("test".into(), Arc::clone(&pcm), epoch);
+            }
+        });
+        for _ in 0..1_000 {
+            shared.interrupt_playback(None);
+        }
+        thread.join().unwrap();
+        let epoch = shared.current_epoch();
+        assert!(
+            shared
+                .playback_queue
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|chunk| chunk.epoch == epoch)
+        );
     }
 }
