@@ -88,7 +88,7 @@ flowchart LR
 
 **IrisTiny и Bloom.** Tiny умеет работать самостоятельно, запускать Iris и обращаться к DeepSeek. Для связи с активным ядром использовать Windows named pipe с ACL текущего пользователя, проверкой сессии, версией транспорта, ограничением размера и узким набором операций. Передавать явно выбранное действие и текст. После принятия запроса другой путь допустим после подтверждённой отмены. Bloom хранит привычки локально, управляет отрисовкой и продолжает работу при обрыве связи. Общие Rust-библиотеки выделять по мере появления двух потребителей. Начать с типов событий, команд и framing IPC без зависимости от Tauri, Tokio, ORT, базы или рендера в библиотеке типов. Оболочка, ядро и Win32 Tiny сохраняют собственные циклы выполнения. [Права named pipe](https://learn.microsoft.com/windows/win32/ipc/named-pipe-security-and-access-rights).
 
-**Unity и 2D.** Публичный профиль 2D и закрытый профиль 3D уже разделены при упаковке. Опциональный Unity Player сохраняет существующий WebSocket-адаптер и подтверждения фактического воспроизведения. Любая замена 3D сравнивается отдельно на тех же сценах и моделях. Для выпуска Rust проверяется совместимость с обоими профилями при наличии разрешённого 3D-пакета, а публичная сборка 2D проходит собственную приёмку. [Iris 2D](avatar-2d.md) · [Поставка 3D](avatar-distribution.md).
+**Unity и 2D.** Публичный профиль 2D и закрытый профиль 3D уже разделены при упаковке. Опциональный Unity Player сохраняет существующий WebSocket-адаптер и подтверждения фактического воспроизведения. Любая замена 3D сравнивается отдельно на тех же сценах и моделях. Для выпуска Rust проверяется совместимость с обоими профилями при наличии разрешённого 3D-пакета, а публичная сборка 2D проходит собственную приёмку. [Iris 2D](avatar-2d.md) · [Поставка 3D (архив)](archive/avatar-distribution.md).
 
 ## Базовые измерения
 
@@ -482,6 +482,74 @@ Rust пока не проходили приёмку.
 - Не проверялись вживую: реальный микрофон и динамики, качество программного NLMS-эхоподавления и перебивания на реальной акустике, живые запросы к DeepSeek API, несколько мониторов с разным DPI, опциональная сборка Unity 3D.
 - В React-части сохранена полная совместимость с браузерным аудиотрактом для тестов и отката на Python; сквозную приёмку живого диалога в `pages/chat.tsx` с включённым `native_audio` на реальных аудиоустройствах нужно выполнить на preview-сборке.
 - Установщик NSIS, окончательное удаление Python-sidecar и релизная упаковка относятся к этапу 5.
+
+## Ревизия структуры и архивирование Unity перед этапом 5
+
+Перед финальной сборкой 0.10.0 проведена ревизия структуры репозитория,
+архивирование Unity 3D, продвижение IrisTiny/Bloom в основные приложения и
+унификация активных режимов отображения.
+
+### 1. Архивирование Unity
+
+- **Локальные приватные ресурсы проверены до вывода** (только чтение исходной
+  рабочей копии `D:/NeroPizda/NeuroAsist`): по SHA-256 против
+  `Docs/distribution-components.json` совпали **22 / 22** файла (`iris-vrm`: 1/1
+  `IRIS.vrm`, `mixamo`: 21/21 FBX и `Performances.asset*`). Проверено наличие
+  готовых сборок `Builds/NeuroAsistAvatar/NeuroAsistAvatar.exe` и
+  `D:/NeroPizda/iris-private-release-player-20261204-45c5173b`.
+- **Вынесено в `archive/unity/`:**
+  - `archive/unity/avatar-unity/` (исходный проект Unity, сцены, C#-код, `IRIS.vrm.meta` со стабильным GUID)
+  - `archive/unity/build-support/avatar-private/build-unity.yml` (шаблон закрытого workflow)
+  - `archive/unity/scripts/prepare_avatar_history.py` (одноразовый инструмент фильтрации истории)
+  - `archive/unity/RESTORE.md` (полная инструкция по восстановлению; точка возврата Unity-интеграции в Tauri/React — коммит `c3b6dfc8`)
+- **Историческая документация** перенесена в `Docs/archive/`:
+  `avatar-behavior.md`, `avatar-distribution.md`,
+  `avatar-distribution-result-2026-10-24.md`, `mixamo-distribution.md`.
+- `.gitignore` дополнен параллельными правилами для `archive/unity/avatar-unity/`.
+  `scripts/avatar_assets.py` обновлён для защиты обоих путей (`check-public`).
+  Частные/лицензионно ограниченные ресурсы в публичный репозиторий не добавлялись.
+- Из активного контура выведены: feature `unity-avatar` в Tauri, `build:avatar`
+  в `apps/desktop/package.json`, Unity-ветки в `main.rs` / `desktop_avatar.rs`,
+  `InAppAvatarHost` / `useAvatarPresentation` и Unity-блоки в `AvatarSettings.tsx`,
+  проверки версий Unity в `sync_version.py` / `check_docs.py`, а также параметры
+  `-AvatarProfile 3D` / `-AvatarPackage` / `-SkipAvatarBuild` в скриптах сборки.
+
+### 2. Идентичность Iris и активные режимы аватара
+
+- Аудит подтвердил: **Iris Pixel** (2D) не имеет зависимостей от Unity —
+  все кадры (`apps/web/public/avatar-2d/`), позы, физика рабочего стола
+  (`desktop_avatar.rs`, `desktop_avatar_physics.rs`, `desktop_avatar_surfaces.rs`)
+  и встроенный рендер (`IrisSprite.tsx`) работают полностью нативно.
+- Все иллюстрации, бренд-ресурсы, постеры и стилистика сохранены.
+- Дизайн, физика и поведение **Bloom** (`apps/iris-tiny/src/bloom/*`) не изменялись.
+- В `iris-core`, Tauri и React унифицированы **3 активных режима**:
+  - **Iris Pixel** (`2d`) — по умолчанию; внутри диалога или на рабочем столе;
+  - **Bloom** (`bloom`) — нативный Win32-маскот `IrisTiny`;
+  - **Без аватара** (`none`) — полностью скрывает аватар в диалоге и на рабочем столе.
+- Сохранённый в старом `settings.json` режим `"3d"` автоматически нормализуется
+  в `"2d"` при загрузке (`iris-core/src/config.rs` и `main.rs`); `PATCH` принимает
+  только `"2d"`, `"bloom"`, `"none"`.
+- Расширяемость для будущих рендереров сохранена: `/avatar/*` и `/ws/avatar`
+  v1/v2 (`apps/iris-core/src/avatar.rs`), `apps/protocol/`.
+
+### 3. Унификация структуры репозитория
+
+- `experiments/iris-tiny` → **`apps/iris-tiny`** (активный Win32-компонент; обновлены путь `iris-ipc` в `Cargo.toml`, `README.md` и dev-путь в `main.rs`).
+- Завершённый эксперимент Qwen3-TTS (7 файлов из `scripts/` + `Docs/qwen-tts-quality-gate.md`) → **`archive/experiments/qwen3-tts/`** и **`Docs/archive/qwen-tts-quality-gate.md`**.
+- Удалён мёртвый одноразовый codemod `scripts/replace_select.js`.
+- Добавлены `archive/README.md`, `archive/unity/RESTORE.md`, `archive/experiments/qwen3-tts/README.md` и **`apps/backend/README.md`** (legacy Python явно отделён как средство сравнения, диагностики и отката `NEUROASIST_BACKEND=python`).
+- В `.github/workflows/ci.yml` добавлены проверки `iris-ipc`, `iris-core`, `iris-model` и `iris-tiny`.
+
+### 4. Готовность к этапу 5
+
+Репозиторий готов к этапу 5 (релизная упаковка NSIS на базе Rust Core без
+обязательного Python и PyInstaller). Остаётся для этапа 5:
+
+- Перевести `scripts/build-desktop-release.ps1` и `check_preinstaller_app.py` /
+  `check_release_artifact.py` с PyInstaller-sidecar на поставку `iris-core.exe`,
+  `iris-model.exe`, `IrisTiny.exe` и ONNX Runtime.
+- Закрыть ручную приёмку этапа 4 (живой микрофон/динамики, NLMS-эхоподавление,
+  несколько DPI, живые запросы к DeepSeek) и проверку обновления с 0.9.1.
 
 ## Критерии готовности
 

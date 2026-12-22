@@ -203,11 +203,15 @@ Tauri starts the backend on a local port and reads API keys from Windows Credent
 
 | Directory | Contents |
 | :--- | :--- |
-| `apps/desktop` | Windows shell built on Tauri |
-| `apps/web` | React interface |
-| `apps/backend` | Local core: dialogue, speech, memory, and API |
-| `apps/avatar-unity` | Separate Unity 3D avatar build |
-| `apps/protocol` | Character and avatar contracts |
+| `apps/desktop` | Windows shell built on Tauri 2 (launches Rust Core and avatar hosts) |
+| `apps/web` | React 19 / TypeScript / Vite interface (including Iris Pixel 2D) |
+| `apps/iris-core` | Primary native Rust core (dialogue, memory, voice, API, SQLite v22) |
+| `apps/iris-model` | Isolated model workers (ONNX Runtime: GigaAM, Silero VAD, Smart Turn, RUAccent, TeraTTSv2, E5) |
+| `apps/iris-ipc` | Shared local IPC transport (Windows Named Pipe) |
+| `apps/iris-tiny` | Native Win32 Bloom mascot and quick-actions panel |
+| `apps/protocol` | Character and external avatar protocol contracts |
+| `apps/backend` | Legacy Python backend (retained for parity checks, diagnostics, and rollback) |
+| `archive/` | Temporarily archived and concluded components (`archive/unity/`, `archive/experiments/qwen3-tts/`) |
 | `Docs`, `scripts`, `tests` | Documentation, utilities, and test suites |
 
 </details>
@@ -275,7 +279,7 @@ npm --prefix apps/desktop run dev
 Once launched, add your dialogue model key under **Settings → Connections → API Keys**. You can start typing right away and turn on voice later. To quit completely, choose **Quit** from the system tray menu ([diagnostics](Docs/operations.md#диагностика)).
 
 <details>
-<summary>Optional: CUDA STT, Unity avatar build, Docker, browser dev mode, and checks</summary>
+<summary>Optional: CUDA STT, archived Unity, Docker, browser dev mode, and checks</summary>
 
 - **CUDA for GigaAM ONNX** ([verification & rollback](Docs/dependencies.md#gigaam-onnx-и-локальное-ускорение-stt)):
   ```powershell
@@ -283,11 +287,7 @@ Once launched, add your dialogue model key under **Settings → Connections → 
   .\.venv\Scripts\python.exe -m pip install -r requirements/stt-cuda.txt
   .\.venv\Scripts\python.exe scripts/check_python_dependencies.py --stt-cuda
   ```
-- **Unity avatar** (Unity 2022.3.62f3 + Windows Build Support Mono, [guide](apps/avatar-unity/README.md)):
-  ```powershell
-  $env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
-  npm --prefix apps/desktop run build:avatar
-  ```
+- **Unity avatar (archived):** temporarily removed from the active build pending licensing clarification. Sources, workflow template, and restore guide are preserved in [`archive/unity/RESTORE.md`](archive/unity/RESTORE.md).
 - **Docker for Coding Agent** ([guide](Docs/coding-agent.md)):
   ```powershell
   docker build -t neuroasist-coding:1.0.0 -f apps/backend/docker/coding.Dockerfile apps/backend/docker

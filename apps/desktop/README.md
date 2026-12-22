@@ -1,7 +1,7 @@
 # Iris Desktop Shell
 
 > [!NOTE]
-> [Iris 0.9.1 for Windows](../../Docs/avatar-2d.md) ships with the 2D avatar. The Unity instructions below apply only to separate 3D builds.
+> Iris 0.10.0 uses the native Rust Core ([`apps/iris-core`](../iris-core/)) by default and supports three active avatar modes: **Iris Pixel** (`2d`), **Bloom** (`bloom`, via [`apps/iris-tiny`](../iris-tiny/README.md)), and **No avatar** (`none`). The Unity 3D project is temporarily archived in [`archive/unity/`](../../archive/unity/RESTORE.md). Set `NEUROASIST_BACKEND=python` to run the legacy Python backend for parity checks or rollback.
 
 The desktop shell is a Tauri 2 application around the existing React UI and FastAPI core. It starts the core on a randomly selected loopback port, injects an ephemeral token into the WebView before React starts, and terminates its managed child processes on exit.
 
@@ -27,27 +27,7 @@ npm --prefix apps/desktop run dev
 
 The shell starts Vite and `python -m apps.backend.desktop_entry` itself, so no separate backend process or browser tab is required. If Windows asks `Terminate batch job (Y/N)?` after `Ctrl+C`, answer `Y`; the shell then stops the managed backend cleanly.
 
-The Unity Editor path is needed only when rebuilding the avatar renderer:
-
-```powershell
-$env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
-npm --prefix apps/desktop run build:avatar
-```
-
-Use Unity 2022.3.62f3 with Windows Build Support (Mono); adjust the installation path if necessary. A clean clone has no built avatar, so the editor is needed for its first build as well as rebuilds. Text and voice work without the avatar. The environment variable applies only to the current PowerShell session and must be set again in a new terminal.
-
-The dev shell uses the repository `.venv\Scripts\python.exe` when present. The tray menu can reopen the main window, start Safe Mode, show or hide the avatar, and quit (Выйти in the Russian interface).
-
-Closing the main window starts graceful shutdown and exits the application;
-minimizing it keeps the app running. The tray Quit action also stops the
-managed core and avatar.
-
-Official Unity builds use authorized inputs in the private avatar repository.
-The [split build guide](../../Docs/avatar-distribution.md) describes the verified
-Player archive and application assembly. In development the shell automatically
-discovers `apps/avatar-unity/Builds/NeuroAsistAvatar/NeuroAsistAvatar.exe`;
-the release build script maps the verified Player to the `avatar` resource.
-`NEUROASIST_AVATAR_EXECUTABLE` remains an override for a custom renderer.
+Unity 3D is temporarily archived pending licensing clarification. See the [restore guide](../../archive/unity/RESTORE.md) and the archived [split build guide](../../Docs/archive/avatar-distribution.md) before re-enabling a Unity Player. Active builds do not require Unity Editor or `apps/avatar-unity`.
 
 The shell gives Unity `NEUROASIST_BACKEND_URL` and `NEUROASIST_BACKEND_TOKEN`, enabling it to connect to the randomly selected, authenticated backend port. The tray **Show / hide avatar** action controls the active presentation. Desktop movement and resizing use the avatar's hover controls and their shared lock.
 

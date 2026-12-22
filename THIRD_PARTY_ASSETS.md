@@ -35,8 +35,8 @@
 
 ## VRM-аватар для закрытого 3D-профиля
 
-Исходная модель: `apps/avatar-unity/Assets/IRIS.vrm`, только в закрытых
-материалах сборки. [Схема поставки](Docs/avatar-distribution.md).
+Исходная модель: `archive/unity/avatar-unity/Assets/IRIS.vrm` (архив, только в закрытых
+материалах сборки). [Схема поставки (архив)](Docs/archive/avatar-distribution.md).
 Метаданные GLB/VRM проверены 8 октября 2026 года:
 
 | Поле | Значение в файле |
@@ -67,7 +67,7 @@ Iris в AI-сценарии. Текст отдельного разрешени�
 разные условия.
 
 23 октября владелец уточнил: замечание автора касается только раздачи исходного
-VRM. Подготовлен [план разделения исходников и приложения](Docs/avatar-distribution.md).
+VRM. Подготовлен [план разделения исходников и приложения (архив)](Docs/archive/avatar-distribution.md).
 Проверка GitHub подтвердила доступность VRM в `v0.9` и дополнительные копии
 в `v0.8`. В локальном Unity Player проверен 151 файл: отдельных исходных моделей
 и побайтовой копии текущего VRM не обнаружено. Это не проверка извлекаемости
@@ -79,7 +79,7 @@ GitHub ещё дают доступ к исходному VRM: полное уд
 Закрытый `Gogowski/NeuroAsist-avatar-private` хранит материалы для Unity.
 Проверенный Player используется в закрытом 3D-профиле. Локальная сборка Unity
 из двух свежих checkout прошла в октябре 2026 года.
-[Результат и следующие действия](Docs/avatar-distribution-result-2026-10-24.md).
+[Результат и следующие действия (архив)](Docs/archive/avatar-distribution-result-2026-10-24.md).
 
 В последующем уточнении 24 октября владелец принял остаточный доступ через
 старые служебные PR refs: его дальнейшее устранение не является условием
@@ -93,7 +93,7 @@ GitHub ещё дают доступ к исходному VRM: полное уд
 траекторий находятся в `AvatarGestureLibrary.cs`; наличие этих рецептов не
 меняет условия использования исходных анимаций.
 
-FBX в закрытом каталоге `apps/avatar-unity/Assets/NeuroAsistAvatar/Animations/`
+FBX в закрытом каталоге `archive/unity/avatar-unity/Assets/NeuroAsistAvatar/Animations/`
 происходят из Mixamo. Настройку назначений определяет Unity-код проекта.
 
 [FAQ Adobe](https://helpx.adobe.com/creative-cloud/faq/mixamo-faq.html)
@@ -107,7 +107,7 @@ AI/ML-систем. Владелец и аудит кода подтвержда
 **Выбранная схема:** публичные исходники без FBX и производных клипов Mixamo;
 готовое приложение со встроенными Unity-анимациями, без функции экспорта
 ресурсов. Подробные исключения и проверка истории — в
-[схеме поставки Mixamo](Docs/mixamo-distribution.md).
+[схеме поставки Mixamo (архив)](Docs/archive/mixamo-distribution.md).
 Открытой остаётся приёмка фактического состава итоговой установки.
 Ресурсы Mixamo не обозначаются как Apache-2.0, MIT или GPL.
 
@@ -160,7 +160,7 @@ Huninn, Didact Gothic и Balsamiq Sans сохранены как локальн�
 | Silero VAD и Smart Turn | [Model Manager](apps/backend/app/model_manager/service.py), revisions и SHA-256 | Лицензии весов, уведомления и способ доставки |
 | Python runtime | [Профили requirements](requirements/) | Перечень всех поставляемых пакетов, включая транзитивные |
 | React, Tauri, Rust | Package/lock-файлы и Cargo.lock | Уведомления зависимостей |
-| UniVRM и glTF-пакеты | [Unity Packages](apps/avatar-unity/Packages/) | Лицензии фактически включённых пакетов |
+| UniVRM и glTF-пакеты (архив) | [Unity Packages](archive/unity/avatar-unity/Packages/) | Временно архивированы; требуются только при восстановлении 3D-аватара |
 | FFmpeg, WebView2 и системные библиотеки | Фактический состав установщика | Условия доставки конкретных бинарных файлов |
 
 Это перечень областей аудита, а не утверждение о завершённой проверке.

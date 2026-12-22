@@ -23,7 +23,7 @@
 | Python | [`.python-version`](../.python-version), `3.12.1` | Ядро и инструменты сборки |
 | Node.js | [`.nvmrc`](../.nvmrc), `24.18.0`; npm `11.x` | React/Vite и Tauri CLI |
 | Rust | [`rust-toolchain.toml`](../rust-toolchain.toml), `stable` | Оболочка Tauri |
-| Unity | [`ProjectVersion.txt`](../apps/avatar-unity/ProjectSettings/ProjectVersion.txt), `2022.3.62f3` | Только для сборки 3D-аватара |
+| Unity (архив) | [`ProjectVersion.txt`](../archive/unity/avatar-unity/ProjectSettings/ProjectVersion.txt), `2022.3.62f3` | Временно архивирован; не требуется для активной сборки |
 | PyAV / библиотеки FFmpeg | Закреплённый Python wheel, поставляемый с ядром | Декодирование аудио без глобальных CLI |
 | Microsoft C++ Build Tools и WebView2 | Windows-среда разработки Tauri; компонент Desktop development with C++ | Сборка и запуск оболочки |
 | Docker Desktop | Необязательный внешний компонент | Выполнение команд Coding Agent |

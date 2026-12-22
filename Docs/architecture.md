@@ -10,18 +10,22 @@
 
 # Архитектура
 
-Оболочка Windows запускает ядро и управляет окнами. Интерфейс принимает ввод
-и воспроизводит звук, а ядро ведёт диалог и хранит данные. В версии 0.9.1
-за [2D-аватар](avatar-2d.md) отвечают React и Tauri. Unity нужен только
-для отдельной 3D-сборки.
+Оболочка Windows запускает Rust-ядро и управляет окнами. Интерфейс React
+обслуживает диалог, настройки и Iris Pixel (2D). Отдельный нативный процесс
+IrisTiny обслуживает маскот Bloom. Unity временно выведен в
+[`archive/unity/`](../archive/unity/RESTORE.md) до прояснения вопросов
+лицензирования; legacy Python-бэкенд сохранён для сравнения и отката.
 
 | Компонент | Исходники | Ответственность |
 | :--- | :--- | :--- |
-| Tauri | [`apps/desktop`](../apps/desktop/) | Окно, значок в области уведомлений, единственный экземпляр, запуск ядра и отдельного Unity Player, хранилище ключей |
-| React | [`apps/web`](../apps/web/) | Диалог, журнал, память, настройки, события, AudioWorklet и воспроизведение |
-| 2D-аватар | React и Tauri | Пиксельный аватар на рабочем столе; входит в публичный установщик 0.9.1 |
-| FastAPI | [`apps/backend`](../apps/backend/) | Оркестрация разговора, LLM, STT/TTS, SQLite, память, модели и API |
-| Unity | [`apps/avatar-unity`](../apps/avatar-unity/) | Отдельный 3D-рендерер для VRM, мимики, жестов, синхронизации губ и размещения аватара; не входит в установщик 0.9.1 |
+| Tauri | [`apps/desktop`](../apps/desktop/) | Окно, трей, единственный экземпляр, запуск `iris-core` и хостов аватаров (Iris Pixel / Bloom / без аватара), хранилище ключей |
+| Rust Core | [`apps/iris-core`](../apps/iris-core/) | Основное ядро: диалог, SQLite v22, память, WASAPI-аудио, навыки, API и протокол `/ws/avatar` |
+| Rust Model Workers | [`apps/iris-model`](../apps/iris-model/) | Изолированные процессы ONNX Runtime (GigaAM, Silero VAD, Smart Turn, RUAccent, TeraTTSv2, E5) |
+| Iris IPC | [`apps/iris-ipc`](../apps/iris-ipc/) | Windows Named Pipe с ACL текущего пользователя для связи `iris-core` и `iris-tiny` |
+| IrisTiny / Bloom | [`apps/iris-tiny`](../apps/iris-tiny/) | Нативный Win32-маскот Bloom и панель быстрых действий |
+| React | [`apps/web`](../apps/web/) | Диалог, журнал, память, настройки, события и встроенный/настольный Iris Pixel |
+| Legacy Python | [`apps/backend`](../apps/backend/README.md) | Референсный бэкенд для сравнения, диагностики и отката (`NEUROASIST_BACKEND=python`) |
+| Unity (архив) | [`archive/unity`](../archive/unity/RESTORE.md) | Временно архивированный 3D-рендерер; не входит в активную сборку и поставку |
 
 ## Запуск и границы доступа
 

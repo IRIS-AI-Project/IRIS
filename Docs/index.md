@@ -42,7 +42,7 @@
 
 ### Разработка
 
-[Архитектура](architecture.md) · [Миграция ядра на Rust](iris-rust-migration.md) · [HTTP и WebSocket API](api.md) · [Оболочка Windows](../apps/desktop/README.md) · [Проект Unity](../apps/avatar-unity/README.md) · [Движения 3D-аватара](avatar-behavior.md)
+[Архитектура](architecture.md) · [Миграция ядра на Rust](iris-rust-migration.md) · [HTTP и WebSocket API](api.md) · [Оболочка Windows](../apps/desktop/README.md) · [IrisTiny и Bloom](../apps/iris-tiny/README.md) · [Legacy Python](../apps/backend/README.md) · [Архив](../archive/README.md)
 
 [Дизайн-система](../design.md) · [Раскрывающиеся блоки](disclosures.md) · [Оформление документации](documentation.md)
 
@@ -51,7 +51,7 @@
 - [Статус проекта](MILESTONES.md) и [история изменений](../CHANGELOG.md)
 - [Нумерация версий](versioning.md) и [заметки для окна «Что нового»](changelog-authoring.md)
 - [Порядок выпуска](release-runbook.md) · [Проверки](release-checklist.md) · [Карточка сборки](release-evidence.md)
-- [Отдельная сборка 3D-аватара](avatar-distribution.md) и [материалы Mixamo](mixamo-distribution.md)
+- [Восстановление архива Unity](../archive/unity/RESTORE.md) · [Схема раздельной сборки (архив)](archive/avatar-distribution.md) и [материалы Mixamo (архив)](archive/mixamo-distribution.md)
 - [Безопасность](../SECURITY.md) и [сторонние компоненты](../THIRD_PARTY_ASSETS.md)
 
 ## Измерения и история
@@ -59,9 +59,9 @@
 Результаты зависят от компьютера, модели и условий теста. В каждом отчёте указана своя конфигурация.
 
 - [Задержка ответа](voice-latency.md) · [Сравнение распознавания речи](stt-comparison.md) · [Качество озвучивания](tts-quality.md) · [Качество памяти](memory-quality.md)
-- [Эксперимент Qwen3-TTS](qwen-tts-quality-gate.md) · [Live Voice](milestone-9-live-voice.md) · [Три этапа разработки](feature-implementation-plan.md)
+- [Эксперимент Qwen3-TTS (архив)](archive/qwen-tts-quality-gate.md) · [Live Voice](milestone-9-live-voice.md) · [Три этапа разработки](feature-implementation-plan.md)
 - [Подготовка установщика](preinstaller-readiness.md) · [Второй этап](release-stage-2-plan.md) · [Результаты](release-stage-2-result.md) · [Зависимости](security-dependencies-2026-10-20.md) · [Черновик кандидата](release-candidate-next.md)
-- [Переход к отдельной сборке Unity](avatar-distribution-result-2026-10-24.md) · [Архив](archive/README.md)
+- [Переход к отдельной сборке Unity (архив)](archive/avatar-distribution-result-2026-10-24.md) · [Архив](archive/README.md)
 
 ---
 

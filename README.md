@@ -203,11 +203,15 @@
 
 | Каталог | Содержание |
 | :--- | :--- |
-| `apps/desktop` | Оболочка Windows на Tauri |
-| `apps/web` | Интерфейс на React |
-| `apps/backend` | Локальное ядро: диалог, речь, память и API |
-| `apps/avatar-unity` | Отдельная сборка 3D-аватара на Unity |
-| `apps/protocol` | Контракты персонажа и аватара |
+| `apps/desktop` | Оболочка Windows на Tauri 2 (запускает Rust Core и хосты аватаров) |
+| `apps/web` | Интерфейс на React 19 / TypeScript / Vite (включая Iris Pixel 2D) |
+| `apps/iris-core` | Основное нативное ядро на Rust (диалог, память, голос, API, SQLite v22) |
+| `apps/iris-model` | Изолированные воркеры моделей (ONNX Runtime: GigaAM, Silero VAD, Smart Turn, RUAccent, TeraTTSv2, E5) |
+| `apps/iris-ipc` | Общий локальный транспорт IPC (Windows Named Pipe) |
+| `apps/iris-tiny` | Нативный Win32-маскот Bloom и панель быстрых действий |
+| `apps/protocol` | Контракты персонажа и внешнего протокола аватара |
+| `apps/backend` | Legacy Python-бэкенд (сохранён для сравнения, диагностики и отката миграции) |
+| `archive/` | Временно выведенные и завершённые компоненты (`archive/unity/`, `archive/experiments/qwen3-tts/`) |
 | `Docs`, `scripts`, `tests` | Документация, утилиты и тесты |
 
 </details>
@@ -275,7 +279,7 @@ npm --prefix apps/desktop run dev
 После запуска сохраните ключ диалоговой модели в **Настройки → Подключения → API-ключи**. Начать можно сразу текстом, а голос подключить позже. Для полного выхода нажмите **Выйти** в меню значка в трее ([диагностика](Docs/operations.md#диагностика)).
 
 <details>
-<summary>Дополнительно: CUDA STT, сборка Unity-аватара, Docker, браузерный режим и тесты</summary>
+<summary>Дополнительно: CUDA STT, архив Unity, Docker, браузерный режим и тесты</summary>
 
 - **CUDA для GigaAM ONNX** ([проверка и откат](Docs/dependencies.md#gigaam-onnx-и-локальное-ускорение-stt)):
   ```powershell
@@ -283,11 +287,7 @@ npm --prefix apps/desktop run dev
   .\.venv\Scripts\python.exe -m pip install -r requirements/stt-cuda.txt
   .\.venv\Scripts\python.exe scripts/check_python_dependencies.py --stt-cuda
   ```
-- **Unity-аватар** (Unity 2022.3.62f3 + Windows Build Support Mono, [инструкция](apps/avatar-unity/README.md)):
-  ```powershell
-  $env:NEUROASIST_UNITY_EDITOR = 'C:\Program Files\Unity\Hub\Editor\2022.3.62f3\Editor\Unity.exe'
-  npm --prefix apps/desktop run build:avatar
-  ```
+- **Unity-аватар (архив):** временно выведен из активной версии до прояснения вопросов лицензирования. Исходники, workflow и инструкция по восстановлению сохранены в [`archive/unity/RESTORE.md`](archive/unity/RESTORE.md).
 - **Docker для Coding Agent** ([инструкция](Docs/coding-agent.md)):
   ```powershell
   docker build -t neuroasist-coding:1.0.0 -f apps/backend/docker/coding.Dockerfile apps/backend/docker
