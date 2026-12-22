@@ -99,6 +99,14 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/chat", post(chat))
         .route("/chat/live", post(live_chat))
         .route("/voice/interrupt", post(cancel))
+        .route("/voice/devices", get(voice_devices))
+        .route("/voice/state", get(voice_state))
+        .route("/voice/start", post(voice_start))
+        .route("/voice/stop", post(voice_stop))
+        .route("/voice/mute", post(voice_mute))
+        .route("/voice/volume", axum::routing::put(voice_volume))
+        .route("/voice/preview", post(voice_preview))
+        .route("/debug/voice/latency", get(voice_latency))
         .route("/events", get(events))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/models", get(models))
@@ -110,6 +118,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .layer(middleware::from_fn_with_state(core.clone(), rest_auth));
     rest.route("/ws/events", get(events_socket))
         .route("/ws/voice/{session_id}", get(voice_socket))
+        .route("/ws/voice-input/{session_id}", get(voice_input_socket))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(
             CorsLayer::new()
@@ -350,6 +359,192 @@ async fn cancel(
     Ok(Json(
         json!({"status":"cancelled", "session_id":session, "cancelled":{"batch":0}}),
     ))
+}
+
+async fn voice_devices() -> Json<Value> {
+    let catalog = crate::audio::enumerate_devices();
+    Json(serde_json::to_value(catalog).unwrap_or_else(|_| json!({"inputs":[],"outputs":[],"native":false})))
+}
+
+async fn voice_state(State(core): State<Arc<Core>>) -> Json<Value> {
+    Json(core.voice.state_json())
+}
+
+async fn voice_start(
+    State(core): State<Arc<Core>>,
+    body: Option<Json<Value>>,
+) -> HttpResult {
+    let session = body
+        .and_then(|Json(v)| v["session_id"].as_str().map(str::to_owned));
+    let state = core
+        .start_native_voice(session)
+        .await
+        .map_err(|_| HttpError::unavailable("Voice could not start; check models and audio device"))?;
+    Ok(Json(state))
+}
+
+async fn voice_stop(State(core): State<Arc<Core>>) -> Json<Value> {
+    Json(core.stop_native_voice())
+}
+
+async fn voice_mute(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    let muted = body["muted"]
+        .as_bool()
+        .ok_or_else(|| HttpError::invalid("muted boolean required"))?;
+    core.voice.shared.set_muted(muted);
+    let mut patch = Map::new();
+    patch.insert("voice_muted".into(), json!(muted));
+    let _ = core.patch_settings(patch).await;
+    let state = core.voice.state_json();
+    core.events
+        .publish("voice.state", "info", "Microphone mute updated", state.clone());
+    Ok(Json(state))
+}
+
+async fn voice_volume(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    let vol = body["volume"]
+        .as_f64()
+        .ok_or_else(|| HttpError::invalid("volume number required"))?;
+    let clamped = vol.clamp(0.0, 1.5);
+    core.voice.shared.set_volume(clamped as f32);
+    let mut patch = Map::new();
+    patch.insert("voice_volume".into(), json!(clamped));
+    let _ = core.patch_settings(patch).await;
+    Ok(Json(core.voice.state_json()))
+}
+
+async fn voice_latency(State(core): State<Arc<Core>>, Query(q): Query<EventQuery>) -> Json<Value> {
+    Json(core.voice.latency_snapshot(q.limit.unwrap_or(30) as usize))
+}
+
+async fn voice_preview(State(core): State<Arc<Core>>) -> std::result::Result<Response, HttpError> {
+    let settings = core.settings().await?;
+    let epoch = core
+        .models
+        .epoch(crate::models::Kind::Tts)
+        .map_err(|_| HttpError::unavailable("Voice synthesis model unavailable"))?;
+    let lexicon = core.load_pronunciation_lexicon().await;
+    let phrase = "Привет! Это проверка голоса Ирис. Если ты меня слышишь, звук настроен.";
+    let (m, _) = core
+        .models
+        .request(
+            crate::models::Kind::Accent,
+            json!({"text": phrase, "pronunciations": lexicon}),
+            &[],
+        )
+        .await
+        .map_err(|_| HttpError::unavailable("Accent model unavailable"))?;
+    let (_, pcm) = core
+        .models
+        .request(
+            crate::models::Kind::Tts,
+            json!({
+                "delivery": true,
+                "model_text": m["model_text"],
+                "voice": settings["voice_tts_voice"],
+                "style": settings["voice_tts_style"],
+                "expression": settings["voice_tts_expression_level"],
+                "tempo": settings["voice_playback_rate"],
+            }),
+            &[],
+        )
+        .await
+        .map_err(|_| HttpError::unavailable("TTS synthesis failed"))?;
+    if epoch.is_cancelled() {
+        return Err(HttpError::unavailable("Voice model unloaded"));
+    }
+    let wav = pcm16_to_wav(&pcm, 44_100);
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+        wav,
+    )
+        .into_response())
+}
+
+fn pcm16_to_wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
+    let byte_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(44 + pcm.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + byte_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&byte_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+async fn voice_input_socket(
+    State(core): State<Arc<Core>>,
+    Path(session): Path<String>,
+    Query(options): Query<SocketOptions>,
+    socket: WebSocketUpgrade,
+) -> Result<Response> {
+    authenticate_socket(&core, &options)?;
+    if options.version.unwrap_or(3) != 3 || session.is_empty() || session.chars().count() > 128 {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Unsupported voice input WebSocket version or session",
+        ));
+    }
+    core.check_session(&session)
+        .await
+        .map_err(|_| HttpError::new(StatusCode::FORBIDDEN, "Session is no longer active"))?;
+    let mut input = core
+        .models
+        .input()
+        .map_err(|_| HttpError::unavailable("Voice input unavailable or already active"))?;
+    Ok(socket
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |mut socket| async move {
+            let shutdown = core.shutdown_token();
+            let mut started = false;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    frame = socket.recv() => match frame {
+                        Some(Ok(Message::Binary(bytes))) if started => {
+                            if let Ok(texts) = input.feed(&bytes).await {
+                                for transcript in texts {
+                                    if !send(&mut socket, json!({
+                                        "type": "voice.transcript.final",
+                                        "transcript": transcript,
+                                    })).await {
+                                        return;
+                                    }
+                                    let _ = core.chat(Chat {
+                                        session_id: session.clone(),
+                                        message: transcript,
+                                        client_message_id: None,
+                                    }, true).await;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Text(text))) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                if v["type"] == "voice.input.start" {
+                                    started = true;
+                                    if !send(&mut socket, json!({"type": "voice.input.ready"})).await {
+                                        break;
+                                    }
+                                } else if v["type"] == "voice.input.stop" {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }))
 }
 
 #[derive(Deserialize)]

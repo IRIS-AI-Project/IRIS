@@ -21,6 +21,9 @@
   "voice_microphone_profile": "balanced",
   "voice_input_device_id": "",
   "voice_output_device_id": "",
+  "voice_volume": 1.0,
+  "voice_muted": false,
+  "avatar_engine": "2d",
   "voice_vad": {
     "configured_provider": "energy",
     "active_provider": null,

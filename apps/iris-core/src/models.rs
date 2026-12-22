@@ -132,7 +132,7 @@ impl Models {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
         use std::process::Stdio;
-        Ok(cmd
+        let child = cmd
             .arg(k.name())
             .arg(&self.root)
             .arg(n.to_string())
@@ -144,7 +144,12 @@ impl Models {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
-            .spawn()?)
+            .spawn()?;
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            assign_to_kill_job(pid);
+        }
+        Ok(child)
     }
     pub async fn request(&self, k: Kind, meta: Value, data: &[u8]) -> Result<(Value, Vec<u8>)> {
         ensure!(meta["stream"] != true, "use streaming API");
@@ -329,5 +334,44 @@ impl Models {
                 .map(|k| self.status(k))
                 .collect(),
         )
+    }
+}
+
+#[cfg(windows)]
+fn assign_to_kill_job(pid: u32) {
+    use std::sync::OnceLock;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    struct Job(isize);
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    static JOB: OnceLock<Option<Job>> = OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let h = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            h,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        Some(Job(h.0 as isize))
+    });
+    let Some(job) = job else {
+        return;
+    };
+    unsafe {
+        if let Ok(proc_h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) {
+            let _ = AssignProcessToJobObject(HANDLE(job.0 as *mut _), proc_h);
+            let _ = CloseHandle(proc_h);
+        }
     }
 }

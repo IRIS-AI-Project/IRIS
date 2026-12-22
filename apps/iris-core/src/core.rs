@@ -115,6 +115,7 @@ impl Chat {
 pub struct Core {
     pub config: Config,
     pub models: Arc<crate::models::Models>,
+    pub voice: Arc<crate::voice::VoiceRuntime>,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
@@ -129,7 +130,7 @@ pub struct Core {
     live: broadcast::Sender<Value>,
     pub(crate) audio: broadcast::Sender<crate::voice::Audio>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
-    pub(crate) events: Events,
+    pub(crate) events: Arc<Events>,
     pub(crate) extraction_wake: tokio::sync::Notify,
     pub(crate) summary_wake: tokio::sync::Notify,
     pub(crate) reminder_wake: tokio::sync::Notify,
@@ -195,6 +196,7 @@ impl Core {
             coding: crate::coding::Agent::new(credentials.coding_api_key.take()),
             config,
             models,
+            voice: Arc::new(crate::voice::VoiceRuntime::new()),
             store,
             documents: Default::default(),
             provider,
@@ -206,7 +208,7 @@ impl Core {
             live: broadcast::channel(128).0,
             audio: broadcast::channel(4).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
-            events: Events::new(),
+            events: Arc::new(Events::new()),
             extraction_wake: Default::default(),
             summary_wake: Default::default(),
             reminder_wake: Default::default(),
@@ -246,6 +248,7 @@ impl Core {
     }
     pub async fn close(&self) -> anyhow::Result<()> {
         self.shutdown.cancel();
+        self.voice.stop();
         self.models.close().await;
         self.submissions.close();
         let generation = Self::end_active(&mut *self.active.lock().await).await;
@@ -305,7 +308,7 @@ impl Core {
         let settings = self.settings().await?;
         let mut output = json!({
             "phase":"text_ready", "text_chat":"ready", "stt":"disabled", "tts":"disabled", "vad":"disabled",
-            "live_ready":false, "game_mode_voice_paused":false,"tts_paused":false,"game_mode_profile":null,
+            "live_ready":false, "native_audio":cfg!(windows), "game_mode_voice_paused":false,"tts_paused":false,"game_mode_profile":null,
             "game_mode_transitioning":false,"errors":[],"api_key_configured":self.key_configured,
             "fast_startup_enabled":settings["fast_startup_enabled"],
             "voice_preparation":{"phase":"disabled", "mode":settings["voice_preparation_mode"], "current":null, "completed":0, "total":0, "suspended":false, "error":null},
@@ -326,6 +329,12 @@ impl Core {
             Value::Null
         };
         output["voice_preparation"] = self.models.preparation(&settings);
+        output["live_ready"] = json!(
+            output["stt"] == "ready" && output["vad"] == "ready" && output["turn"] == "ready"
+        );
+        if output["live_ready"] == true {
+            output["phase"] = json!("live_ready");
+        }
         if include_models {
             output["models"] = self.models.list();
         }
@@ -361,6 +370,7 @@ impl Core {
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
             "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
         }));
+        self.voice.apply_settings(&settings);
         self.extraction_wake.notify_one();
         self.reminder_wake.notify_one();
         Ok(settings)
@@ -494,6 +504,7 @@ impl Core {
             return Err(Error::unavailable("Core is stopping"));
         }
         if live
+            && !self.voice.active.load(std::sync::atomic::Ordering::Acquire)
             && !self
                 .live_clients
                 .lock()
@@ -586,6 +597,9 @@ impl Core {
     }
 
     pub async fn cancel(&self, session: &str, utterance: Option<&str>) -> Result<bool> {
+        self.voice
+            .shared
+            .interrupt_playback(utterance.map(str::to_owned));
         let mut active = self.active.lock().await;
         self.check_session(session).await?;
         if active
@@ -683,7 +697,113 @@ impl Core {
                         messages.insert(messages.len()-1,json!({"role":"user","content":line.chars().take(5000).collect::<String>()}));
                     }
                 }
-                tokio::select! {
+                let started_at = Instant::now();
+                let mut first_token_ms = None;
+                let mut segmenter = crate::voice::IncrementalSegmenter::default();
+                let tts_enabled = live && settings["voice_tts_enabled"] == true;
+                let (tts_tx, tts_task) = if tts_enabled {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String)>(16);
+                    let core_models = self.models.clone();
+                    let core_audio = self.audio.clone();
+                    let core_voice = self.voice.clone();
+                    let core_events = self.events.clone();
+                    let tts_cancel = cancel.clone();
+                    let tts_epoch = self.models.epoch(crate::models::Kind::Tts).ok();
+                    let tts_settings = settings.clone();
+                    let lexicon = self.load_pronunciation_lexicon().await;
+                    let playback_epoch = self.voice.shared.current_epoch();
+                    let session_name = turn.user.session_id.clone().unwrap_or_default();
+                    let utterance_name = turn.assistant.utterance_id.clone().unwrap_or_default();
+                    let task = tokio::spawn(async move {
+                        let Some(model_epoch) = tts_epoch else { return; };
+                        let mut first_audio_ms = None;
+                        while let Some((idx, segment)) = tokio::select! {
+                            biased;
+                            _ = tts_cancel.cancelled() => None,
+                            _ = model_epoch.cancelled() => None,
+                            item = rx.recv() => item,
+                        } {
+                            if playback_epoch != core_voice.shared.current_epoch() {
+                                break;
+                            }
+                            let run = async {
+                                let (m, _) = core_models
+                                    .request(
+                                        crate::models::Kind::Accent,
+                                        json!({"text": segment, "pronunciations": lexicon}),
+                                        &[],
+                                    )
+                                    .await?;
+                                let options = json!({
+                                    "delivery": true,
+                                    "model_text": m["model_text"],
+                                    "voice": tts_settings["voice_tts_voice"],
+                                    "style": tts_settings["voice_tts_style"],
+                                    "expression": tts_settings["voice_tts_expression_level"],
+                                    "tempo": tts_settings["voice_playback_rate"],
+                                });
+                                let (_, pcm) = core_models
+                                    .request(crate::models::Kind::Tts, options, &[])
+                                    .await?;
+                                Ok::<Vec<u8>, anyhow::Error>(pcm)
+                            };
+                            let pcm = tokio::select! {
+                                biased;
+                                _ = tts_cancel.cancelled() => break,
+                                _ = model_epoch.cancelled() => break,
+                                r = run => match r {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        core_events.publish(
+                                            "voice.tts_error",
+                                            "warning",
+                                            "TTS segment failed",
+                                            json!({"message": err.to_string()}),
+                                        );
+                                        break;
+                                    }
+                                }
+                            };
+                            if tts_cancel.is_cancelled()
+                                || model_epoch.is_cancelled()
+                                || playback_epoch != core_voice.shared.current_epoch()
+                            {
+                                break;
+                            }
+                            let arc: Arc<[u8]> = pcm.into();
+                            let _ = core_audio.send(crate::voice::Audio {
+                                session: session_name.clone(),
+                                utterance: utterance_name.clone(),
+                                index: idx,
+                                pcm: arc.clone(),
+                                cancelled: tts_cancel.clone(),
+                                epoch: model_epoch.clone(),
+                            });
+                            if core_voice
+                                .shared
+                                .enqueue_playback(utterance_name.clone(), arc, playback_epoch)
+                                && first_audio_ms.is_none()
+                            {
+                                first_audio_ms = Some(started_at.elapsed().as_millis() as u64);
+                                core_voice.set_phase(iris_ipc::IrisBloomPhase::Speaking, true);
+                            }
+                        }
+                        if first_audio_ms.is_some() {
+                            core_voice.record_latency(crate::voice::LatencySample {
+                                utterance_id: utterance_name,
+                                stt_ms: None,
+                                llm_first_token_ms: None,
+                                tts_first_audio_ms: first_audio_ms,
+                                interrupted: tts_cancel.is_cancelled(),
+                            });
+                        }
+                    });
+                    (Some(tx), Some(task))
+                } else {
+                    (None, None)
+                };
+                let mut seg_idx = 0usize;
+                let res = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
                     result = self.provider.generate(messages, live,memory,&skills, |delta, metadata| {
@@ -692,11 +812,35 @@ impl Core {
                                 self.emit_live(turn, "voice.metadata", metadata.clone());
                                 metadata_sent = true;
                             }
+                            if first_token_ms.is_none() && !delta.is_empty() {
+                                first_token_ms = Some(started_at.elapsed().as_millis() as u64);
+                            }
                             prefix.push_str(delta);
                             self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
+                            if let Some(tx) = &tts_tx {
+                                for clause in segmenter.push(delta) {
+                                    let _ = tx.try_send((seg_idx, clause));
+                                    seg_idx += 1;
+                                }
+                            }
                         }
                     }) => Some(result.map_err(Error::from)),
+                };
+                if let Some(tx) = tts_tx {
+                    if !cancel.is_cancelled() {
+                        if let Some(tail) = segmenter.flush() {
+                            let _ = tx.try_send((seg_idx, tail));
+                        }
+                    }
+                    drop(tx);
                 }
+                if cancel.is_cancelled() {
+                    if let Some(task) = tts_task {
+                        task.abort();
+                    }
+                }
+                let _ = first_token_ms;
+                res
             }
             Err(error) => Some(Err(error)),
         };

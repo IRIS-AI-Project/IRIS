@@ -1,13 +1,272 @@
-//! Device-independent 16 kHz mono input and 44.1 kHz PCM16 output.
+//! Device-independent 16 kHz mono input, streaming incremental TTS segmentation,
+//! native WASAPI voice controller, and 44.1 kHz PCM16 output.
 use crate::{
+    audio::{self, AudioEvent, AudioShared},
+    audio_dsp::{AudioDsp, MicProfile},
     core::{Chat, Core},
     models::{Kind, Models},
 };
 use anyhow::{Context, Result, ensure};
+use iris_ipc::{IrisBloomPhase, IrisBloomState};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, sync::Arc};
-use tokio::sync::{OwnedSemaphorePermit, broadcast};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct LatencySample {
+    pub utterance_id: String,
+    pub stt_ms: Option<u64>,
+    pub llm_first_token_ms: Option<u64>,
+    pub tts_first_audio_ms: Option<u64>,
+    pub interrupted: bool,
+}
+
+/// Accumulates streaming LLM text deltas and emits speakable clauses immediately
+/// so TeraTTSv2 begins synthesizing before the full reply finishes generating.
+#[derive(Default)]
+pub struct IncrementalSegmenter {
+    buf: String,
+    emitted: usize,
+}
+
+impl IncrementalSegmenter {
+    pub fn push(&mut self, delta: &str) -> Vec<String> {
+        self.buf.push_str(delta);
+        let mut ready = Vec::new();
+        while let Some(cut) = self.next_boundary() {
+            let chunk: String = self.buf.drain(..cut).collect();
+            let trimmed = chunk.trim();
+            if !trimmed.is_empty() {
+                ready.push(trimmed.to_owned());
+                self.emitted += 1;
+            }
+        }
+        ready
+    }
+
+    pub fn flush(&mut self) -> Option<String> {
+        let trimmed = self.buf.trim().to_owned();
+        self.buf.clear();
+        if trimmed.is_empty() {
+            None
+        } else {
+            self.emitted += 1;
+            Some(trimmed)
+        }
+    }
+
+    fn next_boundary(&self) -> Option<usize> {
+        let chars: Vec<(usize, char)> = self.buf.char_indices().collect();
+        let word_count = self.buf.split_whitespace().count();
+        let min_words = if self.emitted == 0 { 3 } else { 5 };
+        for (i, &(byte_idx, ch)) in chars.iter().enumerate() {
+            let next_byte = byte_idx + ch.len_utf8();
+            let at_space_or_end = i + 1 == chars.len() || chars[i + 1].1.is_whitespace();
+            if !at_space_or_end {
+                continue;
+            }
+            if matches!(ch, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '\n') {
+                // Require at least 2 chars to avoid splitting single-letter abbreviations.
+                if i + 1 >= 2 {
+                    return Some(next_byte);
+                }
+            }
+            if matches!(ch, ';' | ':' | ',') && word_count >= min_words && self.buf[..next_byte].chars().count() >= 28 {
+                return Some(next_byte);
+            }
+        }
+        if word_count >= 18 || self.buf.chars().count() >= 100 {
+            if let Some(pos) = self.buf.rfind(char::is_whitespace) {
+                if pos > 0 {
+                    return Some(pos);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Manages native audio I/O lifecycle, voice state transitions, latency metrics,
+/// and IPC state broadcasting for IrisTiny / Bloom.
+pub struct VoiceRuntime {
+    pub shared: Arc<AudioShared>,
+    pub active: AtomicBool,
+    pub generation: AtomicU64,
+    pub phase_tx: watch::Sender<IrisBloomState>,
+    pub phase_rx: watch::Receiver<IrisBloomState>,
+    pub last_error: SyncMutex<Option<String>>,
+    pub latency: SyncMutex<VecDeque<LatencySample>>,
+    session_id: SyncMutex<Option<String>>,
+    cancel: SyncMutex<Option<CancellationToken>>,
+    #[cfg(windows)]
+    wasapi: SyncMutex<Option<audio::WasapiHandle>>,
+    task: SyncMutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Default for VoiceRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceRuntime {
+    pub fn new() -> Self {
+        let initial = IrisBloomState::default();
+        let (phase_tx, phase_rx) = watch::channel(initial);
+        Self {
+            shared: AudioShared::new(),
+            active: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            phase_tx,
+            phase_rx,
+            last_error: SyncMutex::new(None),
+            latency: SyncMutex::new(VecDeque::with_capacity(64)),
+            session_id: SyncMutex::new(None),
+            cancel: SyncMutex::new(None),
+            #[cfg(windows)]
+            wasapi: SyncMutex::new(None),
+            task: SyncMutex::new(None),
+        }
+    }
+
+    pub fn set_phase(&self, phase: IrisBloomPhase, iris_speaking: bool) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let state = IrisBloomState {
+            phase,
+            iris_speaking,
+            voice_active: self.active.load(Ordering::Acquire),
+            muted: self.shared.is_muted(),
+            speech_energy: self.shared.speech_energy(),
+            generation,
+        };
+        let _ = self.phase_tx.send(state);
+    }
+
+    pub fn bloom_state(&self) -> IrisBloomState {
+        let mut s = self.phase_rx.borrow().clone();
+        s.voice_active = self.active.load(Ordering::Acquire);
+        s.muted = self.shared.is_muted();
+        s.iris_speaking = self.shared.is_speaking();
+        s.speech_energy = self.shared.speech_energy();
+        s
+    }
+
+    pub fn record_latency(&self, sample: LatencySample) {
+        if let Ok(mut list) = self.latency.lock() {
+            while list.len() >= 120 {
+                list.pop_front();
+            }
+            list.push_back(sample);
+        }
+    }
+
+    pub fn latency_snapshot(&self, limit: usize) -> Value {
+        let list = self.latency.lock().unwrap();
+        let items: Vec<_> = list.iter().rev().take(limit.clamp(1, 120)).cloned().collect();
+        json!({"items": items, "count": items.len()})
+    }
+
+    pub fn state_json(&self) -> Value {
+        let state = self.bloom_state();
+        json!({
+            "active": state.voice_active,
+            "muted": state.muted,
+            "volume": self.shared.volume(),
+            "phase": state.phase,
+            "iris_speaking": state.iris_speaking,
+            "speech_energy": state.speech_energy,
+            "input_device_id": self.shared.input_device.lock().map(|g| g.clone()).unwrap_or_default(),
+            "output_device_id": self.shared.output_device.lock().map(|g| g.clone()).unwrap_or_default(),
+            "session_id": self.session_id.lock().map(|g| g.clone()).unwrap_or_default(),
+            "native_audio": cfg!(windows),
+            "error": self.last_error.lock().map(|g| g.clone()).unwrap_or_default(),
+        })
+    }
+
+    pub fn apply_settings(&self, settings: &Value) {
+        if let Some(id) = settings["voice_input_device_id"].as_str() {
+            let mut changed = false;
+            if let Ok(mut cur) = self.shared.input_device.lock() {
+                if *cur != id {
+                    *cur = id.to_owned();
+                    changed = true;
+                }
+            }
+            #[cfg(windows)]
+            if changed {
+                if let Some(h) = self.wasapi.lock().ok().and_then(|g| g.as_ref().map(|_| ())) {
+                    let _ = h;
+                    if let Ok(g) = self.wasapi.lock() {
+                        if let Some(ref handle) = *g {
+                            handle.reload_devices();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(id) = settings["voice_output_device_id"].as_str() {
+            let mut changed = false;
+            if let Ok(mut cur) = self.shared.output_device.lock() {
+                if *cur != id {
+                    *cur = id.to_owned();
+                    changed = true;
+                }
+            }
+            #[cfg(windows)]
+            if changed {
+                if let Ok(g) = self.wasapi.lock() {
+                    if let Some(ref handle) = *g {
+                        handle.reload_devices();
+                    }
+                }
+            }
+        }
+        if let Some(profile) = settings["voice_microphone_profile"].as_str() {
+            if let Ok(mut cur) = self.shared.mic_profile.lock() {
+                *cur = profile.to_owned();
+            }
+        }
+        if let Some(vol) = settings["voice_volume"].as_f64() {
+            self.shared.set_volume(vol as f32);
+        }
+        if let Some(muted) = settings["voice_muted"].as_bool() {
+            self.shared.set_muted(muted);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.active.store(false, Ordering::Release);
+        self.shared.interrupt_playback(None);
+        if let Ok(mut c) = self.cancel.lock() {
+            if let Some(token) = c.take() {
+                token.cancel();
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(mut w) = self.wasapi.lock() {
+            if let Some(handle) = w.take() {
+                handle.stop();
+            }
+        }
+        if let Ok(mut t) = self.task.lock() {
+            if let Some(handle) = t.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut s) = self.session_id.lock() {
+            *s = None;
+        }
+        self.set_phase(IrisBloomPhase::Idle, false);
+    }
+}
 
 #[derive(Clone)]
 pub struct Audio {
@@ -378,6 +637,343 @@ impl Core {
         }
         Ok(())
     }
+
+    pub(crate) async fn load_pronunciation_lexicon(&self) -> Value {
+        let path = std::env::var_os("VOICE_TTS_PRONUNCIATION_DICTIONARY_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| self.config.profile.join("tts-pronunciations.json"));
+        let pron = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or_default();
+        let mut lexicon = json!({"NeuroAsist":"Нейро Асист","OpenAI":"Оупен Эй Ай","GitHub":"Гитхаб","YouTube":"Ютуб","Discord":"Дискорд","как-то":"к+ак-то","всё-таки":"вс+ё-т+аки","кто-нибудь":"кт+о-ниб+удь","по-прежнему":"по-пр+ежнему"});
+        if let Some(entries) = pron.get("pronunciations").unwrap_or(&pron).as_object() {
+            for (key, value) in entries {
+                if !key.trim().is_empty() && value.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                    lexicon
+                        .as_object_mut()
+                        .unwrap()
+                        .retain(|k, _| k.to_lowercase() != key.trim().to_lowercase());
+                    lexicon[key.trim()] = value.clone();
+                }
+            }
+        }
+        lexicon
+    }
+
+    /// Synthesizes a single speakable clause and delivers it to both audio broadcast subscribers
+    /// and the native WASAPI playback queue (if `playback_epoch` is still current).
+    pub(crate) async fn speak_segment_pipelined(
+        &self,
+        session: &str,
+        utterance: &str,
+        index: usize,
+        segment: &str,
+        settings: &Value,
+        lexicon: &Value,
+        playback_epoch: u64,
+        cancel: &CancellationToken,
+        model_epoch: &CancellationToken,
+        started_at: Instant,
+    ) -> Result<Option<u64>> {
+        if cancel.is_cancelled() || model_epoch.is_cancelled() {
+            return Ok(None);
+        }
+        if playback_epoch != self.voice.shared.current_epoch() {
+            return Ok(None);
+        }
+        let run = async {
+            let (m, _) = self
+                .models
+                .request(
+                    Kind::Accent,
+                    json!({"text": segment, "pronunciations": lexicon}),
+                    &[],
+                )
+                .await?;
+            if cancel.is_cancelled() || model_epoch.is_cancelled() {
+                return Ok::<Option<Vec<u8>>, anyhow::Error>(None);
+            }
+            let options = json!({
+                "delivery": true,
+                "model_text": m["model_text"],
+                "voice": settings["voice_tts_voice"],
+                "style": settings["voice_tts_style"],
+                "expression": settings["voice_tts_expression_level"],
+                "tempo": settings["voice_playback_rate"],
+            });
+            let (_, pcm) = self.models.request(Kind::Tts, options, &[]).await?;
+            Ok(Some(pcm))
+        };
+        let pcm = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            _ = model_epoch.cancelled() => return Ok(None),
+            r = run => match r? {
+                Some(bytes) => bytes,
+                None => return Ok(None),
+            }
+        };
+        if cancel.is_cancelled()
+            || model_epoch.is_cancelled()
+            || playback_epoch != self.voice.shared.current_epoch()
+        {
+            return Ok(None);
+        }
+        let arc: Arc<[u8]> = pcm.into();
+        let _ = self.audio.send(Audio {
+            session: session.into(),
+            utterance: utterance.into(),
+            index,
+            pcm: arc.clone(),
+            cancelled: cancel.clone(),
+            epoch: model_epoch.clone(),
+        });
+        let enqueued = self
+            .voice
+            .shared
+            .enqueue_playback(utterance.to_owned(), arc, playback_epoch);
+        if enqueued {
+            self.voice.set_phase(IrisBloomPhase::Speaking, true);
+            Ok(Some(started_at.elapsed().as_millis() as u64))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn start_native_voice(self: &Arc<Self>, session_id: Option<String>) -> Result<Value> {
+        if self.voice.active.load(Ordering::Acquire) {
+            return Ok(self.voice.state_json());
+        }
+        let settings = self.settings().await?;
+        self.voice.apply_settings(&settings);
+
+        // Respect manual unload and game mode — never silently revive suspended models.
+        for k in [Kind::Stt, Kind::Vad, Kind::Turn] {
+            let st = self.models.status(k);
+            if st["manual"] == true {
+                anyhow::bail!("Voice model '{}' is manually unloaded; restore it first", k.name());
+            }
+            if st["game"] == true {
+                anyhow::bail!("Voice model '{}' is paused by game mode", k.name());
+            }
+        }
+
+        let session = match session_id {
+            Some(s) if !s.trim().is_empty() => s,
+            _ => {
+                let opened = self.session(None).await?;
+                opened["session_id"].as_str().unwrap_or("default").to_owned()
+            }
+        };
+        let mut input = self.models.input()?;
+        let token = self.shutdown_token().child_token();
+        if let Ok(mut slot) = self.voice.cancel.lock() {
+            *slot = Some(token.clone());
+        }
+        if let Ok(mut slot) = self.voice.session_id.lock() {
+            *slot = Some(session.clone());
+        }
+        if let Ok(mut err) = self.voice.last_error.lock() {
+            *err = None;
+        }
+        self.voice.active.store(true, Ordering::Release);
+        self.voice.set_phase(IrisBloomPhase::Listening, false);
+
+        #[cfg(windows)]
+        let (mic_tx, mic_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(32);
+        #[cfg(windows)]
+        {
+            let handle = audio::start_wasapi(self.voice.shared.clone(), mic_tx)
+                .context("Could not start native WASAPI audio engine")?;
+            if let Ok(mut w) = self.voice.wasapi.lock() {
+                *w = Some(handle);
+            }
+        }
+
+        let core = self.clone();
+        let event_token = token.clone();
+        let mut audio_events = self.voice.shared.events.subscribe();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = event_token.cancelled() => break,
+                    ev = audio_events.recv() => match ev {
+                        Ok(AudioEvent::PlaybackStarted { utterance_id }) => {
+                            core.voice.set_phase(IrisBloomPhase::Speaking, true);
+                            core.events.publish("voice.playback_started", "info", "Native playback started", json!({"utterance_id": utterance_id}));
+                        }
+                        Ok(AudioEvent::PlaybackFinished { utterance_id }) => {
+                            let next = if core.voice.active.load(Ordering::Acquire) {
+                                IrisBloomPhase::Listening
+                            } else {
+                                IrisBloomPhase::Idle
+                            };
+                            core.voice.set_phase(next, false);
+                            core.events.publish("voice.playback_finished", "info", "Native playback finished", json!({"utterance_id": utterance_id}));
+                        }
+                        Ok(AudioEvent::PlaybackInterrupted { utterance_id }) => {
+                            core.voice.set_phase(IrisBloomPhase::Interrupted, false);
+                            core.events.publish("voice.playback_interrupted", "info", "Native playback interrupted", json!({"utterance_id": utterance_id}));
+                        }
+                        Ok(AudioEvent::DeviceChanged { kind, detail }) => {
+                            core.events.publish("voice.device_changed", "info", "Audio device updated", json!({"kind": kind, "device_id": detail}));
+                        }
+                        Ok(AudioEvent::DeviceError { kind, message }) => {
+                            if let Ok(mut e) = core.voice.last_error.lock() {
+                                *e = Some(message.clone());
+                            }
+                            core.events.publish("voice.device_error", "warning", &message, json!({"kind": kind}));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        #[cfg(windows)]
+        {
+            let core = self.clone();
+            let loop_token = token.clone();
+            let session_for_loop = session.clone();
+            let handle = tokio::spawn(async move {
+                let mut dsp = AudioDsp::new(16_000);
+                let mut ref_buf = vec![0i16; 2048];
+                let mut pcm_bytes = Vec::with_capacity(4096);
+                let mut barge_in_frames = 0u32;
+                let mut rx_opt = Some(mic_rx);
+                while !loop_token.is_cancelled() {
+                    let rx = rx_opt.take().unwrap();
+                    let next = tokio::task::spawn_blocking(move || {
+                        let r = rx.recv_timeout(std::time::Duration::from_millis(80));
+                        (rx, r)
+                    })
+                    .await;
+                    let Ok((rx, received)) = next else { break };
+                    rx_opt = Some(rx);
+                    let mut samples = match received {
+                        Ok(s) => s,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    let settings = core.settings().await.unwrap_or_default();
+                    let profile = MicProfile::from_setting(
+                        settings["voice_microphone_profile"].as_str().unwrap_or("balanced"),
+                    );
+                    let echo_mode = settings["live_conversation_echo_mode"].as_str().unwrap_or("auto");
+                    let sensitivity = settings["live_conversation_interruption_sensitivity"]
+                        .as_str()
+                        .unwrap_or("balanced");
+
+                    let ref_opt = if core.voice.shared.is_speaking() {
+                        if ref_buf.len() < samples.len() {
+                            ref_buf.resize(samples.len(), 0);
+                        }
+                        let n = core.voice.shared.read_echo_ref(&mut ref_buf[..samples.len()]);
+                        if n > 0 { Some(&ref_buf[..n]) } else { None }
+                    } else {
+                        None
+                    };
+
+                    let (is_user, rms) = dsp.process_pcm16(
+                        &mut samples,
+                        ref_opt,
+                        profile,
+                        echo_mode,
+                        sensitivity,
+                    );
+
+                    // Instant natural barge-in when user speaks clearly over Iris TTS.
+                    if core.voice.shared.is_speaking() && is_user && rms > 0.045 {
+                        barge_in_frames += 1;
+                        if barge_in_frames >= 2 {
+                            barge_in_frames = 0;
+                            core.voice.shared.interrupt_playback(None);
+                            let _ = core.cancel(&session_for_loop, None).await;
+                            core.voice.set_phase(IrisBloomPhase::Listening, false);
+                        }
+                    } else {
+                        barge_in_frames = 0;
+                    }
+
+                    pcm_bytes.clear();
+                    pcm_bytes.reserve(samples.len() * 2);
+                    for s in &samples {
+                        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    let stt_start = Instant::now();
+                    match input.feed(&pcm_bytes).await {
+                        Ok(texts) => {
+                            for text in texts {
+                                let stt_ms = stt_start.elapsed().as_millis() as u64;
+                                core.voice.set_phase(IrisBloomPhase::Processing, false);
+                                core.events.publish(
+                                    "voice.transcript.final",
+                                    "info",
+                                    "Voice transcript finalized",
+                                    json!({"session_id": session_for_loop, "text": text, "stt_ms": stt_ms}),
+                                );
+                                let _ = core
+                                    .chat(
+                                        Chat {
+                                            session_id: session_for_loop.clone(),
+                                            message: text,
+                                            client_message_id: None,
+                                        },
+                                        true,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut e) = core.voice.last_error.lock() {
+                                *e = Some(err.to_string());
+                            }
+                            core.events.publish(
+                                "voice.error",
+                                "warning",
+                                "Voice input stopped",
+                                json!({"message": err.to_string()}),
+                            );
+                            break;
+                        }
+                    }
+                }
+                core.voice.active.store(false, Ordering::Release);
+                core.voice.set_phase(IrisBloomPhase::Idle, false);
+            });
+            if let Ok(mut t) = self.voice.task.lock() {
+                *t = Some(handle);
+            }
+        }
+        self.events.publish(
+            "voice.state",
+            "info",
+            "Native voice mode started",
+            self.voice.state_json(),
+        );
+        Ok(self.voice.state_json())
+    }
+
+    pub fn stop_native_voice(&self) -> Value {
+        self.voice.stop();
+        let state = self.voice.state_json();
+        self.events
+            .publish("voice.state", "info", "Native voice mode stopped", state.clone());
+        state
+    }
+}
+
+#[test]
+fn incremental_segmenter_splits_before_reply_ends() {
+    let mut seg = IncrementalSegmenter::default();
+    assert!(seg.push("Привет! ").contains(&"Привет!".to_owned()));
+    assert!(seg.push("Как твои ").is_empty());
+    let rest = seg.flush();
+    assert_eq!(rest.as_deref(), Some("Как твои"));
 }
 #[test]
 fn segment_unicode() {

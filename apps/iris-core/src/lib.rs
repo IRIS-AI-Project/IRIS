@@ -1,3 +1,5 @@
+pub mod audio;
+pub mod audio_dsp;
 mod backup;
 mod coding;
 mod coding_history;
