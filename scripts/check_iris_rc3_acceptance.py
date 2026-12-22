@@ -228,13 +228,13 @@ def check_backup_and_upgrade_091(core_exe: Path, mock_port: int) -> dict:
                 (ts, ts),
             )
             conn.execute(
-                "INSERT INTO conversation_messages(id,timeline_id,session_id,episode_id,role,content,original_content,sequence_no,status,input_mode,created_at,completed_at,metadata_json) "
-                "VALUES('m_091_u','primary-timeline','s_091','ep_091','user','Привет из версии 0.9.1','Привет из версии 0.9.1',1,'completed','text',?,?,'{}')",
+                "INSERT INTO conversation_messages(id,timeline_id,session_id,episode_id,role,content,sequence_no,status,input_mode,created_at,completed_at,metadata_json) "
+                "VALUES('m_091_u','primary-timeline','s_091','ep_091','user','Привет из версии 0.9.1',1,'completed','text',?,?,'{}')",
                 (ts, ts),
             )
             conn.execute(
-                "INSERT INTO conversation_messages(id,timeline_id,session_id,episode_id,role,content,original_content,sequence_no,status,input_mode,created_at,completed_at,metadata_json) "
-                "VALUES('m_091_a','primary-timeline','s_091','ep_091','assistant','Помню всё из 0.9.1!','Помню всё из 0.9.1!',2,'completed','text',?,?,'{}')",
+                "INSERT INTO conversation_messages(id,timeline_id,session_id,episode_id,role,content,sequence_no,status,input_mode,created_at,completed_at,metadata_json) "
+                "VALUES('m_091_a','primary-timeline','s_091','ep_091','assistant','Помню всё из 0.9.1!',2,'completed','text',?,?,'{}')",
                 (ts, ts),
             )
             conn.execute(
@@ -274,9 +274,10 @@ def check_backup_and_upgrade_091(core_exe: Path, mock_port: int) -> dict:
             stt = client.get("/settings/stt-terms").json()
             assert "Iris" in json.dumps(stt, ensure_ascii=False), stt
             bkp = client.post("/backups")
-            assert bkp.status_code == 200, bkp.text
+            assert bkp.status_code in (200, 201), bkp.text
             bkp_list = client.get("/backups").json()
-            assert len(bkp_list.get("items", bkp_list.get("backups", []))) >= 1
+            items = bkp_list if isinstance(bkp_list, list) else bkp_list.get("items", bkp_list.get("backups", []))
+            assert len(items) >= 1
         finally:
             stop_core(proc, client)
 
