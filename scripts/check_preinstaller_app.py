@@ -38,6 +38,25 @@ def manifest(directory: Path, source_record: Path | None = None, avatar_profile:
     if avatar_profile not in {"2D", "3D"}:
         raise ValueError(f"Unsupported avatar profile: {avatar_profile}")
     expected = ["Iris.exe", "core/neuroasist-core.exe"]
+    if (directory / "core/iris-core.exe").is_file():
+        try:
+            from .stage_native_runtime import RUNTIME_HASHES, VC_HASHES
+        except ImportError:
+            from stage_native_runtime import RUNTIME_HASHES, VC_HASHES
+        expected = ["Iris.exe", "IrisTiny.exe", "core/iris-core.exe", "core/iris-model.exe",
+                    "LICENSE", "THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_ASSETS.md", "PRIVACY.md",
+                    "Geologica-Variable.ttf", "licenses/native/ONNXRuntime-LICENSE.txt",
+                    "licenses/native/ONNXRuntime-ThirdPartyNotices.txt", "licenses/native/onnx-asr-LICENSE.txt",
+                    "licenses/models/GigaAM-MIT.txt", "licenses/models/Silero-VAD-MIT.txt",
+                    "licenses/fonts/Geologica-OFL.txt"]
+        for name, digest in (RUNTIME_HASHES | VC_HASHES).items():
+            file = directory / "core" / name
+            if not file.is_file() or sha256(file) != digest:
+                raise ValueError(f"Unverified runtime: {name}")
+            expected.append("core/" + name)
+        for file in directory.rglob("*"):
+            if file.is_symlink() or file.is_junction() or (file.is_file() and file.relative_to(directory).as_posix() not in expected):
+                raise ValueError(f"Unexpected native resource: {file}")
     if avatar_profile == "3D":
         expected.append("avatar/NeuroAsistAvatar.exe")
     for path in expected:

@@ -392,9 +392,13 @@ def check_dependency_profiles(errors: list[str]) -> None:
 
     release_script = (ROOT / "scripts/build-desktop-release.ps1").read_text(encoding="utf-8")
     release_python = (ROOT / "scripts/prepare-release-python.ps1").read_text(encoding="utf-8")
-    for marker in ("prepare-release-python.ps1", "build\\release-venv"):
+    for marker in ("stage_native_runtime.py", "check_preinstaller_app.py", "check_release_artifact.py",
+                   "iris-core", "iris-model", "iris-tiny", "--locked", "tauri/custom-protocol"):
         if marker not in release_script:
-            errors.append(f"release build must use isolated dependency marker {marker!r}")
+            errors.append(f"Missing native release step {marker!r}")
+    for marker in ("prepare-release-python.ps1", "PyInstaller", "torch-cpu.txt"):
+        if marker in release_script:
+            errors.append(f"Legacy runtime in native release: {marker!r}")
     for marker in (
         "requirements\\build.txt",
         "requirements\\torch-cpu.txt",

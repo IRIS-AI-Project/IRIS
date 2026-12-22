@@ -1,286 +1,87 @@
+#Requires -Version 7.2
 [CmdletBinding()]
 param(
     [switch]$SkipDependencyInstall,
-    [switch]$ReuseCore,
     [switch]$AppOnly,
-    [ValidateSet("2D")]
-    [string]$AvatarProfile = "2D",
+    [ValidateSet("2D")][string]$AvatarProfile = "2D",
     [string]$ArtifactDirectory = "artifacts",
     [switch]$RequireCleanWorktree,
-    [ValidateNotNullOrEmpty()]
     [string]$ReleaseTag,
     [string]$SigningCertificateThumbprint,
-    [string]$TimestampUrl = "http://timestamp.digicert.com",
-    [string]$PyAVWheelPath
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
-
-$ErrorActionPreference = "Stop"
-$root = Split-Path -Parent $PSScriptRoot
-$bootstrapPython = Join-Path $root ".venv\Scripts\python.exe"
-$releaseEnvironment = Join-Path $root "build\release-venv"
-$python = Join-Path $releaseEnvironment "Scripts\python.exe"
-$desktop = Join-Path $root "apps\desktop"
-$tauri = Join-Path $desktop "src-tauri"
-$cargoTargetRoot = if ($env:CARGO_TARGET_DIR) {
-    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
-} else {
-    Join-Path $tauri "target"
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot -Parent
+$python = Join-Path $root '.venv/Scripts/python.exe'
+function Invoke-VerifiedStep {
+    param([string]$Tool, [Parameter(ValueFromRemainingArguments)] [string[]]$Arguments)
+    & $Tool @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "$Tool failed ($LASTEXITCODE)" }
 }
-$tauriReleaseOutput = Join-Path $cargoTargetRoot "release"
-$releaseBuildRoot = if ($env:NEUROASIST_RELEASE_BUILD_DIR) {
-    [IO.Path]::GetFullPath($env:NEUROASIST_RELEASE_BUILD_DIR)
-} else {
-    Join-Path $root "build"
+function Set-IrisSignature([string]$File) {
+    if (!$SigningCertificateThumbprint) { return }
+    $cert = Get-Item "Cert:\CurrentUser\My\$SigningCertificateThumbprint"
+    $result = Set-AuthenticodeSignature -FilePath $File -Certificate $cert -TimestampServer $TimestampUrl -HashAlgorithm SHA256
+    if ($result.Status -ne 'Valid' -or !(Get-AuthenticodeSignature $File).TimeStamperCertificate) { throw "Invalid signature on $File" }
 }
-$output = Join-Path $releaseBuildRoot "core"
-$version = (Get-Content -Raw -LiteralPath (Join-Path $root "VERSION")).Trim()
-$artifactRoot = if ([IO.Path]::IsPathFullyQualified($ArtifactDirectory)) {
-    $ArtifactDirectory
-} else {
-    Join-Path $root $ArtifactDirectory
-}
-
-$artifactStem = "iris-$version"
-
-function Assert-LastExitCode([string]$Step) {
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Step failed with exit code $LASTEXITCODE"
+Push-Location $root
+try {
+    if (($RequireCleanWorktree -or $ReleaseTag) -and (git status --porcelain --untracked-files=all)) { throw 'Clean worktree required' }
+    if ($ReleaseTag) { Invoke-VerifiedStep $python scripts/sync_version.py --release-tag $ReleaseTag }
+    Invoke-VerifiedStep $python scripts/check_docs.py
+    Invoke-VerifiedStep $python scripts/avatar_assets.py check-public
+    $version = (Get-Content VERSION -Raw).Trim()
+    $output = [IO.Path]::GetFullPath($ArtifactDirectory, $root)
+    $app = Join-Path $output "Iris-$version-app"
+    $installer = Join-Path $output "Iris_$($version)_x64-setup.exe"
+    if ((Test-Path $app) -or (Test-Path $installer)) { throw "Choose a fresh artifact directory: $output" }
+    $work = Join-Path $root "build/native-$([guid]::NewGuid().ToString('N'))"
+    $source = Join-Path $work 'source.json'
+    Invoke-VerifiedStep $python scripts/check_preinstaller_app.py --record-source --output $source
+    if (!$SkipDependencyInstall) {
+        foreach ($project in 'apps/web','apps/desktop') { Invoke-VerifiedStep npm ci --prefix $project --no-audit --no-fund }
     }
-}
-
-# The public Iris profile ships a CPU base sidecar. The development PyTorch wheel can carry
-# several GiB of optional CUDA DLLs even though the shipped default is
-# VOICE_STT_DEVICE=cpu.  NSIS cannot package an input above 2 GiB, and the CPU
-# runtime must not advertise GPU support it does not contain.
-$cudaLibraryPrefixes = @(
-    "c10_cuda", "caffe2_nvrtc", "cublas", "cuda", "cudart", "cudnn",
-    "cufft", "curand", "cusolver", "cusparse", "cupti", "nvjitlink",
-    "nvperf", "nvrtc", "nvtoolsext", "torch_cuda"
-)
-
-function Remove-CudaLibraries([string]$SidecarRoot) {
-    $resolvedSidecar = (Resolve-Path -LiteralPath $SidecarRoot -ErrorAction Stop).Path
-    $cudaLibraries = @(
-        Get-ChildItem -LiteralPath $resolvedSidecar -Recurse -File -Filter "*.dll" |
-        Where-Object {
-            $libraryName = $_.Name.ToLowerInvariant()
-            $cudaLibraryPrefixes | Where-Object { $libraryName.StartsWith($_) } | Select-Object -First 1
+    Invoke-VerifiedStep npm --prefix apps/web run build
+    foreach ($crate in 'iris-core','iris-model','iris-tiny') {
+        Invoke-VerifiedStep cargo build --release --locked --manifest-path "apps/$crate/Cargo.toml"
+    }
+    $tauri = Join-Path $root 'apps/desktop/src-tauri'
+    Invoke-VerifiedStep cargo build --release --locked --manifest-path "$tauri/Cargo.toml" --features tauri/custom-protocol
+    Invoke-VerifiedStep $python scripts/stage_native_runtime.py $app
+    $release = Join-Path $tauri 'target/release'
+    Copy-Item "$release/neuroasist-desktop.exe" "$app/Iris.exe"
+    Copy-Item apps/iris-tiny/target/release/IrisTiny.exe $app
+    foreach ($crate in 'iris-core','iris-model') { Copy-Item "apps/$crate/target/release/$crate.exe" "$app/core" }
+    foreach ($file in Get-ChildItem $app -File -Recurse -Filter *.exe) { Set-IrisSignature $file.FullName }
+    if ((& "$app/core/iris-core.exe" --version) -ne "iris-core $version") { throw "Wrong bundled core version" }
+    Invoke-VerifiedStep $python scripts/check_preinstaller_app.py --app $app --source-record $source --output "$output/application.json"
+    if (!$AppOnly) {
+        $theme = Join-Path $work 'theme'
+        & "$tauri/nsis/build-theme.ps1" -OutputDirectory $theme
+        $resources = @{}
+        foreach ($file in Get-ChildItem -LiteralPath $app -File -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($app, $file.FullName).Replace('\','/')
+            if ($relative -ne 'Iris.exe') { $resources[$file.FullName.Replace('\','/')] = $relative }
         }
-    )
-
-    foreach ($library in $cudaLibraries) {
-        Remove-Item -LiteralPath $library.FullName -Force
+        Copy-Item "$app/Iris.exe" "$release/Iris.exe" -Force
+        $config = @{mainBinaryName='Iris';bundle=@{resources=$resources;windows=@{nsis=@{
+            template="$tauri/nsis/installer.nsi";installerHooks="$theme/iris-theme-inputs.nsh"
+            installerIcon="$tauri/icons/icon.ico";uninstallerIcon="$tauri/icons/icon.ico";languages=@('English','Russian')
+        }}}}
+        $override = Join-Path $work 'native.json'
+        $config | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 $override
+        $start = [datetime]::UtcNow
+        Push-Location apps/desktop
+        try { Invoke-VerifiedStep ./node_modules/.bin/tauri.cmd bundle --bundles nsis --config $override --features tauri/custom-protocol }
+        finally { Pop-Location }
+        $nsis = Get-Item "$release/bundle/nsis/Iris_$($version)_x64-setup.exe"
+        if ($nsis.LastWriteTimeUtc -lt $start) { throw "Stale NSIS output" }
+        Copy-Item $nsis.FullName $installer
+        Set-IrisSignature $installer
+        $signature = if ($SigningCertificateThumbprint) {'authenticode'} else {'unsigned'}
+        Invoke-VerifiedStep $python scripts/check_release_artifact.py --artifact $installer --staging $app --version $version --avatar-profile 2D --signing-status $signature --source-record $source --output "$output/iris-$version-release-manifest.json"
     }
-    if ($cudaLibraries.Count -gt 0) {
-        Write-Host "Removed $($cudaLibraries.Count) CUDA-only DLL(s) from the CPU release sidecar."
-    }
-
-    $remaining = Get-ChildItem -LiteralPath $resolvedSidecar -Recurse -File -Filter "*.dll" |
-        Where-Object {
-            $libraryName = $_.Name.ToLowerInvariant()
-            $cudaLibraryPrefixes | Where-Object { $libraryName.StartsWith($_) } | Select-Object -First 1
-        }
-    if ($null -ne $remaining) {
-        throw "CPU release sidecar still contains CUDA-only DLL(s): $($remaining.FullName -join '; ')"
-    }
-}
-
-if ($RequireCleanWorktree -or $ReleaseTag) {
-    $changes = @(git -C $root status --porcelain --untracked-files=all)
-    Assert-LastExitCode "Checking release worktree"
-    if ($changes.Count -gt 0) {
-        throw "Release build requires a clean worktree. Commit, stash, or remove: $($changes -join '; ')"
-    }
-}
-
-if (-not (Test-Path -LiteralPath $bootstrapPython)) {
-    throw "Bootstrap Python virtual environment not found at $bootstrapPython"
-}
-if ($ReleaseTag) {
-    if ($ReuseCore) { throw "A tagged release build requires a fresh core." }
-    & $bootstrapPython (Join-Path $root "scripts\sync_version.py") --release-tag $ReleaseTag
-    Assert-LastExitCode "Checking release tag and version"
-}
-& $bootstrapPython (Join-Path $root "scripts\check_docs.py")
-Assert-LastExitCode "Validating release metadata and documentation"
-
-$sourceRecord = Join-Path $root "build\release-source-$([guid]::NewGuid().ToString('N')).json"
-& $bootstrapPython (Join-Path $root "scripts\check_preinstaller_app.py") --record-source --output $sourceRecord
-Assert-LastExitCode "Recording build sources"
-
-& (Join-Path $PSScriptRoot "prepare-release-python.ps1") `
-    -PyAVWheelPath $PyAVWheelPath -SkipDependencyInstall:$SkipDependencyInstall
-if (-not $SkipDependencyInstall) {
-    npm ci --prefix (Join-Path $root "apps\web")
-    Assert-LastExitCode "Installing web dependencies"
-    npm ci --prefix $desktop
-    Assert-LastExitCode "Installing desktop dependencies"
-}
-
-# Generate legal resources once, before either AppOnly staging or NSIS. A fresh
-# directory prevents notices removed from the dependency graph leaking in.
-$legalBuildId = [guid]::NewGuid().ToString("N")
-$legalResource = Join-Path $root "build\legal-resources\$legalBuildId"
-New-Item -ItemType Directory -Force -Path $legalResource | Out-Null
-Copy-Item -LiteralPath (Join-Path $root "LICENSE"), (Join-Path $root "PRIVACY.md"), (Join-Path $root "THIRD_PARTY_ASSETS.md") -Destination $legalResource
-& $python (Join-Path $root "scripts\create_dependency_inventory.py") --output (Join-Path $legalResource "licenses")
-Assert-LastExitCode "Collecting dependency notices"
-$ffmpegReport = Join-Path $legalResource "licenses\ffmpeg\build-profile.json"
-& $python (Join-Path $root "scripts\check_ffmpeg_profile.py") --strict --output $ffmpegReport
-Assert-LastExitCode "Checking the FFmpeg release profile"
-
-$coreResource = Join-Path $output "neuroasist-core"
-$coreExecutable = Join-Path $coreResource "neuroasist-core.exe"
-if ($ReuseCore) {
-    if (-not (Test-Path -LiteralPath $coreExecutable)) {
-        throw "-ReuseCore was requested but the existing PyInstaller output is missing $coreExecutable"
-    }
-    $packagedSite = Join-Path $coreResource "_internal"
-    foreach ($dll in (Get-Content -Raw -LiteralPath $ffmpegReport | ConvertFrom-Json).dlls) {
-        $packagedDll = Join-Path $packagedSite $dll.path
-        if (-not (Test-Path -LiteralPath $packagedDll -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $packagedDll -Algorithm SHA256).Hash -ne $dll.sha256) {
-            throw "-ReuseCore found different PyAV DLLs. Rebuild the Python core: $packagedDll"
-        }
-    }
-} else {
-    New-Item -ItemType Directory -Force -Path $output | Out-Null
-    & $python -m PyInstaller --noconfirm --clean --onedir --name neuroasist-core `
-        --paths $root `
-        --add-data "$(Join-Path $root 'VERSION');." `
-        --add-data "$(Join-Path $root 'apps\protocol');apps\protocol" `
-        --add-data "$(Join-Path $root 'apps\backend\app\model_manager\catalog.json');apps\backend\app\model_manager" `
-        --add-data "$(Join-Path $root 'apps\backend\docker');apps\backend\docker" `
-        --additional-hooks-dir (Join-Path $root "scripts\pyinstaller-hooks") `
-        --collect-all silero_vad `
-        --collect-all gigaam `
-        --collect-all transformers `
-        --collect-all huggingface_hub `
-        --collect-all num2words `
-        --hidden-import transformers.dynamic_module_utils `
-        --collect-all onnxruntime `
-        --collect-all onnx_asr `
-        --collect-all torchaudio `
-        --collect-all faster_whisper `
-        --collect-all ctranslate2 `
-        --collect-all av `
-        --exclude-module matplotlib `
-        --distpath $output `
-        --workpath (Join-Path $releaseBuildRoot "pyinstaller-work") `
-        --specpath (Join-Path $releaseBuildRoot "pyinstaller-spec") `
-        (Join-Path $root "apps\backend\desktop_entry.py")
-    Assert-LastExitCode "Building the Neuro Core sidecar"
-    if (-not (Test-Path -LiteralPath $coreExecutable)) {
-        throw "PyInstaller onedir output is missing the core executable at $coreExecutable"
-    }
-}
-
-Remove-CudaLibraries $coreResource
-
-# User-downloaded voice assets must never become installer resources, even
-# when reusing an existing core tree. Check before Tauri invokes NSIS.
-$modelScanArguments = @("--models-only", "--staging", $coreResource, "--staging", $legalResource)
-& $python (Join-Path $root "scripts\check_release_artifact.py") @modelScanArguments
-Assert-LastExitCode "Checking download-only model delivery"
-
-$smokeScript = Join-Path $root "scripts\smoke_packaged_runtime.ps1"
-& $smokeScript -Executable $coreExecutable -ExpectedVersion $version
-Assert-LastExitCode "Smoking the packaged core"
-
-# Add the complete onedir tree as a Tauri resource only for the release build.
-# The Rust shell launches core/neuroasist-core.exe directly, so Windows does
-# not unpack a 442 MB onefile executable on every cold start.
-$overridePath = Join-Path $root "build\tauri-release.config.json"
-$coreConfigPath = [IO.Path]::GetRelativePath($tauri, $coreResource)
-if ([IO.Path]::IsPathFullyQualified($coreConfigPath)) {
-    # Tauri normalizes resource paths relative to its project and drops the
-    # drive prefix. Stage a copy on the project drive for cross-drive builds.
-    $bundleStage = Join-Path $root "build\release-bundle-$legalBuildId"
-    New-Item -ItemType Directory -Path $bundleStage | Out-Null
-    $bundledCore = Join-Path $bundleStage "neuroasist-core"
-    Copy-Item -LiteralPath $coreResource -Destination $bundledCore -Recurse
-    $coreConfigPath = [IO.Path]::GetRelativePath($tauri, $bundledCore)
-}
-$override = @{ bundle = @{ resources = @{} } }
-$override.bundle.resources[$coreConfigPath.Replace('\', '/')] = "core"
-$override.bundle.resources["../../../build/legal-resources/$legalBuildId"] = "legal"
-$buildArguments = @("--config", $overridePath)
-if ($AppOnly) {
-    $buildArguments += "--no-bundle"
-} else {
-    $theme = Join-Path $tauri "nsis"
-    $themeInputs = Join-Path $root "build\nsis-theme"
-    & (Join-Path $theme "build-theme.ps1") -OutputDirectory $themeInputs
-    $override.bundle.windows = @{
-        nsis = @{
-            template = Join-Path $theme "installer.nsi"
-            installerHooks = Join-Path $themeInputs "iris-theme-inputs.nsh"
-            installerIcon = Join-Path $tauri "icons\icon.ico"
-            uninstallerIcon = Join-Path $tauri "icons\icon.ico"
-            languages = @("English", "Russian")
-        }
-    }
-}
-$override | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath $overridePath
-$desktopBuildStarted = [DateTime]::UtcNow
-npm --prefix $desktop run build -- @buildArguments
-Assert-LastExitCode "Building the desktop application"
-
-if ($AppOnly) {
-    $applicationDirectory = Join-Path $artifactRoot "$artifactStem-app"
-    New-Item -ItemType Directory -Force -Path $applicationDirectory | Out-Null
-    if (@(Get-ChildItem -LiteralPath $applicationDirectory -Force).Count -ne 0) {
-        throw "Application staging directory must be empty: $applicationDirectory. Choose a new -ArtifactDirectory."
-    }
-    Copy-Item -LiteralPath (Join-Path $tauriReleaseOutput "neuroasist-desktop.exe") -Destination (Join-Path $applicationDirectory "Iris.exe")
-    Copy-Item -LiteralPath $coreResource -Destination (Join-Path $applicationDirectory "core") -Recurse
-    Get-ChildItem -LiteralPath $legalResource -Force | Copy-Item -Destination $applicationDirectory -Recurse
-    & $python (Join-Path $root "scripts\check_preinstaller_app.py") --app $applicationDirectory --source-record $sourceRecord --avatar-profile $AvatarProfile --output (Join-Path $artifactRoot "$artifactStem-app-manifest.json")
-    Assert-LastExitCode "Validating the staged application"
-    Write-Host "Application candidate without installer: $applicationDirectory"
-    return
-}
-
-$installerDirectory = Join-Path $tauriReleaseOutput "bundle\nsis"
-$expectedInstaller = Join-Path $installerDirectory "Iris_${version}_x64-setup.exe"
-$installer = Get-Item -LiteralPath $expectedInstaller -ErrorAction SilentlyContinue
-if ($null -eq $installer -or $installer.PSIsContainer -or $installer.LastWriteTimeUtc -lt $desktopBuildStarted) {
-    throw "NSIS build did not produce a fresh installer at $expectedInstaller"
-}
-
-$signingStatus = "unsigned"
-if ($SigningCertificateThumbprint) {
-    $signTool = (Get-Command signtool.exe -ErrorAction Stop).Source
-    & $signTool sign /sha1 $SigningCertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $installer.FullName
-    Assert-LastExitCode "Authenticode-signing the NSIS installer"
-    $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
-    if ($signature.Status -ne "Valid") {
-        throw "Installer signature is not valid: $($signature.Status) $($signature.StatusMessage)"
-    }
-    $signingStatus = "authenticode"
-}
-
-New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
-$installerName = $installer.Name
-$publishedInstaller = Join-Path $artifactRoot $installerName
-$manifest = Join-Path $artifactRoot "$artifactStem-release-manifest.json"
-if ((Test-Path -LiteralPath $publishedInstaller) -or (Test-Path -LiteralPath $manifest)) {
-    throw "Installer output already exists. Choose a new -ArtifactDirectory: $artifactRoot"
-}
-$releaseValidationArguments = @(
-    "--artifact", $installer.FullName,
-    "--installer-name", $installerName,
-    "--source-record", $sourceRecord,
-    "--staging", $coreResource,
-    "--staging", $legalResource,
-    "--version", $version,
-    "--signing-status", $signingStatus,
-    "--avatar-profile", $AvatarProfile,
-    "--output", $manifest
-)
-& $python (Join-Path $root "scripts\check_release_artifact.py") @releaseValidationArguments
-Assert-LastExitCode "Validating release artifact contents and manifest"
-Copy-Item -LiteralPath $installer.FullName -Destination $publishedInstaller
-
-Write-Host "Release candidate installer: $publishedInstaller"
-Write-Host "Release candidate manifest: $manifest"
+    Get-ChildItem $output -Recurse -File -Exclude SHA256SUMS.txt | Sort-Object FullName | ForEach-Object {
+        "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($output,$_.FullName).Replace('\','/'))"
+    } | Set-Content "$output/SHA256SUMS.txt" -Encoding ascii
+} finally { Pop-Location }

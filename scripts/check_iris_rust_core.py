@@ -317,7 +317,8 @@ def checked_json(client, method, path, expected=200, **kwargs):
 def check_contract(client):
     fixture = json.loads((ROOT / "tests/fixtures/iris-python-contracts.json").read_text(encoding="utf-8"))
     status = checked_json(client, "GET", "/status")
-    for key in ("app_name", "version", "backend", "llm_provider", "llm_model", "database"):
+    assert status["version"] == (ROOT / "VERSION").read_text().strip()
+    for key in ("app_name", "backend", "llm_provider", "llm_model", "database"):
         assert status[key] == fixture["/status"]["body"][key], key
     settings = checked_json(client, "GET", "/settings/public")
     assert set(fixture["/settings/public"]["body"]) <= set(settings)

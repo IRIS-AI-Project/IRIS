@@ -7,8 +7,8 @@ on:
         description: Reviewed 40-character application source commit
         required: true
         type: string
-      pyav_wheel_url:
-        description: HTTPS download URL for the Windows x64 PyAV wheel pinned in the selected commit
+      runtime_base_url:
+        description: HTTPS base directory for the pinned native runtime and vc/ DLLs
         required: true
         type: string
 
@@ -66,35 +66,38 @@ jobs:
           $commit = git rev-parse --short=12 HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Unable to identify source revision.' }
           "artifact=iris-$version-windows-x64-app-$commit" >> $env:GITHUB_OUTPUT
-      - name: Create isolated build environment
-        shell: pwsh
-        run: |
-          python -m venv .venv
-          .\.venv\Scripts\python.exe -m pip install --upgrade pip
-      - name: Download the pinned PyAV wheel
+      - name: Prepare pinned native build inputs
         shell: pwsh
         env:
-          PYAV_WHEEL_URL: ${{ inputs.pyav_wheel_url }}
+          RUNTIME_BASE: ${{ inputs.runtime_base_url }}
         run: |
-          $url = [uri]::new($env:PYAV_WHEEL_URL)
-          if ($url.Scheme -ne 'https' -or $url.UserInfo) { throw 'Supply an HTTPS wheel URL without credentials.' }
-          $lock = Get-Content -Raw third-party/ffmpeg/windows-x64-wheel.json | ConvertFrom-Json
-          $directory = New-Item -ItemType Directory -Force build/release-wheels
-          $wheel = Join-Path $directory.FullName $lock.filename
-          Invoke-WebRequest -Uri $url -OutFile $wheel -TimeoutSec 120
-          if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $lock.sha256) { throw 'PyAV wheel checksum mismatch.' }
+          python -m venv .venv
+          if ($LASTEXITCODE) { throw 'Build venv failed' }
+          $base = [uri]$env:RUNTIME_BASE
+          if ($base.Scheme -ne 'https' -or $base.UserInfo -or $base.Query -or $base.Fragment) { throw 'Expected HTTPS directory' }
+          $files = python -c "from scripts.stage_native_runtime import RUNTIME_HASHES, VC_HASHES; print(*RUNTIME_HASHES, *('vc/'+x for x in VC_HASHES), sep=chr(10))"
+          if ($LASTEXITCODE) { throw 'Missing runtime lock' }
+          foreach ($file in $files) {
+            $dest = "artifacts/iris-model-runtime/$file"
+            New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+            Invoke-WebRequest -Uri "$($base.AbsoluteUri.TrimEnd('/'))/$file" -OutFile $dest
+          }
+          "IRIS_VC_REDIST_DIR=$pwd/artifacts/iris-model-runtime/vc" >> $env:GITHUB_ENV
+          .venv/Scripts/python scripts/stage_native_runtime.py build/runtime-check
+          if ($LASTEXITCODE) { throw 'Runtime verification failed' }
       - name: Build application without installer
         shell: pwsh
         run: |
           & ./scripts/build-preinstaller-app.ps1 -RequireCleanWorktree `
-            -AvatarProfile 2D -ArtifactDirectory artifacts
+            -AvatarProfile 2D -ArtifactDirectory artifacts/candidate
           if ($LASTEXITCODE -ne 0) { throw 'Application build failed.' }
       - name: Upload release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ steps.metadata.outputs.artifact }}
           path: |
-            artifacts/iris-*-app/**
-            artifacts/iris-*-app-manifest.json
+            artifacts/candidate/Iris-*-app/**
+            artifacts/candidate/application.json
+            artifacts/candidate/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

@@ -1,7 +1,7 @@
 """Create an attestable manifest for an Iris Windows release candidate.
 
 The NSIS executable is opaque until it is installed.  The Tauri bundle is
-therefore checked *before* NSIS packages it: the complete PyInstaller sidecar
+therefore checked *before* NSIS packages it: the native sidecars
 and the Avatar resource tree are scanned for private runtime data.  The script
 then writes SHA-256 metadata for the installer that is uploaded by CI.
 
