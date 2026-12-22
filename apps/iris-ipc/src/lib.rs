@@ -1,0 +1,290 @@
+//! Shared local IPC protocol for Iris Core, desktop shell, and IrisTiny / Bloom.
+//!
+//! Intentionally free of Tauri, Tokio, ONNX Runtime, SQLite, and rendering dependencies.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub mod pipe;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+pub const MAX_TEXT_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrisBloomPhase {
+    #[default]
+    Idle,
+    Listening,
+    Processing,
+    Speaking,
+    Interrupted,
+    Sleeping,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IrisBloomState {
+    pub phase: IrisBloomPhase,
+    pub iris_speaking: bool,
+    pub voice_active: bool,
+    pub muted: bool,
+    pub speech_energy: f32,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Hello {
+        protocol_version: u32,
+        client: String,
+        pid: u32,
+    },
+    Snapshot,
+    SubscribeState,
+    QuickAction {
+        request_id: String,
+        action: String,
+        text: String,
+        #[serde(default)]
+        instruction: Option<String>,
+    },
+    QuickAsk {
+        request_id: String,
+        prompt: String,
+        #[serde(default)]
+        context: Option<String>,
+    },
+    CancelAction {
+        request_id: String,
+    },
+    OpenMainUi,
+    ToggleVoice {
+        #[serde(default)]
+        active: Option<bool>,
+    },
+    ToggleMute {
+        #[serde(default)]
+        muted: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcMessage {
+    HelloAck {
+        protocol_version: u32,
+        core_generation: String,
+    },
+    Ack {
+        request_id: String,
+        accepted: bool,
+        deduplicated: bool,
+    },
+    Result {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Snapshot {
+        protocol_version: u32,
+        core_generation: String,
+        text_ready: bool,
+        voice_active: bool,
+        muted: bool,
+        iris_state: IrisBloomState,
+        #[serde(default)]
+        active_turn: Option<Value>,
+    },
+    StateEvent {
+        phase: IrisBloomPhase,
+        iris_speaking: bool,
+        voice_active: bool,
+        muted: bool,
+        speech_energy: f32,
+        generation: u64,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+impl From<&IrisBloomState> for IpcMessage {
+    fn from(state: &IrisBloomState) -> Self {
+        Self::StateEvent {
+            phase: state.phase,
+            iris_speaking: state.iris_speaking,
+            voice_active: state.voice_active,
+            muted: state.muted,
+            speech_energy: state.speech_energy,
+            generation: state.generation,
+        }
+    }
+}
+
+pub fn validate_request_id(request_id: &str) -> Result<(), &'static str> {
+    let trimmed = request_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("invalid request_id length");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err("invalid request_id characters");
+    }
+    Ok(())
+}
+
+pub fn validate_protocol_version(version: u32) -> Result<(), &'static str> {
+    if version != PROTOCOL_VERSION {
+        return Err("unsupported IPC protocol version");
+    }
+    Ok(())
+}
+
+pub fn validate_action_name(action: &str) -> Result<(), &'static str> {
+    const ALLOWED: &[&str] = &[
+        "fix",
+        "simplify",
+        "translate",
+        "translate_ru",
+        "translate_en",
+        "natural",
+        "formal",
+        "friendly",
+        "casual",
+        "shorten",
+        "bullets",
+        "summary",
+        "explain",
+        "detail",
+        "example",
+        "ideas",
+        "review",
+        "spelling",
+        "grammar",
+        "one_line",
+        "tasks",
+        "important",
+        "steps",
+        "reply",
+        "brief",
+        "polite",
+        "decline",
+        "ask",
+        "language",
+        "reply_friendly",
+        "rewrite",
+    ];
+    if ALLOWED.contains(&action) {
+        Ok(())
+    } else {
+        Err("action is not allowlisted")
+    }
+}
+
+pub fn encode_frame<T: Serialize>(value: &T) -> std::io::Result<Vec<u8>> {
+    let json = serde_json::to_vec(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if json.len() > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC frame exceeds maximum size",
+        ));
+    }
+    let mut frame = Vec::with_capacity(4 + json.len());
+    frame.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&json);
+    Ok(frame)
+}
+
+pub fn write_frame<W: std::io::Write, T: Serialize>(writer: &mut W, value: &T) -> std::io::Result<()> {
+    let frame = encode_frame(value)?;
+    writer.write_all(&frame)?;
+    writer.flush()
+}
+
+pub fn read_frame<R: std::io::Read, T: for<'de> Deserialize<'de>>(reader: &mut R) -> std::io::Result<T> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_FRAME_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "IPC frame length out of bounds",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Deterministic Windows Named Pipe name scoped to the current user (and optional profile).
+/// Can be overridden via `IRIS_IPC_PIPE_NAME` for isolated test profiles.
+pub fn default_pipe_name() -> String {
+    if let Ok(explicit) = std::env::var("IRIS_IPC_PIPE_NAME") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    if let Ok(user) = std::env::var("USERNAME") {
+        hasher.update(user.to_ascii_lowercase().as_bytes());
+    }
+    hasher.update(b"|");
+    if let Ok(profile) = std::env::var("NEUROASIST_APP_DATA_DIR") {
+        let normalized = profile.trim().replace('/', "\\").to_ascii_lowercase();
+        hasher.update(normalized.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!(r"\\.\pipe\IrisCore.v{PROTOCOL_VERSION}.{hex}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn frame_roundtrip_and_bounds() {
+        let req = IpcRequest::QuickAction {
+            request_id: "req-1_abc".into(),
+            action: "translate".into(),
+            text: "Привет, мир!".into(),
+            instruction: None,
+        };
+        let encoded = encode_frame(&req).unwrap();
+        let decoded: IpcRequest = read_frame(&mut Cursor::new(encoded)).unwrap();
+        match decoded {
+            IpcRequest::QuickAction { request_id, action, text, .. } => {
+                assert_eq!(request_id, "req-1_abc");
+                assert_eq!(action, "translate");
+                assert_eq!(text, "Привет, мир!");
+            }
+            _ => panic!("unexpected variant"),
+        }
+        assert!(read_frame::<_, IpcRequest>(&mut Cursor::new([0u8; 4])).is_err());
+        let huge = (MAX_FRAME_BYTES as u32 + 1).to_le_bytes();
+        assert!(read_frame::<_, IpcRequest>(&mut Cursor::new(huge)).is_err());
+    }
+
+    #[test]
+    fn validates_version_and_allowlist() {
+        assert!(validate_protocol_version(PROTOCOL_VERSION).is_ok());
+        assert!(validate_protocol_version(PROTOCOL_VERSION + 1).is_err());
+        assert!(validate_action_name("translate").is_ok());
+        assert!(validate_action_name("exec_shell").is_err());
+        assert!(validate_request_id("abc-123:ok").is_ok());
+        assert!(validate_request_id("bad id with spaces").is_err());
+    }
+}
