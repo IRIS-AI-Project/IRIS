@@ -19,7 +19,7 @@ const MEMORY_PROTOCOL: &str = include_str!("memory.txt");
 pub struct Provider {
     client: Client,
     endpoint: Url,
-    model: String,
+    pub model: String,
     key: Option<String>,
     local: bool,
     limits: ProviderLimits,
@@ -29,6 +29,10 @@ pub struct Reply {
     pub text: String,
     pub candidates: Value,
     pub companion: Value,
+    pub opinion: Option<Value>,
+    pub coding_delegation: Option<f64>,
+    pub continuity: Option<Value>,
+    pub dialogue_style: Option<String>,
     pub usage: Option<Value>,
 }
 
@@ -109,6 +113,15 @@ impl Provider {
         messages: Vec<Value>,
         max_tokens: u32,
     ) -> std::result::Result<Value, ProviderError> {
+        let (val, _, _) = self.structured_raw(messages, max_tokens).await?;
+        Ok(val)
+    }
+
+    pub async fn structured_raw(
+        &self,
+        messages: Vec<Value>,
+        max_tokens: u32,
+    ) -> std::result::Result<(Value, Option<Value>, String), ProviderError> {
         let mut request=self.client.post(self.endpoint.clone()).json(&json!({"model":self.model,"messages":messages,"max_tokens":max_tokens.min(16384),"stream":false,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
         if let Some(key) = self.key.as_deref().filter(|s| !s.trim().is_empty()) {
             request = request.bearer_auth(key)
@@ -132,12 +145,48 @@ impl Provider {
         if choice["finish_reason"] != "stop" {
             return Err(invalid_response());
         }
-        serde_json::from_str(
-            choice["message"]["content"]
-                .as_str()
-                .ok_or_else(invalid_response)?,
-        )
-        .map_err(|_| invalid_response())
+        let content = choice["message"]["content"]
+            .as_str()
+            .ok_or_else(invalid_response)?;
+        let parsed = extract_json(content).ok_or_else(invalid_response)?;
+        let usage = v.get("usage").filter(|u| !u.is_null()).cloned();
+        Ok((parsed, usage, content.to_owned()))
+    }
+
+    pub async fn structured_text(
+        &self,
+        messages: Vec<Value>,
+        max_tokens: u32,
+    ) -> std::result::Result<(String, Option<Value>), ProviderError> {
+        let mut request=self.client.post(self.endpoint.clone()).json(&json!({"model":self.model,"messages":messages,"max_tokens":max_tokens.min(16384),"stream":false,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}));
+        if let Some(key) = self.key.as_deref().filter(|s| !s.trim().is_empty()) {
+            request = request.bearer_auth(key)
+        } else if !self.local {
+            return Err(transport_error());
+        }
+        let mut response = request
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|_| transport_error())?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| transport_error())? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(invalid_response());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let v: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_response())?;
+        let choice = &v["choices"][0];
+        if choice["finish_reason"] != "stop" {
+            return Err(invalid_response());
+        }
+        let content = choice["message"]["content"]
+            .as_str()
+            .ok_or_else(invalid_response)?
+            .to_owned();
+        let usage = v.get("usage").filter(|u| !u.is_null()).cloned();
+        Ok((content, usage))
     }
     pub async fn generate<F>(
         &self,
@@ -226,6 +275,10 @@ impl Provider {
                                 text,
                                 candidates: Value::Null,
                                 companion: directives.companion(),
+                                opinion: directives.opinion.take(),
+                                coding_delegation: directives.coding_delegation.take(),
+                                continuity: None,
+                                dialogue_style: None,
                                 usage,
                             });
                         }
@@ -317,16 +370,16 @@ impl Provider {
                 let content = choice["message"]["content"]
                     .as_str()
                     .ok_or_else(invalid_response)?;
-                let turn: Value = match serde_json::from_str(content) {
-                    Ok(v) => v,
-                    Err(_) if skills.web => {
+                let turn: Value = match extract_json(content) {
+                    Some(v) => v,
+                    None if skills.web => {
                         let mut filter = DirectiveFilter::default();
                         let text = filter.feed(content) + &filter.finish();
                         let mut v = filter.companion();
                         v["reply"] = json!(text);
                         v
                     }
-                    Err(_) => return Err(invalid_response()),
+                    None => return Err(invalid_response()),
                 };
                 let reply = turn["reply"]
                     .as_str()
@@ -340,10 +393,25 @@ impl Provider {
                     "intent": turn["intent"].as_str().unwrap_or("unknown"),
                     "gesture": turn["gesture"]["name"].as_str().or_else(|| turn["gesture"].as_str()).unwrap_or("auto"),
                     "intensity": turn["affect"]["intensity"].as_f64().unwrap_or(1.0),
+                    "valence": turn["affect"]["valence"].as_f64().unwrap_or(0.0),
+                    "arousal": turn["affect"]["arousal"].as_f64().unwrap_or(0.0),
                 });
+                if turn["cognitive_appraisal"].is_object() {
+                    companion["cognitive_appraisal"] = turn["cognitive_appraisal"].clone();
+                }
+                if turn["diary_note"].is_object() {
+                    companion["diary_note"] = turn["diary_note"].clone();
+                }
                 if skills.web {
                     companion["web_search"] = crate::skills::sources(&choice["message"]);
                 }
+                let opinion = turn.get("opinion").filter(|v| v.is_object()).cloned();
+                let coding_delegation = turn["coding_delegation"]["confidence"].as_f64();
+                let continuity = turn.get("continuity").filter(|v| v.is_object()).cloned();
+                let dialogue_style = turn["dialogue_style"]["mode"]
+                    .as_str()
+                    .filter(|m| crate::dialogue::valid_style(m))
+                    .map(str::to_owned);
                 return Ok(Reply {
                     candidates: if memory && !invoked && !skills.web {
                         turn["memory_candidates"].clone()
@@ -352,6 +420,10 @@ impl Provider {
                     },
                     text: reply.trim().to_owned(),
                     companion,
+                    opinion,
+                    coding_delegation,
+                    continuity,
+                    dialogue_style,
                     usage: value.get("usage").filter(|value| !value.is_null()).cloned(),
                 });
             }
@@ -414,11 +486,34 @@ impl SseParser {
     }
 }
 
+pub fn extract_json(content: &str) -> Option<Value> {
+    let trimmed = content.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end > start {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                    if v.is_object() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 struct DirectiveFilter {
     pending: String,
     emotion: String,
     gesture: String,
     intensity: f64,
+    opinion: Option<Value>,
+    coding_delegation: Option<f64>,
 }
 
 impl Default for DirectiveFilter {
@@ -428,6 +523,8 @@ impl Default for DirectiveFilter {
             emotion: "neutral".into(),
             gesture: "auto".into(),
             intensity: 1.0,
+            opinion: None,
+            coding_delegation: None,
         }
     }
 }
@@ -448,16 +545,40 @@ impl DirectiveFilter {
             self.pending.drain(..start);
             if let Some(end) = self.pending.find("]]") {
                 let tag = self.pending[2..end].to_owned();
-                if tag.starts_with("avatar ") || tag.starts_with("voice ") {
-                    if tag.starts_with("avatar ") {
+                let low = tag.to_ascii_lowercase();
+                if low.starts_with("avatar ")
+                    || low.starts_with("voice ")
+                    || low.starts_with("opinion:")
+                    || low.starts_with("opinion ")
+                    || low.starts_with("coding_delegate ")
+                {
+                    if low.starts_with("avatar ") {
                         self.apply_avatar(&tag);
+                    } else if low.starts_with("opinion:") || low.starts_with("opinion ") {
+                        if let Some((_, payload)) = tag.split_once(':') {
+                            if let Some(v) = extract_json(payload) {
+                                if self.opinion.is_none() {
+                                    self.opinion = Some(v);
+                                }
+                            }
+                        }
+                    } else if low.starts_with("coding_delegate ") {
+                        for attr in tag.split_whitespace().skip(1) {
+                            if let Some((k, v)) = attr.split_once('=') {
+                                if k.eq_ignore_ascii_case("confidence") {
+                                    if let Ok(c) = v.parse::<f64>() {
+                                        self.coding_delegation = Some(c.clamp(0.0, 1.0));
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.pending.drain(..end + 2);
                 } else {
                     visible.push_str("[[");
                     self.pending.drain(..2);
                 }
-            } else if self.pending.len() > 192 {
+            } else if self.pending.len() > 2048 {
                 visible.push_str("[[");
                 self.pending.drain(..2);
             } else {

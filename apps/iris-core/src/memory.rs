@@ -5,7 +5,6 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 pub fn object(r: &Row<'_>) -> rusqlite::Result<Value> {
@@ -108,30 +107,29 @@ pub(crate) fn change_in(tx: &Connection, key: &str, action: &str, patch: Value) 
     )?;
     match action {
         "deleted" | "purged" => {
+            let value_text = before["value_text"].as_str().unwrap_or_default();
+            let slot_key = before["slot_key"].as_str().unwrap_or_default();
             for source in before["source_message_ids"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                let value = before["value_text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .replace('ё', "е");
-                let normalized = value
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let digest = |s: &str| format!("{:x}", Sha256::digest(format!("{source}\0{s}")));
-                let hash = digest(&normalized);
-                let terms = normalized
-                    .split_whitespace()
-                    .filter(|s| s.chars().count() >= 3)
-                    .map(|s| digest(&s.chars().take(6).collect::<String>()))
-                    .collect::<Vec<_>>();
-                tx.execute("INSERT OR IGNORE INTO memory_suppressions(source_message_id,slot_key,value_digest,fingerprint_json,created_at) VALUES(?,?,?,?,?)",params![source,before["slot_key"].as_str().unwrap_or_default(),hash,json!({"value":hash,"units":[],"terms":terms}).to_string(),now()])?;
+                let source_text: String = tx
+                    .query_row(
+                        "SELECT coalesce(nullif(corrected_content,''),content) FROM conversation_messages WHERE id=?1",
+                        [source],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+                let norm = crate::memory_policy::normalize(value_text);
+                let hash = crate::memory_policy::digest(source, &norm);
+                let fp = crate::memory_policy::fingerprint(source, value_text, &source_text);
+                tx.execute(
+                    "INSERT OR IGNORE INTO memory_suppressions(source_message_id,slot_key,value_digest,fingerprint_json,created_at) VALUES(?,?,?,?,?)",
+                    params![source, slot_key, hash, fp.to_string(), now()],
+                )?;
             }
             if action == "purged" {
                 for sql in [
@@ -155,8 +153,23 @@ pub(crate) fn change_in(tx: &Connection, key: &str, action: &str, patch: Value) 
             )?;
         }
         "restored" => {
-            if before["status"] != "deleted" {
-                return Err(Error::conflict("Only deleted memories can be restored"));
+            if !matches!(before["status"].as_str(), Some("deleted" | "rejected" | "expired" | "superseded")) {
+                return Err(Error::conflict("Only deleted or archived memories can be restored"));
+            }
+            // Lift matching suppression entries so the restored memory is no longer poisoned.
+            let value_text = before["value_text"].as_str().unwrap_or_default();
+            let slot_key = before["slot_key"].as_str().unwrap_or_default();
+            for source in before["source_message_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let hash = crate::memory_policy::digest(source, &crate::memory_policy::normalize(value_text));
+                let _ = tx.execute(
+                    "DELETE FROM memory_suppressions WHERE source_message_id=?1 AND slot_key=?2 AND value_digest=?3",
+                    params![source, slot_key, hash],
+                );
             }
             tx.execute(
                 "UPDATE memory_items SET status='active',user_locked=1,updated_at=? WHERE id=?",
@@ -172,6 +185,19 @@ pub(crate) fn change_in(tx: &Connection, key: &str, action: &str, patch: Value) 
                     .filter(|s| !s.is_empty() && s.chars().count() <= 1000)
                     .ok_or_else(|| Error::invalid("Invalid memory value"))?;
                 tx.execute("UPDATE memory_items SET value_text=?1,canonical_text=subject||' '||predicate||' '||?1, search_text=subject||' '||predicate||' '||?1,object_key=NULL,claim_fingerprint=NULL WHERE id=?2",params![value,key])?;
+            }
+            if let Some(imp) = patch["importance"].as_f64() {
+                tx.execute("UPDATE memory_items SET importance=?1 WHERE id=?2", params![imp.clamp(0.0, 1.0), key])?;
+            }
+            if let Some(conf) = patch["confidence"].as_f64() {
+                tx.execute("UPDATE memory_items SET confidence=?1 WHERE id=?2", params![conf.clamp(0.0, 1.0), key])?;
+            }
+            if let Some(kind) = patch["kind"].as_str().filter(|k| crate::memory_policy::allowed_kind(k)) {
+                tx.execute("UPDATE memory_items SET kind=?1 WHERE id=?2", params![kind, key])?;
+            }
+            if patch.get("expires_at").is_some() {
+                let exp = patch["expires_at"].as_str();
+                tx.execute("UPDATE memory_items SET expires_at=?1 WHERE id=?2", params![exp, key])?;
             }
             tx.execute(
                 "UPDATE memory_items SET user_locked=?,updated_at=? WHERE id=?",
@@ -233,7 +259,7 @@ impl Profile {
             return Ok(());
         }
         let tx = self.db.unchecked_transaction()?;
-        consolidate(&tx, &turn.user, candidates)?;
+        let _ = consolidate(&tx, &turn.user, candidates)?;
         tx.commit()?;
         Ok(())
     }
@@ -242,94 +268,179 @@ pub fn consolidate(
     tx: &Connection,
     user: &crate::storage::Message,
     candidates: &Value,
-) -> Result<()> {
+) -> Result<usize> {
     let source = user.content.to_lowercase();
-    if [
-        "пароль",
-        "секрет",
-        "токен",
-        "ключ api",
-        "password",
-        "secret",
-        "api key",
-        "sk-",
-        "не запоминай",
-        "не сохраняй",
-        "@",
-    ]
-    .iter()
-    .any(|w| source.contains(w))
-    {
-        return Ok(());
+    if ["не запоминай", "не сохраняй"].iter().any(|w| source.contains(w)) {
+        return Ok(0);
     }
+    let (redacted_source, _) = crate::memory_policy::redact_secrets(&user.content);
+    let mut saved = 0usize;
 
-    for v in candidates.as_array().into_iter().flatten().take(3) {
+    for v in candidates.as_array().into_iter().flatten().take(8) {
         let text = v["value_text"].as_str().unwrap_or_default().trim();
         let pred = v["predicate"].as_str().unwrap_or_default().trim();
-        let kind = v["kind"].as_str().unwrap_or_default();
-        let confidence = v["confidence"].as_f64().unwrap_or_default();
-        let importance = v["importance"].as_f64().unwrap_or_default();
-        if !matches!(kind, "identity" | "goal" | "preference" | "skill")
-            || v["subject"] != "user"
-            || v["sensitivity"] != "normal"
-            || !(0.85..=1.).contains(&confidence)
-            || !(0.6..=1.).contains(&importance)
+        let subject = v["subject"].as_str().unwrap_or("user");
+        let kind = v["kind"].as_str().unwrap_or("personal_fact");
+        let confidence = v["confidence"].as_f64().unwrap_or(0.8);
+        let importance = v["importance"].as_f64().unwrap_or(0.6);
+        let evidence_text = v["evidence_text"].as_str();
+        if !crate::memory_policy::allowed_kind(kind)
+            || !matches!(subject, "user" | "assistant")
+            || !(0.70..=1.).contains(&confidence)
+            || !(0.4..=1.).contains(&importance)
             || !(2..=400).contains(&text.chars().count())
-            || !source.contains(&text.to_lowercase())
             || pred.is_empty()
             || pred.len() > 120
-            || text.chars().filter(char::is_ascii_digit).count() > 5
+            || !crate::memory_policy::is_grounded(&redacted_source, text, evidence_text)
         {
             continue;
         }
-        if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_suppressions WHERE source_message_id=?)",
-            [&user.id],
-            |r| r.get::<_, bool>(0),
+        let slot_policy = crate::memory_policy::canonical_slot(subject, pred);
+        let slot_key = slot_policy.map(|s| s.slot).unwrap_or("");
+        let cardinality = if slot_policy.is_some_and(|s| s.cardinality == "single")
+            || v["cardinality"].as_str() == Some("single")
+        {
+            "single"
+        } else {
+            slot_policy.map(|s| s.cardinality).unwrap_or("multi")
+        };
+        let temporal = slot_policy
+            .map(|s| s.temporal)
+            .or_else(|| v["temporal_semantics"].as_str())
+            .unwrap_or("atemporal");
+        let sensitivity = if v["sensitivity"] == "sensitive"
+            || slot_key == "user.health_constraint"
+            || crate::memory_policy::is_sensitive_text(text)
+        {
+            "sensitive"
+        } else {
+            "normal"
+        };
+        if sensitivity == "sensitive" {
+            // Route sensitive facts through user clarification instead of silently storing or dropping.
+            let _ = crate::memory_policy::queue_clarification(
+                tx,
+                if slot_key.is_empty() { "user.health_constraint" } else { slot_key },
+                "sensitive_consent",
+                &format!("Сохранить ли в памяти личное сведение: «{}»?", text.chars().take(120).collect::<String>()),
+                v,
+                &[user.id.clone()],
+            );
+            continue;
+        }
+        if crate::memory_policy::is_suppressed(
+            tx,
+            &user.id,
+            slot_key,
+            text,
+            &user.content,
+            cardinality == "single",
+            false,
         )? {
             continue;
         }
-        let prior=tx.query_row("SELECT id,value_text FROM memory_items WHERE relationship_id='primary' AND subject='user' AND predicate=?1 AND (value_text=?2 OR cardinality='single') AND status='active' ORDER BY value_text=?2 DESC,updated_at DESC LIMIT 1",params![pred,text],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+        let prior = tx.query_row(
+            "SELECT id,value_text,user_locked FROM memory_items
+             WHERE relationship_id='primary' AND subject=?1 AND predicate=?2 AND (value_text=?3 OR cardinality='single') AND status='active'
+             ORDER BY value_text=?3 DESC,updated_at DESC LIMIT 1",
+            params![subject, pred, text],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+        ).optional()?;
         let mut supersedes = None;
-        if let Some((existing, value)) = prior {
+        if let Some((existing, value, user_locked)) = prior {
             if value == text {
-                let added=tx.execute("INSERT OR IGNORE INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) SELECT ?1,'fact',?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM memory_evidence WHERE entity_type='fact' AND entity_id=?2 AND message_id=?3)",params![id(),existing,user.id,user.episode_id,now()])?;
+                let added = tx.execute(
+                    "INSERT OR IGNORE INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at)
+                     SELECT ?1,'fact',?2,?3,?4,?5 WHERE NOT EXISTS(SELECT 1 FROM memory_evidence WHERE entity_type='fact' AND entity_id=?2 AND message_id=?3)",
+                    params![id(), existing, user.id, user.episode_id, now()],
+                )?;
                 if added > 0 {
-                    tx.execute("UPDATE memory_items SET source_message_ids_json=json_insert(source_message_ids_json,'$[#]',?1) WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(source_message_ids_json) WHERE value=?1)",params![user.id,existing])?;
+                    tx.execute(
+                        "UPDATE memory_items SET source_message_ids_json=json_insert(source_message_ids_json,'$[#]',?1),updated_at=?3
+                         WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM json_each(source_message_ids_json) WHERE value=?1)",
+                        params![user.id, existing, now()],
+                    )?;
                 }
-            } else if v["supersedes_id"].as_str()==Some(existing.as_str()) && ["теперь","больше не","исправ","вместо","переехал","actually","instead"].iter().any(|w|source.contains(w)) && tx.execute("UPDATE memory_items SET status='superseded',valid_to=?1,updated_at=?1 WHERE id=?2 AND user_locked=0 AND cardinality='single' AND sensitivity='normal'",params![now(),existing])?==1{
- tx.execute("DELETE FROM memory_fts WHERE memory_id=?",[&existing])?;
- tx.execute("DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?",[&existing])?;
- supersedes=Some(existing);
+                continue;
+            } else if user_locked != 0 {
+                let _ = crate::memory_policy::queue_clarification(
+                    tx,
+                    if slot_key.is_empty() { pred } else { slot_key },
+                    "locked_conflict",
+                    &format!("У меня сохранено «{value}». Обновить на «{text}»?"),
+                    v,
+                    &[user.id.clone()],
+                );
+                continue;
+            } else if v["supersedes_id"].as_str() == Some(existing.as_str())
+                && ["теперь", "больше не", "исправ", "вместо", "переехал", "actually", "instead", "не "]
+                    .iter()
+                    .any(|w| source.contains(w))
+                && tx.execute(
+                    "UPDATE memory_items SET status='superseded',valid_to=?1,updated_at=?1 WHERE id=?2 AND user_locked=0 AND cardinality='single' AND sensitivity='normal'",
+                    params![now(), existing],
+                )? == 1
+            {
+                tx.execute("DELETE FROM memory_fts WHERE memory_id=?", [&existing])?;
+                tx.execute("DELETE FROM semantic_vectors WHERE namespace='memory' AND item_id=?", [&existing])?;
+                let _ = audit(tx, &existing, "superseded", "assistant", None);
+                supersedes = Some(existing);
             } else {
-                tx.execute("INSERT INTO memory_conflicts(id,relationship_id,existing_entity_type,existing_entity_id,proposed_entity_type,proposed_entity_id,reason,status,created_at) SELECT ?1,'primary','fact',?2,'message',?3,'single_slot_conflict','open',?4 WHERE NOT EXISTS(SELECT 1 FROM memory_conflicts WHERE existing_entity_id=?2 AND proposed_entity_id=?3)",params![id(),existing,user.id,now()])?;
-            }
-            if supersedes.is_none() {
+                tx.execute(
+                    "INSERT INTO memory_conflicts(id,relationship_id,existing_entity_type,existing_entity_id,proposed_entity_type,proposed_entity_id,reason,status,created_at)
+                     SELECT ?1,'primary','fact',?2,'message',?3,'single_slot_conflict','open',?4
+                     WHERE NOT EXISTS(SELECT 1 FROM memory_conflicts WHERE existing_entity_id=?2 AND proposed_entity_id=?3)",
+                    params![id(), existing, user.id, now()],
+                )?;
                 continue;
             }
         }
         let key = id();
         let at = now();
-        let canonical = format!("user {pred} {text}");
-        tx.execute("INSERT INTO memory_items(id,relationship_id,scope,kind,subject,predicate,value_text,canonical_text,search_text,importance,confidence,source_episode_id,source_message_ids_json,extractor_version,created_at,updated_at) VALUES(?1,'primary','user_profile',?2,'user',?3,?4,?5,?5,?6,?7,?8,?9,'character-v3',?10,?10)",params![key,kind,pred,text,canonical,importance,confidence,user.episode_id,json!([user.id]).to_string(),at])?;
-        tx.execute("INSERT INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) VALUES(?,'fact',?,?,?,?)",params![id(),key,user.id,user.episode_id,at])?;
+        let canonical = format!("{subject} {pred} {text}");
+        let search_text = match slot_policy {
+            Some(sp) if !sp.aliases.is_empty() => format!("{canonical} {}", sp.aliases),
+            _ => canonical.clone(),
+        };
+        let expires_at = slot_policy
+            .and_then(|s| s.ttl_days)
+            .map(|d| (chrono::Utc::now() + chrono::Duration::days(d)).to_rfc3339());
+        let lifecycle = json!({
+            "version": 22,
+            "scope": v["memory_scope"].as_str().unwrap_or("durable"),
+            "last_confirmed_at": at,
+            "confirmation_sessions": 1,
+        });
+        let meta = json!({"lifecycle": lifecycle});
+        tx.execute(
+            "INSERT INTO memory_items(id,relationship_id,scope,kind,subject,predicate,value_text,canonical_text,search_text,importance,confidence,sensitivity,source_episode_id,source_message_ids_json,extractor_version,cardinality,temporal_semantics,slot_key,expires_at,metadata_json,created_at,updated_at)
+             VALUES(?1,'primary','user_profile',?2,?3,?4,?5,?6,?7,?8,?9,'normal',?10,?11,'character-v3',?12,?13,?14,?15,?16,?17,?17)",
+            params![
+                key, kind, subject, pred, text, canonical, search_text, importance, confidence,
+                user.episode_id, json!([user.id]).to_string(), cardinality, temporal,
+                (!slot_key.is_empty()).then_some(slot_key), expires_at, meta.to_string(), at
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_evidence(id,entity_type,entity_id,message_id,episode_id,created_at) VALUES(?,'fact',?,?,?,?)",
+            params![id(), key, user.id, user.episode_id, at],
+        )?;
         if let Some(previous) = supersedes {
+            tx.execute("UPDATE memory_items SET superseded_by_id=? WHERE id=?", params![key, previous])?;
             tx.execute(
-                "UPDATE memory_items SET superseded_by_id=? WHERE id=?",
-                params![key, previous],
+                "UPDATE memory_items SET supersedes_id=?1,cardinality='single' WHERE id=?2",
+                params![previous, key],
             )?;
-            tx.execute("UPDATE memory_items SET supersedes_id=?1,cardinality='single',slot_key=(SELECT slot_key FROM memory_items WHERE id=?1) WHERE id=?2",params![previous,key])?;
-            tx.execute("UPDATE memory_conflicts SET status='resolved',resolution='superseded',resolved_at=? WHERE existing_entity_id=? AND status='open'",params![at,previous])?;
-        } else if v["cardinality"] == "single" {
             tx.execute(
-                "UPDATE memory_items SET cardinality='single' WHERE id=?",
-                [&key],
+                "UPDATE memory_conflicts SET status='resolved',resolution='superseded',resolved_at=? WHERE existing_entity_id=? AND status='open'",
+                params![at, previous],
             )?;
         }
         audit(tx, &key, "autonomous_accepted", "assistant", None)?;
+        saved += 1;
     }
 
-    Ok(())
+    Ok(saved)
 }
 
 pub fn related(

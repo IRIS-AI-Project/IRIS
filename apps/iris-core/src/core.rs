@@ -117,6 +117,11 @@ pub struct Core {
     pub models: Arc<crate::models::Models>,
     pub voice: Arc<crate::voice::VoiceRuntime>,
     pub avatar: Arc<crate::avatar::AvatarService>,
+    pub memes: Arc<crate::memes::MemeLibrary>,
+    pub opinions: Arc<crate::opinions::OpinionStore>,
+    pub telemetry: Arc<crate::telemetry::LlmTelemetry>,
+    pub usage: Arc<SyncMutex<crate::telemetry::UsageTracker>>,
+    pub excluded_memories: SyncMutex<HashMap<String, std::collections::HashSet<String>>>,
     pub ui_state: SyncMutex<Value>,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
@@ -179,7 +184,7 @@ enum Submission {
 impl Core {
     pub fn open(config: Config, mut credentials: Credentials) -> anyhow::Result<Arc<Self>> {
         let models = crate::models::Models::new(&config.profile);
-        let store = Storage::open(&config, &credentials, models.clone())?;
+        let (store, usage_tracker) = Storage::open(&config, &credentials, models.clone())?;
         let key = credentials.deepseek_api_key.take();
         let key_configured = key.is_some();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
@@ -190,6 +195,9 @@ impl Core {
             key,
             config.provider_limits,
         )?;
+        let memes = Arc::new(crate::memes::MemeLibrary::open(&config.profile));
+        let opinions = Arc::new(crate::opinions::OpinionStore::open(&config.profile));
+        let telemetry = Arc::new(crate::telemetry::LlmTelemetry::open(&config.profile));
         let core = Arc::new(Self {
             environment: crate::environment::Environment::with_budget_path(
                 config.profile.join("data/search_budget.sqlite3"),
@@ -200,6 +208,11 @@ impl Core {
             models,
             voice: Arc::new(crate::voice::VoiceRuntime::new()),
             avatar: Arc::new(crate::avatar::AvatarService::new()),
+            memes,
+            opinions,
+            telemetry,
+            usage: Arc::new(SyncMutex::new(usage_tracker)),
+            excluded_memories: SyncMutex::new(HashMap::new()),
             ui_state: SyncMutex::new(json!({})),
             store,
             documents: Default::default(),
@@ -260,6 +273,14 @@ impl Core {
         self.documents.lock().unwrap().retire_all();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(4), self.flush_files()).await;
         self.coding.stop().await;
+        let usage_ref = self.usage.clone();
+        let _ = self
+            .store
+            .call(move |p| {
+                usage_ref.lock().unwrap().persist(&p.db);
+                Ok(())
+            })
+            .await;
         self.store.close().await?;
         generation?;
         Ok(())
@@ -338,15 +359,22 @@ impl Core {
             output["stt"] == "ready" && output["vad"] == "ready" && output["turn"] == "ready"
         );
         if output["live_ready"] == true {
-            output["phase"] = json!("live_ready");
+            output["phase"] = json!("ready");
         }
         if include_models {
-            output["models"] = self.models.list();
+            output["models"] = self.models.catalog.list(&self.models.root);
         }
         Ok(output)
     }
 
-    pub(crate) async fn structured(&self, messages: Vec<Value>, max_tokens: u32) -> Result<Value> {
+    pub(crate) async fn structured_text(&self, messages: Vec<Value>, max_tokens: u32) -> Result<(String, Option<Value>)> {
+        self.provider
+            .structured_text(messages, max_tokens)
+            .await
+            .map_err(Error::from)
+    }
+
+    pub async fn structured(&self, messages: Vec<Value>, max_tokens: u32) -> Result<Value> {
         self.provider
             .structured(messages, max_tokens)
             .await
@@ -402,6 +430,10 @@ impl Core {
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
             "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
         }));
+        self.usage
+            .lock()
+            .unwrap()
+            .set_paused(settings["memory_incognito"] == true);
         self.voice.apply_settings(&settings);
         self.extraction_wake.notify_one();
         self.reminder_wake.notify_one();
@@ -477,10 +509,16 @@ impl Core {
             || self.voice.active.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::conflict("Stop the active conversation first"));
         }
-        let reset = matches!(action, crate::maintenance::Action::Reset);
+        let ev_kind = match &action {
+            crate::maintenance::Action::Reset => Some(("companion.data_reset", "warning", "Timeline and memory were reset")),
+            crate::maintenance::Action::History => Some(("timeline.history_deleted", "warning", "All conversation history deleted")),
+            crate::maintenance::Action::Episode(_) => Some(("episode.deleted", "warning", "Episode and its messages deleted")),
+            crate::maintenance::Action::Range { .. } => Some(("timeline.range_deleted", "warning", "Timeline range deleted")),
+            crate::maintenance::Action::Memory => None,
+        };
         let result = self.store.call(move |p| crate::maintenance::apply(&mut p.db, action)).await?;
-        if reset {
-            self.events.publish("companion.data_reset", "warning", "Timeline and memory were reset", result.clone());
+        if let Some((kind, level, msg)) = ev_kind {
+            self.events.publish(kind, level, msg, result.clone());
         }
         Ok(result)
     }
@@ -709,20 +747,93 @@ impl Core {
         let document_meta = document.as_ref().map(|(_, m)| m.clone());
         let recall_cancel = cancel.clone();
         let mut candidates = Value::Null;
+        let mut staged_opinion: Option<Value> = None;
+        let mut staged_continuity: Option<Value> = None;
+        let mut staged_style: Option<String> = None;
+        let mut staged_coding_delegation: Option<f64> = None;
+        let mut last_event_id: Option<String> = None;
+        let mut used_context_memories: Vec<Value> = Vec::new();
+        let mut editor_intent: Option<&'static str> = None;
+        let mut editor_revision: Option<u64> = None;
+        let session_id_key = turn.user.session_id.clone().unwrap_or_default();
+        let one_turn_excluded: std::collections::HashSet<String> = self
+            .excluded_memories
+            .lock()
+            .unwrap()
+            .remove(&session_id_key)
+            .unwrap_or_default();
         let context = self
             .store
             .call(move |profile| {
                 let settings = profile.settings.public();
+                if profile.enabled() {
+                    let _ = crate::memory_policy::resolve_clarification(&profile.db, &context_turn.user);
+                    let _ = crate::memory_policy::prepare_sensitive_clarification(&profile.db, &context_turn.user);
+                }
+                let (_affect, _participant, guide, eid) = crate::character_state::prepare_turn(
+                    &profile.db,
+                    &settings,
+                    &context_turn.user.id,
+                    &context_turn.user.content,
+                    false,
+                )?;
+                let ep_style = crate::dialogue::get_episode_style(
+                    &profile.db,
+                    context_turn.user.episode_id.as_deref(),
+                );
+                let recent_assistant: Vec<String> = profile
+                    .db
+                    .prepare(
+                        "SELECT content FROM conversation_messages WHERE timeline_id='primary-timeline' AND session_id IS ?1 AND role='assistant' AND status='completed' ORDER BY sequence_no DESC LIMIT 6",
+                    )?
+                    .query_map([&context_turn.user.session_id], |r| r.get(0))?
+                    .flatten()
+                    .collect();
                 profile
                     .context(&context_turn, max_history, budget, document, &recall_cancel)
-                    .map(|(messages, memory)| (messages, memory, settings))
+                    .map(|(messages, memory, ctx_mems)| {
+                        (messages, memory, settings, guide, eid, ep_style, recent_assistant, ctx_mems)
+                    })
             })
             .await;
         let result = match context {
-            Ok((mut messages, memory, settings)) => {
-                if let Some(file) = file_id {
-                    if let Some(last) = messages.last_mut() {
-                        last["content"] = json!([{"type":"file","file_id":file},{"type":"text","text":turn.user.content}]);
+            Ok((mut messages, memory, mut settings, guide, eid, ep_style, recent_assistant, ctx_mems)) => {
+                last_event_id = eid;
+                used_context_memories = ctx_mems
+                    .into_iter()
+                    .filter(|m| {
+                        m["id"]
+                            .as_str()
+                            .is_none_or(|mid| !one_turn_excluded.contains(mid))
+                    })
+                    .collect();
+                let (intent, rev) = crate::editor::active_editor_intent(&settings, &turn.user.content);
+                if intent.is_some() {
+                    editor_intent = intent;
+                    editor_revision = rev;
+                }
+                self.usage.lock().unwrap().record_activity(&turn.user.id);
+                if let Some((words, restore)) = crate::dialogue::speech_word_feedback(&turn.user.content) {
+                    let mut cur: Vec<String> = settings["speech_discouraged_words"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    if restore {
+                        cur.retain(|w| !words.contains(w));
+                    } else {
+                        for w in words {
+                            if !cur.contains(&w) {
+                                cur.push(w);
+                            }
+                        }
+                    }
+                    let mut patch = Map::new();
+                    patch.insert("speech_discouraged_words".into(), json!(cur));
+                    if let Ok(updated) = self.patch_settings(patch).await {
+                        settings = updated;
                     }
                 }
                 let mut skills = crate::skills::Skills::new(
@@ -732,6 +843,58 @@ impl Core {
                     &settings,
                     document_meta.is_some(),
                 );
+                // Inject character state, pacing, style, memes, opinions and ambient time as system blocks
+                // ONLY for non-web turns so skills.web stays strictly isolated from private state/memory.
+                if !skills.web {
+                    let (turn_mode, turn_kind) = crate::dialogue::infer_pacing(&turn.user.content);
+                    let mut sys_notes = Vec::new();
+                    sys_notes.push(guide.prompt_block(live));
+                    sys_notes.push(crate::dialogue::pacing_prompt(turn_mode, turn_kind, live));
+                    sys_notes.push(crate::dialogue::dialogue_style_prompt(&ep_style, turn_mode, &turn.user.content, guide.humor_policy));
+                    let discouraged: Vec<String> = settings["speech_discouraged_words"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    let variety = crate::dialogue::speech_variety_prompt(&recent_assistant, &discouraged);
+                    if !variety.is_empty() {
+                        sys_notes.push(variety);
+                    }
+                    if memory {
+                        let meme_block = self.memes.prompt(
+                            &turn.user.content,
+                            &recent_assistant,
+                            &recent_assistant,
+                            turn_mode,
+                            &ep_style,
+                            !matches!(guide.humor_policy, "avoid" | "restrained"),
+                        );
+                        if !meme_block.is_empty() {
+                            sys_notes.push(meme_block);
+                        }
+                        let opinion_block = self.opinions.prompt(
+                            &turn.user.content,
+                            &recent_assistant,
+                            live,
+                            settings["memory_incognito"] == true,
+                        );
+                        if !opinion_block.is_empty() {
+                            sys_notes.push(opinion_block);
+                        }
+                    }
+                    sys_notes.push(format!("Текущая обстановка и время: {}", crate::environment::Environment::ambient_time_header()));
+                    let insert_at = messages.len().saturating_sub(1);
+                    for note in sys_notes.into_iter().rev() {
+                        messages.insert(insert_at, json!({"role": "system", "content": note}));
+                    }
+                }
+                if let Some(file) = file_id {
+                    if let Some(last) = messages.last_mut() {
+                        last["content"] = json!([{"type":"file","file_id":file},{"type":"text","text":turn.user.content}]);
+                    }
+                }
                 if document_meta.is_none() && settings["memory_incognito"] == false {
                     let extra = tokio::select! {_=cancel.cancelled()=>None,result=self.environment.enrich(&settings,&turn.user.content,self.tavily.as_deref())=>result};
                     if let Some(extra) = extra {
@@ -744,6 +907,11 @@ impl Core {
                     }
                 }
                 let started_at = Instant::now();
+                let input_chars: usize = messages
+                    .iter()
+                    .map(|m| m["content"].as_str().map(str::len).unwrap_or(0))
+                    .sum();
+                let msg_count = messages.len();
                 let mut first_token_ms = None;
                 let mut segmenter = crate::voice::IncrementalSegmenter::default();
                 let tts_enabled = live && settings["voice_tts_enabled"] == true;
@@ -886,6 +1054,35 @@ impl Core {
                     }
                 }
                 let _ = first_token_ms;
+                let elapsed_secs = started_at.elapsed().as_secs_f64();
+                let purpose = if live { "chat_live" } else { "chat" };
+                match &res {
+                    Some(Ok(reply)) => self.telemetry.record_usage(
+                        purpose,
+                        &self.config.model,
+                        live,
+                        if live { self.config.provider_limits.stream_tokens } else { self.config.provider_limits.batch_tokens } as i64,
+                        msg_count,
+                        input_chars,
+                        elapsed_secs,
+                        reply.usage.as_ref(),
+                        true,
+                        Some("stop"),
+                    ),
+                    Some(Err(_)) => self.telemetry.record_usage(
+                        purpose,
+                        &self.config.model,
+                        live,
+                        if live { self.config.provider_limits.stream_tokens } else { self.config.provider_limits.batch_tokens } as i64,
+                        msg_count,
+                        input_chars,
+                        elapsed_secs,
+                        None,
+                        false,
+                        None,
+                    ),
+                    None => {}
+                }
                 res
             }
             Err(error) => Some(Err(error)),
@@ -899,6 +1096,10 @@ impl Core {
             }
             Some(Ok(mut reply)) => {
                 candidates = reply.candidates;
+                staged_opinion = reply.opinion;
+                staged_continuity = reply.continuity;
+                staged_style = reply.dialogue_style;
+                staged_coding_delegation = reply.coding_delegation;
                 if let Some(usage) = reply.usage.as_mut().and_then(Value::as_object_mut) {
                     usage.insert("model".into(), json!(self.config.model));
                 }
@@ -917,13 +1118,76 @@ impl Core {
         if let Some(meta) = document_meta {
             persisted_turn.assistant.metadata["document_context"] = meta;
         }
+        if !used_context_memories.is_empty() {
+            persisted_turn.assistant.metadata["context_memories"] = json!(used_context_memories);
+        }
+        let mut final_content = content;
+        if status == "completed" {
+            if staged_coding_delegation.is_some_and(|conf| conf >= 0.7) {
+                if let Some(task_id) = crate::coding::enqueue_from_chat(
+                    self,
+                    &session_id_key,
+                    &turn.user.content,
+                )
+                .await
+                {
+                    persisted_turn.assistant.metadata["coding_task_id"] = json!(task_id);
+                }
+            }
+            if let Some(op_val) = staged_opinion {
+                if let Ok(prop) = serde_json::from_value::<crate::opinions::OpinionProposal>(op_val) {
+                    let incognito = self.settings().await.map(|s| s["memory_incognito"] == true).unwrap_or(false);
+                    if !incognito {
+                        if let Ok(applied) = self.opinions.apply(&prop, Some(&turn.assistant.id), "iris") {
+                            if applied["changed"] == true {
+                                let prev = applied["previous"]["stance"].as_str().unwrap_or("");
+                                let next = applied["item"]["stance"].as_str().unwrap_or("");
+                                final_content = crate::opinions::OpinionStore::enforce_revision_acknowledgement(&final_content, prev, next);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let companion_for_state = companion.clone();
+        let user_msg_id = turn.user.id.clone();
+        let ep_id_for_style = turn.user.episode_id.clone();
         let assistant = self
             .store
             .call(move |profile| {
+                if status == "completed" {
+                    if let Some(ref style) = staged_style {
+                        crate::dialogue::set_episode_style(&profile.db, ep_id_for_style.as_deref(), style);
+                    }
+                    if let Some(ref cont) = staged_continuity {
+                        for mid in cont["referenced_memory_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            let _ = profile.db.execute(
+                                "UPDATE memory_items SET access_count=access_count+1,last_accessed_at=?1 WHERE id=?2",
+                                rusqlite::params![crate::now(), mid],
+                            );
+                        }
+                        for cid in cont["closes_open_loop_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            let _ = profile.db.execute(
+                                "UPDATE memory_commitments SET status='completed',completed_at=?1,updated_at=?1 WHERE id=?2 AND status='open'",
+                                rusqlite::params![crate::now(), cid],
+                            );
+                        }
+                    }
+                    if let Some(ref comp) = companion_for_state {
+                        let settings = profile.settings.public();
+                        let _ = crate::character_state::record_assistant_turn(
+                            &profile.db,
+                            &settings,
+                            last_event_id.as_deref(),
+                            &user_msg_id,
+                            comp,
+                        );
+                    }
+                }
                 profile.finish(
                     &persisted_turn,
                     status,
-                    &content,
+                    &final_content,
                     usage.as_ref(),
                     companion.as_ref(),
                 )
@@ -1025,16 +1289,26 @@ impl Core {
                 );
             }
             "completed" => {
+                if let Some(emo) = assistant.metadata["companion"]["emotion"].as_str() {
+                    let intensity = assistant.metadata["companion"]["intensity"].as_f64().unwrap_or(0.7);
+                    self.avatar.set_emotion(turn.user.session_id.as_deref(), emo, intensity);
+                }
+                if let Some(gesture) = assistant.metadata["companion"]["gesture"].as_str().filter(|g| *g != "none" && *g != "auto") {
+                    self.avatar.gesture(turn.user.session_id.as_deref(), gesture, 0.8, false);
+                }
+                self.events.publish("character.metadata", "info", "Character metadata resolved",
+                    json!({"session_id":turn.user.session_id,"metadata":assistant.metadata["companion"]}));
                 self.events.publish("chat.completed","info","Chat request completed",json!({
                     "session_id":turn.user.session_id,"reply_length":assistant.content.chars().count(),
                     "emotion":assistant.metadata["companion"]["emotion"],"intent":assistant.metadata["companion"]["intent"]
                 }));
-                self.events.publish("character.metadata", "info", "Character metadata resolved",
-                    json!({"session_id":turn.user.session_id,"metadata":assistant.metadata["companion"]}));
             }
             _ => {}
         }
-        Ok(batch_response(turn, &assistant, false))
+        let mut resp = batch_response(turn, &assistant, false);
+        resp["editor_intent"] = json!(editor_intent);
+        resp["editor_revision"] = json!(editor_revision);
+        Ok(resp)
     }
 }
 

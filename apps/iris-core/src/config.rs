@@ -292,6 +292,19 @@ const PATCHABLE: &[&str] = &[
     "web_search_enabled",
     "web_search_notifications_enabled",
     "web_search_provider",
+    "coding_model",
+    "coding_project_root",
+    "coding_workspace_name",
+    "coding_auto_delegate",
+    "news_category",
+    "live_conversation_participant_mode",
+    "live_conversation_engagement",
+    "live_conversation_initiative",
+    "live_conversation_address_strictness",
+    "live_conversation_emotion_expression",
+    "live_conversation_mood_recovery",
+    "live_conversation_recent_event_weight",
+    "speech_discouraged_words",
 ];
 
 impl Settings {
@@ -353,9 +366,11 @@ impl Settings {
     }
 
     pub fn coding_enabled(&self) -> bool {
-        if !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false)
-            || self.document["settings"]["skill_plugin_disabling"]["coding-agent"] == true
-        {
+        if !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false) {
+            return false;
+        }
+        let disabling = &self.document["settings"]["skill_plugin_disabling"]["coding-agent"];
+        if disabling == true || disabling.as_str() == Some("stop") {
             return false;
         }
         let s = &self.document["settings"];
@@ -363,6 +378,35 @@ impl Settings {
             .as_bool()
             .or_else(|| s["coding_agent_enabled"].as_bool())
             .unwrap_or(false)
+    }
+
+    pub fn coding_disabling_mode(&self) -> Option<String> {
+        let v = &self.document["settings"]["skill_plugin_disabling"]["coding-agent"];
+        v.as_str().map(str::to_owned).or_else(|| (v == true).then(|| "wait".to_owned()))
+    }
+
+    pub fn set_coding_with_mode(&mut self, enabled: bool, disabling_mode: Option<&str>) -> Result<Value, (ErrorKind, &'static str)> {
+        if enabled && !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false) {
+            return Err((
+                ErrorKind::Conflict,
+                "Coding Agent disabled by configuration",
+            ));
+        }
+        let mut staged = self.document.clone();
+        let s = &mut staged["settings"];
+        if !s["skill_plugins"].is_object() {
+            s["skill_plugins"] = json!({});
+        }
+        s["skill_plugins"]["coding-agent"] = json!(enabled);
+        if let Some(mode) = disabling_mode {
+            if !s["skill_plugin_disabling"].is_object() {
+                s["skill_plugin_disabling"] = json!({});
+            }
+            s["skill_plugin_disabling"]["coding-agent"] = json!(mode);
+        } else if let Some(obj) = s["skill_plugin_disabling"].as_object_mut() {
+            obj.remove("coding-agent");
+        }
+        self.persist(staged)
     }
     pub fn semantic(&self) -> bool {
         self.semantic && self.document["settings"]["semantic_retrieval_enabled"] != false
@@ -395,6 +439,31 @@ impl Settings {
             } else {
                 "deepseek-flash"
             });
+        }
+        if let Some(provider) = output.get("web_search_provider").and_then(Value::as_str) {
+            output.insert("web_search_free_only".into(), json!(provider != "deepseek"));
+        }
+        if let Some(profile_dir) = self.path.parent() {
+            let mut roots: Vec<String> = fs::read(profile_dir.join("coding-projects.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            roots.extend(
+                env::var("CODING_ALLOWED_PROJECT_ROOTS")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+            let mut clean_roots = Vec::new();
+            for r in roots {
+                let normalized = r.strip_prefix(r"\\?\").unwrap_or(&r).to_owned();
+                if !clean_roots.contains(&normalized) {
+                    clean_roots.push(normalized);
+                }
+            }
+            output.insert("coding_allowed_project_roots".into(), json!(clean_roots));
         }
         Value::Object(output)
     }
@@ -613,7 +682,21 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
         "voice_input_device_id" | "voice_output_device_id" if candidate.chars().count() > 2048 => {
             Err((ErrorKind::Invalid, "Device identifier is too long"))
         }
-        "web_search_provider" => allowed(&["deepseek"], "Unsupported search provider"),
+        "web_search_provider" => allowed(&["deepseek", "free", "brave", "tavily", "serper"], "Unsupported search provider"),
+        "coding_model" => allowed(&["deepseek-flash", "deepseek-v4-pro"], "Unsupported coding model"),
+        "news_category" => allowed(&["all", "general", "tech", "science", "games"], "Unsupported news category"),
+        "live_conversation_participant_mode" => allowed(&["one_to_one", "group"], "Unsupported participant mode"),
+        "live_conversation_engagement" => allowed(&["low", "balanced", "high"], "Unsupported engagement"),
+        "live_conversation_initiative" => allowed(&["off", "rare", "balanced"], "Unsupported initiative"),
+        "live_conversation_address_strictness" => allowed(&["relaxed", "balanced", "strict"], "Unsupported address strictness"),
+        "live_conversation_emotion_expression" => allowed(&["subtle", "natural", "strong"], "Unsupported emotion expression"),
+        "live_conversation_mood_recovery" => allowed(&["slow", "natural", "fast"], "Unsupported mood recovery"),
+        "live_conversation_recent_event_weight" => allowed(&["light", "balanced", "strong"], "Unsupported event weight"),
+        "speech_discouraged_words" => {
+            let arr = value.as_array().ok_or((ErrorKind::Invalid, "Invalid discouraged words"))?;
+            let list: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            Ok(json!(crate::dialogue::normalize_speech_words(&list)))
+        }
         "reminder_snooze_minutes" if !matches!(value.as_u64(), Some(5 | 10 | 15 | 30 | 60)) => {
             Err((ErrorKind::Invalid, "Unsupported reminder snooze minutes"))
         }

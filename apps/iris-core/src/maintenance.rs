@@ -6,8 +6,23 @@ use serde_json::{Value, json};
 pub(crate) enum Action {
     History,
     Episode(String),
+    Range {
+        before: Option<String>,
+        after: Option<String>,
+    },
     Memory,
     Reset,
+}
+
+pub(crate) fn preview(db: &Connection) -> Result<Value> {
+    let count = |sql: &str| -> rusqlite::Result<i64> { db.query_row(sql, [], |r| r.get(0)) };
+    Ok(json!({
+        "messages": count("SELECT COUNT(*) FROM conversation_messages WHERE timeline_id='primary-timeline'")?,
+        "episodes": count("SELECT COUNT(*) FROM conversation_episodes WHERE timeline_id='primary-timeline'")?,
+        "memories": count("SELECT COUNT(*) FROM memory_items WHERE relationship_id='primary' AND status NOT IN ('deleted','rejected','superseded')")?,
+        "archived_memories": count("SELECT COUNT(*) FROM memory_items WHERE relationship_id='primary' AND status IN ('deleted','rejected','superseded')")?,
+        "plans": count("SELECT COUNT(*) FROM memory_commitments")?,
+    }))
 }
 
 pub(crate) fn apply(db: &mut Connection, action: Action) -> Result<Value> {
@@ -24,6 +39,41 @@ pub(crate) fn apply(db: &mut Connection, action: Action) -> Result<Value> {
         }
         tx.commit()?;
         return Ok(json!({"deleted":keys.len()}));
+    }
+    if let Action::Range { before, after } = action {
+        if before.is_none() && after.is_none() {
+            return Err(Error::invalid("Provide before and/or after timestamp"));
+        }
+        let mut ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM conversation_messages WHERE timeline_id='primary-timeline'
+                 AND (?1 IS NULL OR created_at<=?1) AND (?2 IS NULL OR created_at>=?2)",
+            )?;
+            for row in stmt.query_map(params![before, after], |r| r.get::<_, String>(0))? {
+                ids.push(row?);
+            }
+        }
+        for mid in &ids {
+            let _ = tx.execute("DELETE FROM timeline_message_fts WHERE message_id=?1", [mid]);
+            let _ = tx.execute("DELETE FROM conversation_observations WHERE message_id=?1", [mid]);
+            let _ = tx.execute("DELETE FROM conversation_turn_state WHERE active_user_message_id=?1", [mid]);
+            let _ = tx.execute("DELETE FROM conversation_messages WHERE id=?1", [mid]);
+        }
+        tx.execute(
+            "UPDATE conversation_episodes SET message_count=(SELECT COUNT(*) FROM conversation_messages m WHERE m.episode_id=conversation_episodes.id) WHERE timeline_id='primary-timeline'",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM conversation_episodes WHERE timeline_id='primary-timeline' AND message_count=0",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE conversation_timelines SET latest_message_id=(SELECT id FROM conversation_messages WHERE timeline_id='primary-timeline' ORDER BY sequence_no DESC LIMIT 1), updated_at=?1 WHERE id='primary-timeline'",
+            [crate::now()],
+        )?;
+        tx.commit()?;
+        return Ok(json!({"deleted": ids.len()}));
     }
     let reset = matches!(action, Action::Reset);
     // v22 indexes and job queues include unscoped tables. Never clear another relationship.

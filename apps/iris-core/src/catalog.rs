@@ -141,13 +141,27 @@ impl Catalog {
                 job.status = match result {
                     Ok(true) => "installed",
                     _ if token.is_cancelled() => "cancelled",
-                    Ok(false) => "missing",
+                    Ok(false) => "not_installed",
                     Err(_) => "failed",
                 };
             });
         }
         let mut item = p.clone();
         item.as_object_mut().unwrap().remove("files");
+        let sha_summary = files(p)
+            .first()
+            .and_then(|f| f["sha256"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let rel = p["relative_path"].as_str().unwrap_or("");
+        item["version"] = json!(p["revision"].as_str().or_else(|| p["version"].as_str()).unwrap_or("1"));
+        item["location"] = json!(if job.status == "installed" && !rel.is_empty() {
+            Some(root.join(rel).to_string_lossy().into_owned())
+        } else {
+            None
+        });
+        item["sha256"] = json!(sha_summary);
+        item["restart_required"] = json!(id.contains("e5"));
         item["size_bytes"] = json!(total(p));
         item["total_bytes"] = json!(total(p));
         item["downloaded_bytes"] = json!(job.done);

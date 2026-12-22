@@ -245,17 +245,131 @@ impl Environment {
         *self.weather_cache.lock().unwrap() = Some((key, Instant::now(), result.clone()));
         Ok(result)
     }
+    pub fn ambient_time_header() -> String {
+        let local = chrono::Local::now();
+        let weekday = match local.format("%u").to_string().as_str() {
+            "1" => "понедельник",
+            "2" => "вторник",
+            "3" => "среда",
+            "4" => "четверг",
+            "5" => "пятница",
+            "6" => "суббота",
+            _ => "воскресенье",
+        };
+        let hour: u32 = local.format("%H").to_string().parse().unwrap_or(12);
+        let period = match hour {
+            5..=11 => "утро",
+            12..=17 => "день",
+            18..=22 => "вечер",
+            _ => "ночь",
+        };
+        format!(
+            "Сейчас {}, {} ({}), {} {}.",
+            local.format("%H:%M"),
+            local.format("%Y-%m-%d"),
+            weekday,
+            period,
+            local.format("%:z")
+        )
+    }
+
+    pub fn time_snapshot() -> Value {
+        let local = chrono::Local::now();
+        let weekday = match local.format("%u").to_string().as_str() {
+            "1" => "понедельник",
+            "2" => "вторник",
+            "3" => "среда",
+            "4" => "четверг",
+            "5" => "пятница",
+            "6" => "суббота",
+            _ => "воскресенье",
+        };
+        let hour: u32 = local.format("%H").to_string().parse().unwrap_or(12);
+        let day_period = match hour {
+            5..=11 => "утро",
+            12..=17 => "день",
+            18..=22 => "вечер",
+            _ => "ночь",
+        };
+        json!({
+            "iso": local.to_rfc3339(),
+            "formatted_date": local.format("%d.%m.%Y").to_string(),
+            "formatted_time": local.format("%H:%M").to_string(),
+            "weekday": weekday,
+            "day_period": day_period,
+            "timezone": local.format("%Z").to_string(),
+            "offset": local.format("%:z").to_string(),
+        })
+    }
+
+    pub async fn search_check(&self, provider: &str, settings: &Value, tavily_key: Option<&str>) -> Value {
+        match provider {
+            "deepseek" => json!({
+                "provider": "deepseek",
+                "status": if settings["api_key_configured"] == true { "ok" } else { "missing_key" },
+            }),
+            "tavily" => json!({
+                "provider": "tavily",
+                "status": if tavily_key.is_some() { "ok" } else { "missing_key" },
+            }),
+            "brave" | "serper" => json!({
+                "provider": provider,
+                "status": if settings["search_api_keys_configured"][provider] == true { "ok" } else { "missing_key" },
+            }),
+            _ => json!({"provider": provider, "status": "unavailable"}),
+        }
+    }
+
     pub async fn status(&self, settings: &Value) -> Value {
-        if settings["weather_enabled"] != true {
-            return json!({"location":null,"weather":null,"settings":settings});
-        }
-        match self.weather(settings, None).await {
-            Ok(mut value) => {
-                value["settings"] = settings.clone();
-                value
+        let settings_subset = json!({
+            "location_mode": settings["location_mode"],
+            "location_city": settings["location_city"],
+            "weather_enabled": settings["weather_enabled"],
+            "news_enabled": settings["news_enabled"],
+            "news_category": settings["news_category"],
+            "web_search_enabled": settings["web_search_enabled"],
+            "web_search_provider": settings["web_search_provider"],
+        });
+        let base_location = if settings["location_mode"] == "manual" && !settings["location_city"].as_str().unwrap_or("").trim().is_empty() {
+            json!({
+                "city": settings["location_city"],
+                "country": "",
+                "latitude": null,
+                "longitude": null,
+                "timezone": "",
+                "source": "manual",
+            })
+        } else {
+            json!({
+                "city": "",
+                "country": "",
+                "latitude": null,
+                "longitude": null,
+                "timezone": "",
+                "source": "auto",
+            })
+        };
+        let (location, weather) = if settings["weather_enabled"] == true {
+            match self.weather(settings, None).await {
+                Ok(value) => (value["location"].clone(), value["weather"].clone()),
+                Err(_) => (base_location, Value::Null),
             }
-            Err(_) => json!({"location":null,"weather":null,"settings":settings}),
+        } else {
+            (base_location, Value::Null)
+        };
+        let mut ambient = Self::ambient_time_header();
+        if let Some(d) = weather["detailed"].as_str() {
+            ambient.push(' ');
+            ambient.push_str(d);
         }
+        json!({
+            "status": "active",
+            "ambient_header": ambient,
+            "time": Self::time_snapshot(),
+            "location": location,
+            "weather": weather,
+            "settings": settings_subset,
+        })
     }
 }
 

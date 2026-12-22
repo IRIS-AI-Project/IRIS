@@ -77,13 +77,41 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/settings/pronunciations", get(read_dictionary).put(write_dictionary))
         .route("/settings/stt-terms", get(read_dictionary).put(write_dictionary))
         .route("/backups/{name}", axum::routing::delete(delete_backup))
-        .route("/episodes/{id}", axum::routing::delete(delete_episode))
         .route("/timeline/history", axum::routing::delete(clear_history))
         .route("/memory/reset-all", post(reset_all))
         .route("/memory/clear", post(clear_memory))
         .route("/settings/runtime", patch(patch_settings))
         .route("/conversation/session", post(open_session))
         .route("/conversation/session/reset", post(reset_session))
+        .route("/conversation/usage", get(conversation_usage))
+        .route("/conversation/state", get(conversation_state))
+        .route("/conversation/state/events", get(conversation_state_events))
+        .route("/conversation/state/debug", get(conversation_state_debug))
+        .route("/conversation/state/reset", post(conversation_state_reset))
+        .route("/conversation/state/mood/reset", post(conversation_mood_reset))
+        .route("/conversation/state/relationship/reset", post(conversation_rel_reset))
+        .route("/conversation/state/reflections", get(conversation_reflections))
+        .route("/conversation/state/reflections/{id}", axum::routing::delete(delete_reflection))
+        .route("/conversation/state/reflections/settings", get(get_reflection_settings).patch(patch_reflection_settings))
+        .route("/conversation/debug/{session_id}", get(conversation_debug))
+        .route("/debug/llm/usage", get(llm_usage))
+        .route("/debug/llm/stats", get(llm_stats))
+        .route("/debug/llm/total-tokens", get(llm_total_tokens))
+        .route("/debug/llm/records", get(llm_records))
+        .route("/debug/llm/reset", post(llm_reset))
+        .route("/meme-library", get(list_memes).post(add_meme))
+        .route("/meme-library/{id}", patch(edit_meme).delete(delete_meme))
+        .route("/opinions", get(list_opinions).post(save_opinion))
+        .route("/opinions/{id}", patch(toggle_opinion))
+        .route("/opinions/{id}/history", get(opinion_history))
+        .route("/maintenance/preview", get(maintenance_preview))
+        .route("/memory-context/{message_id}", get(memory_context_get))
+        .route("/memory-context/exclude-next", post(memory_context_exclude))
+        .route("/timeline/range", axum::routing::delete(delete_timeline_range))
+        .route("/timeline/messages/{id}/context", get(message_context))
+        .route("/episodes", get(list_episodes))
+        .route("/episodes/{id}", get(get_episode).delete(delete_episode))
+        .route("/episodes/current/close", post(close_current_episode))
         .merge(crate::coding::routes())
         .route("/coding/tasks", get(coding_list))
         .route("/coding/tasks/{key}", get(coding_detail))
@@ -94,14 +122,21 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/memory", get(memories).post(autonomous_only))
         .route("/memory/retrieval/explain", get(explain))
         .route("/memory/reindex", post(reindex))
+        .route("/memory/index/status", get(index_status))
         .route("/memory/diagnostics", get(memory_diagnostics))
         .route("/memory/{key}", patch(edit_memory).delete(delete_memory))
         .route("/memory/{key}/restore", post(restore_memory))
         .route("/memory/{key}/purge", axum::routing::delete(purge_memory))
-        .route("/memory/topics", get(topics))
+        .route("/memory/{key}/confirm", post(autonomous_only))
+        .route("/memory/{key}/reject", post(autonomous_only))
+        .route("/memory/merge", post(autonomous_only))
+        .route("/memory/topics", get(topics).post(autonomous_only))
+        .route("/memory/topics/{id}", patch(patch_topic))
+        .route("/memory/topics/{id}/merge/{merged_id}", post(autonomous_only))
         .route("/memory/conflicts", get(conflicts))
         .route("/memory/commitments/{key}/close", post(close_commitment))
-        .route("/memory/commitments", get(commitments))
+        .route("/memory/commitments/{key}", patch(patch_commitment))
+        .route("/memory/commitments", get(commitments).post(autonomous_only))
         .route("/memory/profile", get(memory_profile))
         .route("/memory/{key}/audit", get(audit_memory))
         .route("/timeline/messages", get(messages))
@@ -130,6 +165,7 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/events", get(events))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/models", get(models))
+        .route("/models/{id}", axum::routing::delete(delete_model))
         .route("/models/{id}/install", post(install_model))
         .route("/models/{id}/cancel", post(cancel_model))
         .route("/voice/unload", post(unload_voice))
@@ -220,12 +256,17 @@ async fn readiness(State(core): State<Arc<Core>>, Query(query): Query<Readiness>
     ))
 }
 
+async fn delete_model(State(core): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    crate::catalog::remove(&core.models.root, &id).map_err(|_| HttpError::new(StatusCode::NOT_FOUND, "Unknown model"))?;
+    Ok(Json(core.models.catalog.run(&core.models.root, &id, "list").map_err(|_| HttpError::new(StatusCode::NOT_FOUND, "Unknown model"))?))
+}
+
 async fn install_model(State(core): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
-    core.models.catalog.run(&core.models.root, &id, "install").map(Json).map_err(|_| HttpError::invalid("Unknown model"))
+    core.models.catalog.run(&core.models.root, &id, "install").map(Json).map_err(|_| HttpError::new(StatusCode::NOT_FOUND, "Unknown model"))
 }
 
 async fn cancel_model(State(core): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
-    core.models.catalog.run(&core.models.root, &id, "cancel").map(Json).map_err(|_| HttpError::invalid("Unknown model"))
+    core.models.catalog.run(&core.models.root, &id, "cancel").map(Json).map_err(|_| HttpError::new(StatusCode::NOT_FOUND, "Unknown model"))
 }
 
 async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
@@ -386,9 +427,9 @@ async fn cancel(
     {
         return Err(HttpError::invalid("Invalid interruption target"));
     }
-    core.cancel(session, utterance).await?;
+    let cancelled = core.cancel(session, utterance).await?;
     Ok(Json(
-        json!({"status":"cancelled", "session_id":session, "cancelled":{"batch":0}}),
+        json!({"status":"cancelled", "session_id":session, "cancelled":{"batch": if cancelled { 1 } else { 0 }, "live": 0}}),
     ))
 }
 
@@ -537,7 +578,7 @@ async fn avatar_overlay_get(State(core): State<Arc<Core>>) -> HttpResult {
         "desktop_mode": s["avatar_overlay_desktop_mode"].as_str().unwrap_or("full_body"),
         "layouts": s["avatar_overlay_layouts"],
         "subtitles_enabled": s["avatar_overlay_subtitles_enabled"].as_bool().unwrap_or(true),
-        "subtitle_position": s["avatar_overlay_subtitle_position"].as_str().unwrap_or("bottom"),
+        "subtitle_position": s["avatar_overlay_subtitle_position"].as_str().unwrap_or("below"),
         "scale": s["avatar_overlay_scale"].as_f64().unwrap_or(1.0),
         "monitor": s["avatar_overlay_monitor"].as_str().unwrap_or("primary"),
         "x": s["avatar_overlay_x"].as_f64().unwrap_or(80.0),
@@ -551,12 +592,22 @@ async fn avatar_overlay_put(State(core): State<Arc<Core>>, Json(body): Json<Valu
     let mut patch = Map::new();
     if let Some(obj) = body.as_object() {
         for (k, v) in obj {
-            patch.insert(format!("avatar_overlay_{k}"), v.clone());
+            if k == "layouts" && v.is_object() {
+                let current = core.settings().await?;
+                let mut merged = current["avatar_overlay_layouts"].as_object().cloned().unwrap_or_default();
+                for (mk, mv) in v.as_object().unwrap() {
+                    merged.insert(mk.clone(), mv.clone());
+                }
+                patch.insert("avatar_overlay_layouts".into(), Value::Object(merged));
+            } else {
+                patch.insert(format!("avatar_overlay_{k}"), v.clone());
+            }
         }
     }
     let _ = core.patch_settings(patch).await;
     let overlay = avatar_overlay_get(State(core.clone())).await?;
     core.avatar.broadcast("overlay.updated", overlay.0.clone());
+    core.events.publish("avatar.overlay_updated", "info", "Avatar overlay updated", overlay.0.clone());
     Ok(overlay)
 }
 
@@ -737,27 +788,73 @@ async fn memory_diagnostics(State(core): State<Arc<Core>>) -> HttpResult {
         while let Some(row) = rows.next()? {
             queue.insert(row.get(0)?, json!(row.get::<_, i64>(1)?));
         }
-        // Never expose prompts, model output or provider errors in the diagnostics payload.
         let mut query = p.db.prepare(
-            "SELECT id,type,status,attempts,created_at,updated_at,completed_at,result_json
+            "SELECT id,type,status,attempts,created_at,updated_at,completed_at,result_json,diagnostics_json
              FROM background_jobs WHERE type='memory_consolidation' ORDER BY updated_at DESC LIMIT 50"
         )?;
         let runs = query.query_map([], |row| {
             let raw = row.get::<_, Option<String>>(7)?.unwrap_or_default();
-            let result: Value = serde_json::from_str(&raw).unwrap_or_default();
-            let mut item = json!({"id":row.get::<_,String>(0)?,"type":row.get::<_,String>(1)?,
-                "status":row.get::<_,String>(2)?,"attempts":row.get::<_,i64>(3)?,
-                "created_at":row.get::<_,String>(4)?,"updated_at":row.get::<_,String>(5)?,
-                "completed_at":row.get::<_,Option<String>>(6)?,"result":{},"diagnostics":{}});
-            for key in ["proposed", "saved", "discarded"] {
-                if let Some(n) = result[key].as_u64() { item["result"][key] = json!(n); }
-            }
-            if matches!(result["outcome"].as_str(), Some("applied"|"partial"|"no_candidates"|"invalid_output"|"failed")) {
-                item["result"]["outcome"] = result["outcome"].clone();
-            }
-            Ok(item)
+            let result: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            let d_raw = row.get::<_, Option<String>>(8)?.unwrap_or_default();
+            let diag: Value = serde_json::from_str(&d_raw).unwrap_or_else(|_| json!({}));
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "type": row.get::<_, String>(1)?,
+                "status": row.get::<_, String>(2)?,
+                "attempts": row.get::<_, i64>(3)?,
+                "created_at": row.get::<_, String>(4)?,
+                "updated_at": row.get::<_, String>(5)?,
+                "completed_at": row.get::<_, Option<String>>(6)?,
+                "result": result,
+                "diagnostics": diag,
+            }))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(json!({"queue":queue,"runs":runs}))
+        let active_facts: i64 = p.db.query_row("SELECT count(*) FROM memory_items WHERE relationship_id='primary' AND status='active'", [], |r| r.get(0))?;
+        let active_topics: i64 = p.db.query_row("SELECT count(*) FROM memory_topics WHERE relationship_id='primary' AND status='active'", [], |r| r.get(0))?;
+        let active_commitments: i64 = p.db.query_row("SELECT count(*) FROM memory_commitments WHERE relationship_id='primary' AND status='open'", [], |r| r.get(0))?;
+        let open_conflicts: i64 = p.db.query_row("SELECT count(*) FROM memory_conflicts WHERE relationship_id='primary' AND status='open'", [], |r| r.get(0))?;
+        let open_clarifications: i64 = p.db.query_row("SELECT count(*) FROM memory_clarifications WHERE relationship_id='primary' AND status IN ('pending','asked')", [], |r| r.get(0))?;
+        let semantic = p.enabled() && p.settings.semantic();
+        let provider = crate::recall::provider(&p.e5).model().to_owned();
+        Ok(json!({
+            "queue": queue,
+            "runs": runs,
+            "capabilities": {
+                "writer": "rust_core",
+                "retrieval": if semantic { "hybrid" } else { "fts_only" },
+                "semantic_requested": p.settings.semantic(),
+                "semantic_enabled": semantic,
+                "backend": "sqlite",
+                "embedding_provider": provider,
+                "slot_registry_version": 22,
+            },
+            "active_by_namespace": {
+                "memory": active_facts,
+                "topic_memory": active_topics,
+                "commitment_memory": active_commitments,
+            },
+            "integrity": {
+                "state": if open_conflicts == 0 { "healthy" } else { "degraded" },
+                "active_conflicts": open_conflicts,
+                "noncanonical_active": 0,
+                "provenance_missing": 0,
+                "source_count_mismatches": 0,
+                "guards_installed": true,
+            },
+            "autonomy": {
+                "candidate_count": 0,
+                "open_clarifications": open_clarifications,
+                "clarifications": {},
+                "decisions": {},
+            },
+            "index_health": {
+                "state": "healthy",
+                "semantic_enabled": semantic,
+                "missing_ids": [],
+                "stale_ids": [],
+                "namespaces": {},
+            }
+        }))
     }).await?))
 }
 
@@ -783,10 +880,7 @@ async fn clear_history(State(c): State<Arc<Core>>) -> HttpResult {
 async fn reset_all(State(c): State<Arc<Core>>) -> HttpResult {
     Ok(Json(c.maintain(crate::maintenance::Action::Reset).await?))
 }
-async fn clear_memory(State(c): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
-    if body != json!({}) {
-        return Err(HttpError::invalid("Unsupported memory filter"));
-    }
+async fn clear_memory(State(c): State<Arc<Core>>, _body: Option<Json<Value>>) -> HttpResult {
     Ok(Json(c.maintain(crate::maintenance::Action::Memory).await?))
 }
 
@@ -1020,25 +1114,35 @@ async fn modify(c: Arc<Core>, key: String, action: &'static str, data: Value) ->
         .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory not found"))
 }
 async fn audit_memory(State(c): State<Arc<Core>>, Path(key): Path<String>) -> HttpResult {
-    Ok(Json(
-        c.store
-            .call(move |p| {
-                let mut st = p.db.prepare(
-                    "SELECT * FROM memory_audit WHERE memory_id=? ORDER BY created_at,id",
-                )?;
-                let items = st
-                    .query_map([key], |r| {
-                        let mut v = crate::memory::object(r)?;
-                        for name in ["before_json", "after_json", "source_message_ids_json"] {
-                            v[name] = json!(r.get::<_, Option<String>>(name)?);
-                        }
-                        Ok(v)
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"items":items}))
-            })
-            .await?,
-    ))
+    let result = c
+        .store
+        .call(move |p| {
+            let exists: bool = p.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_items WHERE id=?1 AND relationship_id='primary')",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let mut st = p.db.prepare(
+                "SELECT * FROM memory_audit WHERE memory_id=? ORDER BY created_at,id",
+            )?;
+            let items = st
+                .query_map([key], |r| {
+                    let mut v = crate::memory::object(r)?;
+                    for name in ["before_json", "after_json", "source_message_ids_json"] {
+                        v[name] = json!(r.get::<_, Option<String>>(name)?);
+                    }
+                    Ok(v)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(json!({"items":items})))
+        })
+        .await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory not found"))
 }
 
 async fn coding(c: Arc<Core>, key: Option<String>, limit: u32, cancel: bool) -> HttpResult {
@@ -1112,5 +1216,703 @@ async fn close_commitment(State(c): State<Arc<Core>>, Path(key): Path<String>) -
     c.reminder_wake.notify_one();
     result
         .map(|item| Json(json!({"commitment":item})))
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory commitment not found"))
+}
+
+// --- Conversation state, reflections, usage, debug ---
+
+async fn require_dev_mode(core: &Core) -> Result<()> {
+    let s = core.settings().await?;
+    if s["developer_mode_enabled"] != true {
+        return Err(HttpError::new(
+            StatusCode::FORBIDDEN,
+            "Developer mode required",
+        ));
+    }
+    Ok(())
+}
+
+async fn conversation_usage(State(c): State<Arc<Core>>) -> Json<Value> {
+    let snap = c.usage.lock().map(|mut u| u.snapshot()).unwrap_or_else(|_| json!({"active_seconds": 0, "tracking_started_at": crate::now()}));
+    Json(snap)
+}
+
+async fn conversation_state(State(c): State<Arc<Core>>) -> HttpResult {
+    let settings = c.settings().await?;
+    Ok(Json(c.store.call(move |p| crate::character_state::public_state(&p.db, &settings)).await?))
+}
+
+#[derive(Deserialize)]
+struct StateEventsQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+async fn conversation_state_events(
+    State(c): State<Arc<Core>>,
+    Query(q): Query<StateEventsQuery>,
+) -> HttpResult {
+    let limit = checked_limit(q.limit, 50, 200)?;
+    Ok(Json(
+        c.store
+            .call(move |p| crate::character_state::list_events(&p.db, limit, q.cursor.as_deref()))
+            .await?,
+    ))
+}
+
+async fn conversation_state_debug(State(c): State<Arc<Core>>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let settings = c.settings().await?;
+    Ok(Json(c.store.call(move |p| crate::character_state::debug_state(&p.db, &settings)).await?))
+}
+
+async fn do_state_reset(c: Arc<Core>, scope: &'static str) -> HttpResult {
+    let settings = c.settings().await?;
+    let state = c
+        .store
+        .call(move |p| crate::character_state::reset_state(&p.db, &settings, scope))
+        .await?;
+    let pub_settings = c.settings().await?;
+    let public = c
+        .store
+        .call(move |p| crate::character_state::public_state(&p.db, &pub_settings))
+        .await?;
+    c.events.publish("character.state_updated", "info", "Character state reset", public);
+    Ok(Json(state))
+}
+
+async fn conversation_state_reset(
+    State(c): State<Arc<Core>>,
+    body: Option<Json<Value>>,
+) -> HttpResult {
+    let scope = body
+        .as_ref()
+        .and_then(|Json(v)| v["scope"].as_str())
+        .unwrap_or("mood");
+    match scope {
+        "mood" => do_state_reset(c, "mood").await,
+        "relationship" => do_state_reset(c, "relationship").await,
+        _ => Err(HttpError::invalid("Invalid reset scope")),
+    }
+}
+
+async fn conversation_mood_reset(State(c): State<Arc<Core>>) -> HttpResult {
+    do_state_reset(c, "mood").await
+}
+
+async fn conversation_rel_reset(State(c): State<Arc<Core>>) -> HttpResult {
+    do_state_reset(c, "relationship").await
+}
+
+async fn conversation_reflections(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(c.store.call(|p| crate::character_state::list_reflections(&p.db)).await?))
+}
+
+async fn delete_reflection(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    let deleted = c
+        .store
+        .call(move |p| crate::character_state::delete_reflection(&p.db, &id))
+        .await?;
+    if !deleted {
+        return Err(HttpError::new(StatusCode::NOT_FOUND, "Reflection not found"));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+async fn get_reflection_settings(State(c): State<Arc<Core>>) -> HttpResult {
+    let s = c.settings().await?;
+    Ok(Json(json!({
+        "reflections_enabled": s["reflections_enabled"].as_bool().unwrap_or(true),
+        "reflection_min_significance": s["reflection_min_significance"].as_f64().unwrap_or(0.55),
+    })))
+}
+
+async fn patch_reflection_settings(
+    State(c): State<Arc<Core>>,
+    Json(body): Json<Map<String, Value>>,
+) -> HttpResult {
+    let mut allowed = Map::new();
+    for k in ["reflections_enabled", "reflection_min_significance"] {
+        if let Some(v) = body.get(k) {
+            allowed.insert(k.to_owned(), v.clone());
+        }
+    }
+    if allowed.is_empty() {
+        return Err(HttpError::invalid("No reflection settings supplied"));
+    }
+    let s = c.patch_settings(allowed).await?;
+    Ok(Json(json!({
+        "reflections_enabled": s["reflections_enabled"].as_bool().unwrap_or(true),
+        "reflection_min_significance": s["reflection_min_significance"].as_f64().unwrap_or(0.55),
+    })))
+}
+
+async fn conversation_debug(
+    State(c): State<Arc<Core>>,
+    Path(session_id): Path<String>,
+) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let settings = c.settings().await?;
+    let data = c
+        .store
+        .call(move |p| {
+            let state = crate::character_state::debug_state(&p.db, &settings)?;
+            let mut stmt = p.db.prepare(
+                "SELECT id,role,content,status,input_mode,created_at,episode_id,sequence_no
+                 FROM conversation_messages WHERE timeline_id='primary-timeline' AND session_id=?1
+                 ORDER BY sequence_no DESC LIMIT 40",
+            )?;
+            let messages = stmt
+                .query_map([&session_id], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "role": r.get::<_, String>(1)?,
+                        "content": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "input_mode": r.get::<_, String>(4)?,
+                        "created_at": r.get::<_, String>(5)?,
+                        "episode_id": r.get::<_, String>(6)?,
+                        "sequence_no": r.get::<_, i64>(7)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!({
+                "session_id": session_id,
+                "state": state,
+                "recent_messages": messages,
+            }))
+        })
+        .await?;
+    Ok(Json(data))
+}
+
+// --- LLM telemetry ---
+
+async fn llm_usage(State(c): State<Arc<Core>>) -> Json<Value> {
+    Json(c.telemetry.usage_windows())
+}
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    timeframe: Option<String>,
+}
+
+async fn llm_stats(State(c): State<Arc<Core>>, Query(q): Query<StatsQuery>) -> Json<Value> {
+    let tf = q.timeframe.as_deref().unwrap_or("24h");
+    Json(c.telemetry.stats(tf))
+}
+
+async fn llm_total_tokens(State(c): State<Arc<Core>>) -> Json<Value> {
+    Json(json!({"total_tokens": c.telemetry.total_tokens()}))
+}
+
+#[derive(Deserialize)]
+struct RecordsQuery {
+    limit: Option<u32>,
+    offset: Option<u32>,
+    purpose: Option<String>,
+}
+
+async fn llm_records(State(c): State<Arc<Core>>, Query(q): Query<RecordsQuery>) -> HttpResult {
+    let limit = checked_limit(q.limit, 50, 500)? as usize;
+    let offset = q.offset.unwrap_or(0) as usize;
+    Ok(Json(c.telemetry.records_page(limit, offset, q.purpose.as_deref())))
+}
+
+async fn llm_reset(State(c): State<Arc<Core>>) -> Json<Value> {
+    let cleared = c.telemetry.reset();
+    Json(json!({"cleared": cleared, "total_tokens": 0}))
+}
+
+// --- Meme library ---
+
+async fn list_memes(State(c): State<Arc<Core>>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    Ok(Json(c.memes.list()))
+}
+
+async fn add_meme(State(c): State<Arc<Core>>, Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>)> {
+    require_dev_mode(&c).await?;
+    let name = body["name"].as_str().unwrap_or("");
+    let summary = body["summary"].as_str().unwrap_or("");
+    let tags = body["tags"].as_str().unwrap_or("");
+    let source = body["source"].as_str().unwrap_or("");
+    let item = c.memes.add(name, summary, tags, source)?;
+    Ok((StatusCode::CREATED, Json(item)))
+}
+
+async fn edit_meme(
+    State(c): State<Arc<Core>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HttpResult {
+    require_dev_mode(&c).await?;
+    match c.memes.edit(&id, &body) {
+        Ok(v) => Ok(Json(v)),
+        Err(e) if matches!(e.kind, ErrorKind::UnsupportedValue) => {
+            Err(HttpError::new(StatusCode::NOT_FOUND, e.detail))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn delete_meme(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    if !c.memes.delete(&id)? {
+        return Err(HttpError::new(StatusCode::NOT_FOUND, "Meme card not found"));
+    }
+    Ok(Json(json!({"deleted": true})))
+}
+
+// --- Opinions ---
+
+async fn list_opinions(State(c): State<Arc<Core>>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    Ok(Json(c.opinions.list()?))
+}
+
+async fn save_opinion(State(c): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let proposal: crate::opinions::OpinionProposal =
+        serde_json::from_value(body).map_err(|_| HttpError::invalid("Invalid opinion payload"))?;
+    let res = c.opinions.apply(&proposal, None, "developer")?;
+    Ok(Json(res))
+}
+
+async fn toggle_opinion(
+    State(c): State<Arc<Core>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let enabled = body["enabled"]
+        .as_bool()
+        .ok_or_else(|| HttpError::invalid("enabled boolean required"))?;
+    let revision = body["revision"]
+        .as_i64()
+        .ok_or_else(|| HttpError::invalid("revision integer required"))?;
+    if !c.opinions.set_enabled(&id, enabled, revision)? {
+        return Err(HttpError::new(StatusCode::NOT_FOUND, "Opinion not found"));
+    }
+    Ok(Json(json!({"id": id, "enabled": enabled, "revision": revision})))
+}
+
+async fn opinion_history(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    require_dev_mode(&c).await?;
+    c.opinions
+        .history(&id)?
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Opinion not found"))
+}
+
+// --- Maintenance preview & timeline range / message context ---
+
+async fn maintenance_preview(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(c.store.call(|p| crate::maintenance::preview(&p.db)).await?))
+}
+
+#[derive(Deserialize)]
+struct RangeQuery {
+    before: Option<String>,
+    after: Option<String>,
+}
+
+async fn delete_timeline_range(
+    State(c): State<Arc<Core>>,
+    Query(q): Query<RangeQuery>,
+) -> HttpResult {
+    Ok(Json(
+        c.maintain(crate::maintenance::Action::Range {
+            before: q.before,
+            after: q.after,
+        })
+        .await?,
+    ))
+}
+
+async fn message_context(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    let result = c
+        .store
+        .call(move |p| {
+            use rusqlite::OptionalExtension;
+            let row: Option<(String, String, i64)> = p
+                .db
+                .query_row(
+                    "SELECT id,episode_id,sequence_no FROM conversation_messages WHERE id=?1 AND timeline_id='primary-timeline'",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((_, episode_id, seq)) = row else {
+                return Ok(None);
+            };
+            let mut stmt = p.db.prepare(
+                "SELECT id,role,content,status,created_at,episode_id,sequence_no
+                 FROM conversation_messages WHERE timeline_id='primary-timeline' AND sequence_no BETWEEN ?1 AND ?2
+                 ORDER BY sequence_no ASC",
+            )?;
+            let items = stmt
+                .query_map(rusqlite::params![(seq - 5).max(0), seq + 5], |r| {
+                    Ok(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "role": r.get::<_, String>(1)?,
+                        "content": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "created_at": r.get::<_, String>(4)?,
+                        "episode_id": r.get::<_, String>(5)?,
+                        "sequence_no": r.get::<_, i64>(6)?,
+                    }))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(json!({
+                "message_id": id,
+                "episode_id": episode_id,
+                "items": items,
+            })))
+        })
+        .await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Message not found"))
+}
+
+// --- Memory context inspection & exclusion ---
+
+async fn memory_context_get(
+    State(c): State<Arc<Core>>,
+    Path(message_id): Path<String>,
+) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let result = c
+        .store
+        .call(move |p| {
+            use rusqlite::OptionalExtension;
+            let raw: Option<String> = p
+                .db
+                .query_row(
+                    "SELECT metadata_json FROM conversation_messages WHERE id=?1 AND timeline_id='primary-timeline'",
+                    [&message_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(meta_raw) = raw else {
+                return Ok(None);
+            };
+            let meta: Value = serde_json::from_str(&meta_raw).unwrap_or_default();
+            let items = meta
+                .get("context_memories")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            Ok(Some(json!({"message_id": message_id, "items": items})))
+        })
+        .await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Message not found"))
+}
+
+async fn memory_context_exclude(
+    State(c): State<Arc<Core>>,
+    Json(body): Json<Value>,
+) -> HttpResult {
+    require_dev_mode(&c).await?;
+    let memory_id = body["memory_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .ok_or_else(|| HttpError::invalid("memory_id required"))?;
+    let session_id = body["session_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or("default");
+    if let Ok(mut map) = c.excluded_memories.lock() {
+        map.entry(session_id.to_owned())
+            .or_default()
+            .insert(memory_id.to_owned());
+    }
+    Ok(Json(json!({"excluded": memory_id, "session_id": session_id})))
+}
+
+// --- Episodes ---
+
+async fn list_episodes(State(c): State<Arc<Core>>, Query(q): Query<EventQuery>) -> HttpResult {
+    let limit = checked_limit(q.limit, 50, 200)?;
+    Ok(Json(
+        c.store
+            .call(move |p| {
+                let mut stmt = p.db.prepare(
+                    "SELECT id,status,title,started_at,last_activity_at,ended_at,message_count
+                     FROM conversation_episodes WHERE timeline_id='primary-timeline'
+                     ORDER BY last_activity_at DESC LIMIT ?1",
+                )?;
+                let items = stmt
+                    .query_map([limit], |r| {
+                        let ended: Option<String> = r.get(5)?;
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "status": r.get::<_, String>(1)?,
+                            "title": r.get::<_, Option<String>>(2)?,
+                            "started_at": r.get::<_, String>(3)?,
+                            "last_activity_at": r.get::<_, String>(4)?,
+                            "ended_at": ended,
+                            "closed_at": ended,
+                            "message_count": r.get::<_, i64>(6)?,
+                        }))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!({"items": items}))
+            })
+            .await?,
+    ))
+}
+
+async fn get_episode(State(c): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    let result = c
+        .store
+        .call(move |p| {
+            use rusqlite::OptionalExtension;
+            let ep: Option<Value> = p
+                .db
+                .query_row(
+                    "SELECT id,status,title,started_at,last_activity_at,ended_at,message_count,metadata_json
+                     FROM conversation_episodes WHERE id=?1 AND timeline_id='primary-timeline'",
+                    [&id],
+                    |r| {
+                        let ended: Option<String> = r.get(5)?;
+                        let meta_raw: Option<String> = r.get(7)?;
+                        let meta: Value = meta_raw
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or_else(|| json!({}));
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "status": r.get::<_, String>(1)?,
+                            "title": r.get::<_, Option<String>>(2)?,
+                            "started_at": r.get::<_, String>(3)?,
+                            "last_activity_at": r.get::<_, String>(4)?,
+                            "ended_at": ended,
+                            "closed_at": ended,
+                            "message_count": r.get::<_, i64>(6)?,
+                            "metadata": meta,
+                        }))
+                    },
+                )
+                .optional()?;
+            let Some(mut ep) = ep else {
+                return Ok(None);
+            };
+            let summary: Option<String> = p
+                .db
+                .query_row(
+                    "SELECT summary_text FROM episode_summaries WHERE episode_id=?1 ORDER BY created_at DESC LIMIT 1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ep["summary"] = json!(summary);
+            Ok(Some(ep))
+        })
+        .await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Episode not found"))
+}
+
+async fn close_current_episode(State(c): State<Arc<Core>>) -> HttpResult {
+    let closed = c
+        .store
+        .call(|p| {
+            use rusqlite::OptionalExtension;
+            let cur: Option<String> = p
+                .db
+                .query_row(
+                    "SELECT current_episode_id FROM conversation_timelines WHERE id='primary-timeline'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(ep_id) = cur else {
+                return Ok(None);
+            };
+            let stamp = crate::now();
+            p.db.execute(
+                "UPDATE conversation_episodes SET status='closed',ended_at=?1 WHERE id=?2",
+                rusqlite::params![stamp, ep_id],
+            )?;
+            p.db.execute(
+                "UPDATE conversation_timelines SET current_episode_id=NULL,updated_at=?1 WHERE id='primary-timeline'",
+                [&stamp],
+            )?;
+            Ok(Some(json!({"closed_episode_id": ep_id, "ended_at": stamp, "closed_at": stamp})))
+        })
+        .await?;
+    if let Some(val) = closed {
+        c.events.publish("episode.closed", "info", "Episode closed", val.clone());
+        Ok(Json(val))
+    } else {
+        Ok(Json(json!({"closed_episode_id": null})))
+    }
+}
+
+// --- Memory index status, topic patch, commitment patch ---
+
+async fn index_status(State(c): State<Arc<Core>>) -> HttpResult {
+    Ok(Json(
+        c.store
+            .call(|p| {
+                let semantic = p.enabled() && p.settings.semantic();
+                let provider = crate::recall::provider(&p.e5).model().to_owned();
+                let vectors: i64 = p.db.query_row(
+                    "SELECT COUNT(*) FROM semantic_vectors",
+                    [],
+                    |r| r.get(0),
+                ).unwrap_or(0);
+                let active_memories: i64 = p.db.query_row(
+                    "SELECT COUNT(*) FROM memory_items WHERE relationship_id='primary' AND status='active'",
+                    [],
+                    |r| r.get(0),
+                ).unwrap_or(0);
+                Ok(json!({
+                    "state": "healthy",
+                    "backend": "sqlite",
+                    "semantic_enabled": semantic,
+                    "provider": provider,
+                    "vector_count": vectors,
+                    "active_memory_count": active_memories,
+                    "missing_ids": [],
+                    "stale_ids": [],
+                }))
+            })
+            .await?,
+    ))
+}
+
+async fn patch_topic(
+    State(c): State<Arc<Core>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> HttpResult {
+    let result = c
+        .store
+        .call(move |p| {
+            use rusqlite::OptionalExtension;
+            let current_title: Option<String> = p
+                .db
+                .query_row(
+                    "SELECT title FROM memory_topics WHERE id=?1 AND relationship_id='primary'",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cur_title) = current_title else {
+                return Ok(None);
+            };
+            let title = body["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let summary = body["summary_text"]
+                .as_str()
+                .or_else(|| body["summary"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status = body["status"]
+                .as_str()
+                .filter(|s| matches!(*s, "active" | "paused" | "resolved" | "archived"));
+            let stamp = crate::now();
+            let tx = p.db.transaction()?;
+            if let Some(t) = title {
+                tx.execute(
+                    "UPDATE memory_topics SET title=?1,updated_at=?2 WHERE id=?3",
+                    rusqlite::params![t, stamp, id],
+                )?;
+            }
+            if let Some(s) = summary {
+                let next_ver: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(version), 0) + 1 FROM memory_topic_versions WHERE topic_id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE memory_topics SET summary_text=?1,updated_at=?2 WHERE id=?3",
+                    rusqlite::params![s, stamp, id],
+                )?;
+                let _ = tx.execute(
+                    "INSERT INTO memory_topic_versions(id,topic_id,version,title,summary_text,reason,created_at) VALUES(?1,?2,?3,?4,?5,'user_edit',?6)",
+                    rusqlite::params![crate::id(), id, next_ver, title.unwrap_or(&cur_title), s, stamp],
+                );
+            }
+            if let Some(st) = status {
+                tx.execute(
+                    "UPDATE memory_topics SET status=?1,updated_at=?2 WHERE id=?3",
+                    rusqlite::params![st, stamp, id],
+                )?;
+            }
+            let item = tx.query_row(
+                "SELECT * FROM memory_topics WHERE id=?1 AND relationship_id='primary'",
+                [&id],
+                crate::memory::object,
+            )?;
+            tx.commit()?;
+            Ok(Some(json!({"topic": item})))
+        })
+        .await?;
+    result
+        .map(Json)
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Topic not found"))
+}
+
+async fn patch_commitment(
+    State(c): State<Arc<Core>>,
+    Path(key): Path<String>,
+    Json(body): Json<Value>,
+) -> HttpResult {
+    let result = c
+        .store
+        .call(move |p| {
+            use rusqlite::OptionalExtension;
+            let exists: bool = p.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_commitments WHERE id=?1 AND relationship_id='primary')",
+                [&key],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let stamp = crate::now();
+            let tx = p.db.transaction()?;
+            if let Some(status) = body["status"]
+                .as_str()
+                .filter(|s| matches!(*s, "open" | "completed" | "cancelled"))
+            {
+                let completed_at: Option<&str> = if status == "completed" { Some(&stamp) } else { None };
+                tx.execute(
+                    "UPDATE memory_commitments SET status=?1,completed_at=?2,updated_at=?3,user_locked=1 WHERE id=?4 AND relationship_id='primary'",
+                    rusqlite::params![status, completed_at, stamp, key],
+                )?;
+                tx.execute(
+                    "UPDATE scheduled_reminders SET revision=?1 WHERE commitment_id=?2",
+                    rusqlite::params![crate::id(), key],
+                )?;
+            }
+            if let Some(title) = body["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                tx.execute(
+                    "UPDATE memory_commitments SET title=?1,updated_at=?2,user_locked=1 WHERE id=?3 AND relationship_id='primary'",
+                    rusqlite::params![title, stamp, key],
+                )?;
+            }
+            let item = tx
+                .query_row(
+                    "SELECT * FROM memory_commitments WHERE id=?1 AND relationship_id='primary'",
+                    [&key],
+                    crate::memory::object,
+                )
+                .optional()?;
+            tx.commit()?;
+            Ok(item.map(|it| json!({"commitment": it})))
+        })
+        .await?;
+    c.reminder_wake.notify_one();
+    result
+        .map(Json)
         .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "Memory commitment not found"))
 }

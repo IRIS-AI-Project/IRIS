@@ -32,6 +32,10 @@ pub fn routes() -> Router<Arc<Core>> {
             "/environment/status",
             axum::routing::get(environment_status),
         )
+        .route(
+            "/environment/search/check",
+            post(environment_search_check),
+        )
         .route("/skills/external-web-search", patch(external))
         .route("/skills/text-editor", patch(toggle))
         .route(
@@ -127,6 +131,12 @@ async fn toggle(State(core): State<Arc<Core>>, Json(input): Json<Toggle>) -> Rep
     };
     if changed {
         *presence_state().lock().unwrap() = None;
+        core.events.publish(
+            "skills.text_editor_changed",
+            "info",
+            "Редактор текста",
+            catalog(&s, core.status().await["api_key_configured"] == true),
+        );
     }
     ok(catalog(
         &s,
@@ -315,6 +325,40 @@ async fn environment_status(State(core): State<Arc<Core>>) -> Reply {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable");
     };
     ok(core.environment.status(&s).await)
+}
+
+async fn environment_search_check(State(core): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
+    let Some(provider @ ("deepseek" | "brave" | "tavily" | "serper")) = input["provider"].as_str() else {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid search provider");
+    };
+    let Ok(s) = core.settings().await else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable");
+    };
+    ok(core.environment.search_check(provider, &s, core.tavily.as_deref()).await)
+}
+
+pub fn active_editor_intent(settings: &Value, user_text: &str) -> (Option<&'static str>, Option<u64>) {
+    if settings["text_editor_enabled"] != true {
+        return (None, None);
+    }
+    let alive = presence_state()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|(_, has_draft, _, exp)| *has_draft && *exp > Instant::now());
+    if !alive {
+        return (None, None);
+    }
+    let lower = user_text.to_lowercase();
+    let rev = settings["text_editor_revision"].as_u64();
+    if ["редактор", "исправь текст", "перепиши текст", "отредактируй", "упрости текст", "переведи текст"]
+        .iter()
+        .any(|p| lower.contains(p))
+    {
+        (Some("edit_text"), rev)
+    } else {
+        (None, None)
+    }
 }
 async fn external(State(core): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
     let Some(provider @ ("free" | "tavily" | "off")) = input["provider"].as_str() else {
