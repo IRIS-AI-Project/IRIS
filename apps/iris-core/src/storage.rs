@@ -78,7 +78,12 @@ impl Storage {
         models: std::sync::Arc<crate::models::Models>,
     ) -> anyhow::Result<Self> {
         let mut profile = Profile::open(config, credentials)?;
-        if std::env::var("IRIS_EMBEDDING").as_deref() == Ok("e5") {
+        let e5_dir = models.root.join("multilingual-e5-small");
+        let use_e5 = match std::env::var_os("IRIS_EMBEDDING") {
+            Some(value) => value == "e5",
+            None => e5_dir.join("model.onnx").is_file() && e5_dir.join("tokenizer.json").is_file(),
+        };
+        if use_e5 {
             profile.e5 = Some(crate::recall::E5 {
                 runtime: tokio::runtime::Handle::current(),
                 models,
@@ -132,13 +137,7 @@ impl Storage {
 impl Profile {
     fn open(config: &Config, credentials: &Credentials) -> anyhow::Result<Self> {
         let writer = crate::config::writer_lock(&config.profile)?;
-        ensure!(
-            !config
-                .profile
-                .join(".restore-transaction/journal.json")
-                .exists(),
-            "Finish interrupted profile recovery with Python Core before opening Rust Core"
-        );
+        crate::backup::recover(&config.profile)?;
         let settings = Settings::load(config, credentials)?;
         let db = Connection::open_with_flags(
             config.profile.join("data/neuroasist.sqlite3"),

@@ -95,50 +95,10 @@ fn run_maintenance(flag: &str, value: &str) -> Result<serde_json::Value> {
             Ok(serde_json::json!({"ok": true, "directory": target.to_string_lossy()}))
         }
         "--maintenance-import" => {
-            let src = std::path::PathBuf::from(value);
-            let name = src
-                .file_name()
-                .ok_or_else(|| anyhow::anyhow!("Invalid backup filename"))?
-                .to_string_lossy()
-                .into_owned();
-            if !name.ends_with(".zip") {
-                anyhow::bail!("Backup must be a .zip file");
-            }
-            let backups = data_root.join("backups");
-            std::fs::create_dir_all(&backups)?;
-            let dest = backups.join(&name);
-            if src != dest {
-                std::fs::copy(&src, &dest)?;
-            }
-            Ok(serde_json::json!({"ok": true, "name": name}))
+            iris_core::backup::maintenance_import(&data_root, std::path::Path::new(value))
         }
         "--maintenance-restore" => {
-            let archive = data_root.join("backups").join(value);
-            if !archive.exists() {
-                anyhow::bail!("Backup archive not found");
-            }
-            let file = std::fs::File::open(&archive)?;
-            let mut zip = zip::ZipArchive::new(file)?;
-            for i in 0..zip.len() {
-                let mut entry = zip.by_index(i)?;
-                let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-                    continue;
-                };
-                if rel.as_os_str().is_empty() {
-                    continue;
-                }
-                let out_path = data_root.join(rel);
-                if entry.is_dir() {
-                    std::fs::create_dir_all(&out_path)?;
-                } else {
-                    if let Some(parent) = out_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut out = std::fs::File::create(&out_path)?;
-                    std::io::copy(&mut entry, &mut out)?;
-                }
-            }
-            Ok(serde_json::json!({"ok": true, "restored": value}))
+            iris_core::backup::maintenance_restore(&data_root, value)
         }
         "--maintenance-remove-model" => {
             let models_dir = std::fs::read(data_root.join("models-location.json"))

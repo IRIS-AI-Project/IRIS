@@ -105,6 +105,10 @@ impl Config {
             .canonicalize()
             .context("Cannot open selected profile")?;
         ensure!(profile.is_dir(), "Profile must be a directory");
+        // Recovery and first-time initialization must not race another Core
+        // or a maintenance process.
+        let _writer = writer_lock(&profile)?;
+        crate::backup::recover(&profile)?;
         let token = env::var("NEUROASIST_DESKTOP_TOKEN")
             .ok()
             .filter(|v| !v.trim().is_empty())
