@@ -364,7 +364,7 @@ impl DesktopState {
 
     fn watch_core(&self, app: AppHandle, generation: u64) {
         thread::spawn(move || loop {
-            thread::sleep(Duration::from_secs(1));
+            thread::sleep(Duration::from_secs(4));
             let state = app.state::<DesktopState>();
             let Ok(guard) = state.maintenance.lock() else { break; };
             if !state.core_watch_is_current(generation) {

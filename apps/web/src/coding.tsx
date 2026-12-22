@@ -208,7 +208,7 @@ export function CodingAgentPage({
 
   useEffect(() => {
     const hasActiveTask = tasks.some((task) => ACTIVE_TASKS.has(task.status));
-    const timer = window.setInterval(() => void refresh(), hasActiveTask ? 2500 : 6000);
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, hasActiveTask ? 2500 : 6000);
     return () => window.clearInterval(timer);
   }, [tasks, refresh]);
 

@@ -637,7 +637,7 @@ export function ChatPage({
     }
     let active = true;
     const refresh = () => {
-      if (!sessionId) return;
+      if (!sessionId || document.hidden) return;
       void getConversationDebug(sessionId)
         .then((snapshot) => { if (active) setConversationDebug(snapshot); })
         .catch(() => { if (active) setConversationDebug(null); });

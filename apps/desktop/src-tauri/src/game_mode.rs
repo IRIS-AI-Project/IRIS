@@ -516,7 +516,12 @@ fn run(
                     error,
                 },
             );
-            thread::park_timeout(SAMPLE_INTERVAL);
+            let sleep_for = if !enabled && manual_profile.is_none() && current_request.is_none() {
+                Duration::from_secs(5)
+            } else {
+                SAMPLE_INTERVAL
+            };
+            thread::park_timeout(sleep_for);
         }
     });
 }
