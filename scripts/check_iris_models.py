@@ -1,0 +1,143 @@
+"""Offline parity probe. Never opens an audio device or downloads a model."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
+import wave
+
+import numpy as np
+import psutil
+
+repo = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(repo))
+root = Path(os.environ["IRIS_MODEL_DIR"])
+os.environ["HF_HUB_OFFLINE"] = "1"
+out = repo / "artifacts" / "iris-model-parity"
+out.mkdir(exist_ok=True, parents=True)
+
+
+def verify():
+    catalog = json.loads((repo / "apps/backend/app/model_manager/catalog.json").read_text("utf8"))
+    for entry in catalog:
+        if entry["id"] in ("gigaam-v3-rnnt", "teratts-v2"):
+            for f in entry["files"]:
+                path = root / entry["relative_path"] / f["path"]
+                with path.open("rb") as stream:
+                    assert hashlib.file_digest(stream, "sha256").hexdigest() == f["sha256"], path
+    assert hashlib.sha256((root / "smart-turn/3.2/smart-turn-v3.2-cpu.onnx").read_bytes()).hexdigest() == "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
+
+
+def cpu(p):
+    t = p.cpu_times()
+    return t.user + t.system
+
+
+class Worker:
+    def __init__(self, kind):
+        self.kind = kind
+        start = time.perf_counter()
+        args = [os.environ["IRIS_MODEL_WORKER"]]
+        if kind == "accent":
+            args = [sys.executable, "-B", "-u", str(repo / "scripts/iris_accent.py")]
+        self.p = subprocess.Popen([*args, kind, str(root), "4"], stdin=-1, stdout=-1)
+        self.proc = psutil.Process(self.p.pid)
+        self.call(op="load")
+        print(kind, "load ms", round((time.perf_counter()-start)*1000))
+        self.start = cpu(self.proc)
+
+    def call(self, data=b"", **meta):
+        header = json.dumps(dict(meta, id=1)).encode()
+        self.p.stdin.write(struct.pack("<II", len(header), len(data)) + header + data)
+        self.p.stdin.flush()
+        h, b = struct.unpack("<II", self.p.stdout.read(8))
+        r = json.loads(self.p.stdout.read(h))
+        assert "error" not in r, r
+        return r, self.p.stdout.read(b)
+
+    def close(self):
+        used = cpu(self.proc)
+        time.sleep(1)
+        print(self.kind, "private MiB", round(self.proc.memory_info().private/2**20, 2),
+              "cpu seconds", round(used-self.start, 3), "idle CPU s", cpu(self.proc)-used)
+        self.p.stdin.close()
+        assert self.p.wait(timeout=10) == 0
+
+
+def speech():
+    import torch
+    from apps.backend.app.conversation.turn import SmartTurnDetector
+    from apps.backend.app.voice.gigaam_onnx import GigaAMOnnxSTTProvider, Pcm16Audio
+    torch.set_num_threads(1)
+    jit = torch.jit.load(str(root / "silero-vad/6.2.1/silero_vad.jit")).eval()
+    turn = SmartTurnDetector(root / "smart-turn/3.2/smart-turn-v3.2-cpu.onnx")
+    stt = GigaAMOnnxSTTProvider("v3_rnnt", "cpu", next((root / "gigaam-v3-rnnt-onnx").glob("322c*")), cpu_threads=4)
+    stt._model = stt._load_model("cpu")
+    vad, smart, giga = (Worker(k) for k in ("vad", "turn", "stt"))
+    samples = {}
+    for path in sorted((repo / "tests/fixtures/live_audio").glob("*.wav")):
+        with wave.open(str(path)) as f:
+            assert (f.getframerate(), f.getsampwidth(), f.getnchannels()) == (16000, 2, 1)
+            samples[path.stem] = f.readframes(f.getnframes())
+    samples["long"] = (samples["complete_question_ru"] + bytes(16000)) * 13
+    for name, data in samples.items():
+        jit.reset_states()
+        x = torch.from_numpy(np.frombuffer(data, "<i2").astype("float32") / 32768)
+        with torch.no_grad():
+            ref = [jit(v, 16000).item() for v in x.split(512) if v.numel() == 512]
+        scores = vad.call(data[:1500], reset=True)[0]["scores"] + vad.call(data[1500:])[0]["scores"]
+        delta = np.max(np.abs(np.array(ref) - scores))
+        p = turn._predict(data)
+        q = smart.call(data)[0]["probability"]
+        t = time.perf_counter()
+        old = stt._recognize(Pcm16Audio(data))
+        u = time.perf_counter()
+        new = giga.call(data)[0]["text"]
+        v = time.perf_counter()
+        print(name, "vad", "%.2g" % delta, "turn", "%.2g" % abs(p-q), "match", old == new,
+              "ms py/rs", round((u-t)*1000), round((v-u)*1000), (old,new) if old!=new else "")
+        if name == "long":
+            giga.call(data, op="prefix")
+            cached = giga.call(data)[0]
+            assert cached["reused"] and cached["text"] == new
+        assert (p > .5) == (q > .5) and delta < .001 and old == new
+    for w in (vad, smart, giga):
+        w.close()
+
+
+if __name__ == "__main__":
+    verify()
+    if "tts" not in sys.argv:
+        speech()
+    else:
+        import io
+        from apps.backend.app.voice.teratts_provider import TeraTTSProvider
+        accent, tts = Worker("accent"), Worker("tts")
+        provider = TeraTTSProvider(model_path=next((root/"teratts-v2").glob("f05*")), threads=4, warmup=False)
+        provider._model = provider._load_model_sync()
+        for i, (text, tempo) in enumerate([
+            ("Я открыла замок и вошла в старинный з+амок.", 1.0),
+            ("Сегодня 21 декабря. Встреча в 15:30.", 1.0),
+            ("На GitHub уже 42 проекта. Всё готово!", 1.1),
+        ], 1):
+            t = time.perf_counter()
+            old, norm, scale = provider._render_sync(text, "ru_f1", "normal", tempo)
+            u = time.perf_counter()
+            prepared = accent.call(text=text)[0]["model_text"]
+            meta, audio = tts.call(model_text=prepared, tempo=tempo)
+            v = time.perf_counter()
+            (out / f"{i}-python.wav").write_bytes(old)
+            with wave.open(str(out / f"{i}-rust.wav"), "wb") as f:
+                f.setparams((1,2,44100,0,"NONE",""))
+                f.writeframes(audio)
+            with wave.open(io.BytesIO(old)) as f:
+                a = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype(float)
+            b = np.frombuffer(audio, "<i2").astype(float)
+            n = min(len(a),len(b))
+            print(i, prepared, "samples",len(a),len(b),"corr",np.corrcoef(a[:n],b[:n])[0,1],
+                  "ms py/rs",round((u-t)*1000),round((v-u)*1000))
+        accent.close()
+        tts.close()
