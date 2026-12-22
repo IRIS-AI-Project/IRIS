@@ -1,12 +1,12 @@
 <p>
-  <img align="right" src="media/guide/surprise.png" height="84" alt="">
-  <a href="../README.md"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../apps/web/public/brand/iris-wordmark-dark.svg">
-    <img src="../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
+  <img align="right" src="../media/guide/surprise.png" height="84" alt="">
+  <a href="../../README.md"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../../apps/web/public/brand/iris-wordmark-dark.svg">
+    <img src="../../apps/web/public/brand/iris-wordmark-light.svg" width="144" alt="Iris">
   </picture></a>
 </p>
 
-[Документация](index.md) / [История](index.md#измерения-и-история) / Qwen
+[Документация](../index.md) / [Архив](README.md) / Qwen
 
 # Эксперимент Qwen3-TTS
 
@@ -28,7 +28,7 @@ FlashAttention и BF16 не требовались.
 
 ## Методика
 
-[`benchmark_qwen_tts.py`](../scripts/benchmark_qwen_tts.py) проверяет
+[`benchmark_qwen_tts.py`](../../archive/experiments/qwen3-tts/benchmark_qwen_tts.py) проверяет
 100 сегментов. Шаблон запуска с собственным разрешённым образцом:
 
 ```powershell
@@ -56,5 +56,5 @@ SHA-256 всех файлов и отдельную проверку Model Manag
 
 ---
 
-<a href="dependencies.md"><img src="media/guide/nav/dependencies-58fea.png" width="121" alt="Зависимости"></a>
-<a href="../THIRD_PARTY_ASSETS.md"><img src="media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>
+<a href="../dependencies.md"><img src="../media/guide/nav/dependencies-58fea.png" width="121" alt="Зависимости"></a>
+<a href="../../THIRD_PARTY_ASSETS.md"><img src="../media/guide/nav/thirdpartyassets-8f392.png" width="189" alt="Сторонние материалы"></a>

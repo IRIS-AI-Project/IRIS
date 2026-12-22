@@ -1,13 +1,13 @@
-# Iris Tiny
+# Iris Tiny и Bloom
 
-Локальный прототип Windows для версий после 0.9.1. Отдельный Cargo-проект использует Win32 из Rust. Его можно собрать и запустить рядом с полноценной Iris.
+Активный нативный Win32-компонент Iris (маскот Bloom и панель быстрых действий). Отдельный Cargo-проект на Rust, общается с `iris-core` по Windows Named Pipe через общий пакет `apps/iris-ipc` и умеет работать рядом с основной Iris или автономно.
 
 ## Сборка и запуск
 
 Из корня репозитория в PowerShell 7 запустите следующие команды. Параметр `-IrisExe` необязателен. Перед запуском другой сборки выйдите из текущей Tiny через трей.
 
 ```powershell
-& .\experiments\iris-tiny\build-local.ps1 -IrisExe 'X:\Iris\Iris.exe'
+& .\apps\iris-tiny\build-local.ps1 -IrisExe 'X:\Iris\Iris.exe'
 & .\artifacts\iris-tiny-preview\IrisTiny.exe
 ```
 

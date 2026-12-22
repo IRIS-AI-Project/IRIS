@@ -2262,7 +2262,7 @@ fn resolve_bloom_executable(root: &PathBuf, app: &AppHandle) -> Option<PathBuf> 
             return Some(bundled);
         }
     }
-    let dev = root.join("experiments").join("iris-tiny").join("target").join("release").join("IrisTiny.exe");
+    let dev = root.join("apps").join("iris-tiny").join("target").join("release").join("IrisTiny.exe");
     if dev.exists() {
         return Some(dev);
     }

@@ -9,7 +9,7 @@ name = "IrisTiny"
 path = "src/main.rs"
 
 [dependencies]
-iris-ipc = { path = "../../apps/iris-ipc" }
+iris-ipc = { path = "../iris-ipc" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.61.3", features = [
