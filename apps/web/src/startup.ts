@@ -107,3 +107,10 @@ export function getStartupStage(
   }
   return 3;
 }
+
+// Runtime slot state alone does not establish whether model files are present.
+export function voiceDownloadStatus(models: { id: string; installed?: boolean; status: string }[] = []) {
+  const voice = models.filter(model => typeof model.installed === "boolean" && model.id !== "multilingual-e5-small");
+  if (!voice.length || voice.some(model => ["verifying", "downloading"].includes(model.status))) return "pending";
+  return voice.every(model => model.installed) ? "installed" : "missing";
+}

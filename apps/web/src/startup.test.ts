@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getStartupProgress, getStartupStage } from "./startup";
+import { getStartupProgress, getStartupStage, voiceDownloadStatus } from "./startup";
 import type { AvatarHostStatus } from "./desktop";
 import type { ReadinessResponse } from "./types";
 
@@ -92,4 +92,12 @@ describe("startup component progress", () => {
     expect(progress.complete).toBe(false);
     expect(progress.value).toBeNull();
   });
+});
+
+it("keeps optional E5 and worker readiness out of voice download notices", () => {
+  const voice = { id: "gigaam-v3-rnnt", installed: true, status: "installed" };
+  expect(voiceDownloadStatus([{ id: "stt", status: "unloaded" }])).toBe("pending");
+  expect(voiceDownloadStatus([{ ...voice, status: "verifying", installed: false }])).toBe("pending");
+  expect(voiceDownloadStatus([voice, { id: "multilingual-e5-small", installed: false, status: "missing" }])).toBe("installed");
+  expect(voiceDownloadStatus([{ ...voice, status: "missing", installed: false }])).toBe("missing");
 });

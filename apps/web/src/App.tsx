@@ -19,7 +19,7 @@ import { ReminderDelivery } from "./components/ReminderDelivery";
 import { configureAvatarPlacement, confirmMainHide, getAvatarHostStatus, getDesktopRuntime, initialCoreStatus, isDesktopApp, listenForAppCloseRequest, listenForAvatarStatus, listenForAvatarVisibility, listenForCoreStatus, listenForPrepareHide, restartDesktopCore, importDesktopBackup, restoreDesktopBackup, restartAvatar, setDesktopInterfaceLocale, startGracefulShutdown, type CoreStatus, type AvatarHostStatus, openQaStudioWindow, closeQaStudioWindow, isQaStudioWindowOpen, listenForQaStudioState } from "./desktop";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { StartupScreen } from "./components/StartupScreen";
-import { getStartupProgress, getStartupStage } from "./startup";
+import { getStartupProgress, getStartupStage, voiceDownloadStatus } from "./startup";
 import { useIndicatorAnimations } from "./animations/indicators";
 import { WindowChrome } from "./components/WindowChrome";
 import { AppDialog } from "./components/AppDialog";
@@ -525,20 +525,27 @@ function MainApp() {
     const epoch = readinessEpoch.current;
     try {
       const { models } = await getModels();
-      if (epoch === readinessEpoch.current) setManagedModels(current => reuseSnapshot(current, models));
-    } catch { /* The voice preparation notice still reports initialization failures. */ }
+      if (epoch !== readinessEpoch.current) return false;
+      setManagedModels(current => reuseSnapshot(current, models));
+      return models.some(model => model.status === "verifying" || model.status === "downloading");
+    } catch { return false; }
   }, []);
+  const inModelSettings = activeView === "settings";
   useEffect(() => {
     if (!desktopManaged || !servicesReady || showStartup) return;
-    const timer = window.setTimeout(() => { void refreshManagedModels(); }, 0);
-    return () => window.clearTimeout(timer);
-  }, [desktopManaged, servicesReady, showStartup, refreshManagedModels, startupAttempt]);
+    let cancelled = false;
+    const poll = async () => {
+      if (await refreshManagedModels() && !cancelled) timer = window.setTimeout(poll, 1500);
+    };
+    let timer = window.setTimeout(poll, 0);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [desktopManaged, servicesReady, showStartup, refreshManagedModels, startupAttempt, inModelSettings]);
 
   const modelNoticeShown = useRef(false);
   useEffect(() => {
-    const models = managedModels.length ? managedModels : readiness?.models;
-    if (!desktopManaged || !models?.length) return;
-    if (models.every(model => model.installed)) {
+    const status = voiceDownloadStatus(managedModels.length ? managedModels : readiness?.models);
+    if (!desktopManaged || status === "pending") return;
+    if (status === "installed") {
       notify.dismiss("models.readiness");
       modelNoticeShown.current = false;
     } else if (!modelNoticeShown.current && coreStatus === "ready" && !showStartup) {
@@ -563,7 +570,7 @@ function MainApp() {
   useEffect(() => {
     if (!desktopManaged || showStartup || !startupReady || startupNoticeAttempt.current === startupAttempt) return;
     startupNoticeAttempt.current = startupAttempt;
-    const missingModels = readiness?.models?.some(model => !model.installed);
+    const missingModels = voiceDownloadStatus(readiness?.models) === "missing";
     // Missing model downloads already have their own actionable notification.
     const issues = startupProgress.components.filter(component => component.state === "failed"
       && !((missingModels || readiness?.voice_preparation) && ["stt", "tts", "vad"].includes(component.id)));
