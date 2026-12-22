@@ -230,6 +230,8 @@ export function updateRuntimeSettings(payload: {
   voice_microphone_profile?: PublicSettings["voice_microphone_profile"];
   voice_input_device_id?: string;
   voice_output_device_id?: string;
+  voice_stt_device?: string;
+  voice_tts_device?: string;
   voice_tts_voice?: string;
   voice_tts_style?: string;
   voice_tts_expression_level?: string;

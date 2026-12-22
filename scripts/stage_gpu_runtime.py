@@ -34,7 +34,7 @@ from stage_native_runtime import PE  # noqa: E402
 NUGET_URL = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/1.23.0"
 ORT_DML_HASHES = {
     "onnxruntime.dll": "f5131591edac6b0a8090d0e329040a49319d7a689cb5b465235fbf7030fa8027",
-    "onnxruntime_providers_shared.dll": "3b27e1417d12b73a6a34d80414c083e359e092d7a685d09f",
+    "onnxruntime_providers_shared.dll": "3b27e1417d12b73a6a34d80414c083e359e092d2f0ce572d7e67be8cdbe9e825",
 }
 ALLOWED_SYSTEM_IMPORTS = {
     "kernel32.dll",
