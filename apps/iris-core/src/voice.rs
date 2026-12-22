@@ -488,6 +488,8 @@ impl VoiceInput {
         let mut replies = vec![];
         for message in self.feed(data).await? {
             self.valid()?;
+            let terms = crate::dictionaries::for_voice(&core.config.profile, true);
+            let message = crate::dictionaries::correct_stt(&message, &terms);
             replies.push(
                 core.chat(
                     Chat {
@@ -579,25 +581,7 @@ impl Core {
             return Ok(());
         }
         let epoch = self.models.epoch(Kind::Tts)?;
-        let path = std::env::var_os("VOICE_TTS_PRONUNCIATION_DICTIONARY_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| self.config.profile.join("tts-pronunciations.json"));
-        let pron = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default();
-        let mut lexicon = json!({"NeuroAsist":"Нейро Асист","OpenAI":"Оупен Эй Ай","GitHub":"Гитхаб","YouTube":"Ютуб","Discord":"Дискорд","как-то":"к+ак-то","всё-таки":"вс+ё-т+аки","кто-нибудь":"кт+о-ниб+удь","по-прежнему":"по-пр+ежнему"});
-        if let Some(entries) = pron.get("pronunciations").unwrap_or(&pron).as_object() {
-            for (key, value) in entries {
-                if !key.trim().is_empty() && value.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    lexicon
-                        .as_object_mut()
-                        .unwrap()
-                        .retain(|k, _| k.to_lowercase() != key.trim().to_lowercase());
-                    lexicon[key.trim()] = value.clone();
-                }
-            }
-        }
+        let lexicon = self.load_pronunciation_lexicon().await;
         let mut index = 0;
         let mut emit = |pcm: Vec<u8>| -> Result<()> {
             ensure!(!cancel.is_cancelled() && !epoch.is_cancelled());
@@ -639,26 +623,7 @@ impl Core {
     }
 
     pub(crate) async fn load_pronunciation_lexicon(&self) -> Value {
-        let path = std::env::var_os("VOICE_TTS_PRONUNCIATION_DICTIONARY_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| self.config.profile.join("tts-pronunciations.json"));
-        let pron = std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .unwrap_or_default();
-        let mut lexicon = json!({"NeuroAsist":"Нейро Асист","OpenAI":"Оупен Эй Ай","GitHub":"Гитхаб","YouTube":"Ютуб","Discord":"Дискорд","как-то":"к+ак-то","всё-таки":"вс+ё-т+аки","кто-нибудь":"кт+о-ниб+удь","по-прежнему":"по-пр+ежнему"});
-        if let Some(entries) = pron.get("pronunciations").unwrap_or(&pron).as_object() {
-            for (key, value) in entries {
-                if !key.trim().is_empty() && value.as_str().is_some_and(|s| !s.trim().is_empty()) {
-                    lexicon
-                        .as_object_mut()
-                        .unwrap()
-                        .retain(|k, _| k.to_lowercase() != key.trim().to_lowercase());
-                    lexicon[key.trim()] = value.clone();
-                }
-            }
-        }
-        lexicon
+        crate::dictionaries::for_voice(&self.config.profile, false)["pronunciations"].clone()
     }
 
     /// Synthesizes a single speakable clause and delivers it to both audio broadcast subscribers
@@ -908,6 +873,8 @@ impl Core {
                     match input.feed(&pcm_bytes).await {
                         Ok(texts) => {
                             for text in texts {
+                                let terms = crate::dictionaries::for_voice(&core.config.profile, true);
+                                let text = crate::dictionaries::correct_stt(&text, &terms);
                                 let stt_ms = stt_start.elapsed().as_millis() as u64;
                                 core.voice.set_phase(IrisBloomPhase::Processing, false);
                                 core.events.publish(
