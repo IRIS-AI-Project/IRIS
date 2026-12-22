@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +26,7 @@ pub enum QuickOutcome {
 
 enum Outbound {
     OpenMainUi,
+    ReaderClosed,
     QuickAction {
         request_id: String,
         action: String,
@@ -71,9 +72,10 @@ impl IpcClient {
         let conn_c = connected.clone();
         let state_c = latest_state.clone();
         let stop_c = stop.clone();
+        let tx_c = tx.clone();
         let _ = thread::Builder::new()
             .name("iris-tiny-ipc".into())
-            .spawn(move || run_loop(rx, conn_c, state_c, stop_c));
+            .spawn(move || run_loop(rx, tx_c, conn_c, state_c, stop_c));
 
         Self {
             connected,
@@ -148,6 +150,7 @@ impl IpcClient {
 
 fn run_loop(
     rx: Receiver<Outbound>,
+    tx_wake: Sender<Outbound>,
     connected: Arc<AtomicBool>,
     latest_state: Arc<Mutex<Option<IrisBloomState>>>,
     stop: Arc<AtomicBool>,
@@ -162,7 +165,7 @@ fn run_loop(
                 Outbound::QuickAction { reply, .. } | Outbound::QuickAsk { reply, .. } => {
                     let _ = reply.send(QuickOutcome::Unavailable);
                 }
-                Outbound::OpenMainUi => {}
+                Outbound::OpenMainUi | Outbound::ReaderClosed => {}
             }
         }
 
@@ -215,9 +218,10 @@ fn run_loop(
         let r_stop = reader_stop.clone();
         let r_state = latest_state.clone();
         let r_pending = pending.clone();
+        let r_wake = tx_wake.clone();
         let reader_thread = match thread::Builder::new()
             .name("iris-tiny-ipc-rx".into())
-            .spawn(move || read_loop(&mut reader, r_state, r_pending, r_stop))
+            .spawn(move || read_loop(&mut reader, r_state, r_pending, r_stop, r_wake))
         {
             Ok(thread) => thread,
             Err(_) => {
@@ -228,7 +232,8 @@ fn run_loop(
         };
 
         while !stop.load(Ordering::Acquire) && !reader_stop.load(Ordering::Acquire) {
-            match rx.recv_timeout(Duration::from_millis(120)) {
+            match rx.recv() {
+                Ok(Outbound::ReaderClosed) => break,
                 Ok(Outbound::OpenMainUi) => {
                     if write_frame(&mut pipe, &IpcRequest::OpenMainUi).is_err() {
                         break;
@@ -283,8 +288,7 @@ fn run_loop(
                         break;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(_) => break,
             }
         }
 
@@ -329,6 +333,7 @@ fn read_loop(
     latest_state: Arc<Mutex<Option<IrisBloomState>>>,
     pending: Arc<Mutex<HashMap<String, (bool, Sender<QuickOutcome>)>>>,
     stop: Arc<AtomicBool>,
+    wake: Sender<Outbound>,
 ) {
     while !stop.load(Ordering::Acquire) {
         let msg: IpcMessage = match read_frame(reader) {
@@ -396,4 +401,5 @@ fn read_loop(
         }
     }
     stop.store(true, Ordering::Release);
+    let _ = wake.send(Outbound::ReaderClosed);
 }

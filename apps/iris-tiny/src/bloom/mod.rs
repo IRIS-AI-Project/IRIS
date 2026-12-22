@@ -123,6 +123,7 @@ struct Scene {
     renderer: Renderer,
     last: Instant,
     test: Option<(TestPose, f32)>,
+    last_frame_sig: Option<[i32; 16]>,
 }
 enum TestPose {
     Curious,
@@ -139,6 +140,7 @@ impl Scene {
             renderer: Renderer::new(),
             last: Instant::now(),
             test: None,
+            last_frame_sig: None,
         })
     }
     fn elapsed(&mut self) -> f32 {
@@ -182,13 +184,39 @@ impl Scene {
         }
         self.life.update(dt, input);
         let size = self.bitmap.size[0];
+        let pt = center.point();
+        let on_ground = !input.airborne && input.grip.is_none();
+        let clearance = surface.map_or(f32::INFINITY, |y| (y as f32 - center.1.round()) / radius);
+        let q = |v: f32| (v * 2048.0).round() as i32;
+        let sig = [
+            pt.x,
+            pt.y,
+            q(radius),
+            i32::from(on_ground),
+            if clearance.is_finite() { q(clearance) } else { i32::MAX },
+            q(self.life.turn),
+            q(self.life.angle),
+            q(self.life.pitch),
+            q(self.life.height),
+            q(self.life.core_squash),
+            q(self.life.cradle),
+            q(self.life.sleep_cover),
+            q(self.life.eyes[0].aperture + self.life.eyes[1].aperture),
+            q(self.life.opening[0] + self.life.opening[2] + self.life.opening[5]),
+            q(self.life.fold[0] + self.life.fold[3] + self.life.fold[5]),
+            q(self.life.core_offset.0 + self.life.core_offset.1 + self.life.tint.0 + self.life.heart),
+        ];
+        if self.last_frame_sig == Some(sig) {
+            return;
+        }
+        self.last_frame_sig = Some(sig);
         self.renderer.draw(
             &self.life,
             size as usize,
             radius,
             self.bitmap.pixels(),
-            !input.airborne && input.grip.is_none(),
-            surface.map_or(f32::INFINITY, |y| (y as f32 - center.1.round()) / radius),
+            on_ground,
+            clearance,
         );
         let half = size as f32 * 0.5;
         self.bitmap

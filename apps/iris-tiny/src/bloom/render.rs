@@ -107,16 +107,33 @@ const PETALS: [Petal; 6] = [
         unfurl: V(-0.058, 0.246, 0.074),
     },
 ];
+const INV_REACH_SQ: [f32; 7] = [
+    1.0 / ((0.49 + 0.23) * (0.49 + 0.23)),
+    1.0 / ((0.51 + 0.23) * (0.51 + 0.23)),
+    1.0 / ((0.47 + 0.23) * (0.47 + 0.23)),
+    1.0 / ((0.357 + 0.23) * (0.357 + 0.23)),
+    1.0 / ((0.36 + 0.23) * (0.36 + 0.23)),
+    1.0 / ((0.33 + 0.23) * (0.33 + 0.23)),
+    1.0 / ((0.586 + 0.23) * (0.586 + 0.23)),
+];
+
+#[derive(Default, Copy, Clone)]
+struct PetalRow {
+    spine: V,
+    flex: f32,
+    u: f32,
+    width_scale: f32,
+    twist_scale: f32,
+}
+
 impl Petal {
-    fn point(&self, q: V, opening: f32, bend: f32, wrap: &WrapRow) -> V {
-        let t = (1. + q.1) * 0.5;
-        let u = 1. - t;
-        let [a, b, c, d] = self.rib;
-        let spine = a * (u * u * u) + b * (3. * t * u * u) + c * (3. * t * t * u) + d * (t * t * t);
-        let sweep = q.0 * self.width * (1. + self.taper * q.1);
-        let arc = self.cup * q.0 * q.0 + self.twist * q.0 * (1. - 0.5 * q.1);
-        let flex = u * u * (1. + 0.65 * t);
-        spine
+    #[inline(always)]
+    fn point_cached(&self, q: V, row: &PetalRow, opening: f32, bend: f32, wrap: &WrapRow) -> V {
+        let sweep = q.0 * self.width * row.width_scale;
+        let arc = self.cup * q.0 * q.0 + self.twist * q.0 * row.twist_scale;
+        let flex = row.flex;
+        let u = row.u;
+        row.spine
             + wrap.spine
             + V(
                 sweep,
@@ -224,10 +241,14 @@ impl Core {
 
 pub struct Renderer {
     sphere: Vec<V>,
+    petal_rows: [[PetalRow; L + 1]; 6],
     eye_caps: [f32; L + 1],
     mesh: Vec<Vertex>,
     depth: Vec<f32>,
     samples: Vec<u32>,
+    prev_size: usize,
+    prev_ss: usize,
+    prev_bounds: [usize; 4],
 }
 impl Renderer {
     pub fn new() -> Self {
@@ -239,13 +260,36 @@ impl Renderer {
                 sphere.push(V(x * r, y, z * r));
             }
         }
+        let petal_rows = std::array::from_fn(|part| {
+            let p = &PETALS[part];
+            let [a, b, c, d] = p.rib;
+            std::array::from_fn(|j| {
+                let q1 = sphere[j * U].1;
+                let t = (1. + q1) * 0.5;
+                let u = 1. - t;
+                PetalRow {
+                    spine: a * (u * u * u)
+                        + b * (3. * t * u * u)
+                        + c * (3. * t * t * u)
+                        + d * (t * t * t),
+                    flex: u * u * (1. + 0.65 * t),
+                    u,
+                    width_scale: 1. + p.taper * q1,
+                    twist_scale: 1. - 0.5 * q1,
+                }
+            })
+        });
         let eye_caps = std::array::from_fn(|j| (sphere[j * U].1 * 5.).tanh());
         Self {
             sphere,
+            petal_rows,
             eye_caps,
             mesh: vec![Vertex::default(); COUNT * 9],
             depth: vec![],
             samples: vec![],
+            prev_size: 0,
+            prev_ss: 0,
+            prev_bounds: [0, 0, 0, 0],
         }
     }
     // Orthographic camera looking along -Z. Recompute normals after skinning,
@@ -267,10 +311,35 @@ impl Renderer {
             2
         };
         let w = size * ss;
-        self.depth.resize(w * w, 0.);
-        self.depth.fill(f32::NEG_INFINITY);
-        self.samples.resize(w * w, 0);
-        self.samples.fill(0);
+        let resized = self.prev_size != size || self.prev_ss != ss || self.depth.len() != w * w;
+        if resized {
+            self.depth.resize(w * w, f32::NEG_INFINITY);
+            self.depth.fill(f32::NEG_INFINITY);
+            self.samples.resize(w * w, 0);
+            self.samples.fill(0);
+            pixels[..size * size].fill(0);
+            self.prev_size = size;
+            self.prev_ss = ss;
+            self.prev_bounds = [0, 0, 0, 0];
+        } else {
+            // Clear only the previous dirty region in output + supersampled buffers.
+            let [px0, py0, px1, py1] = self.prev_bounds;
+            if px0 < px1 && py0 < py1 {
+                let sy0 = py0 * ss;
+                let sy1 = py1 * ss;
+                let sx0 = px0 * ss;
+                let sx1 = px1 * ss;
+                for sy in sy0..sy1 {
+                    let row = sy * w;
+                    self.depth[row + sx0..row + sx1].fill(f32::NEG_INFINITY);
+                    self.samples[row + sx0..row + sx1].fill(0);
+                }
+                for y in py0..py1 {
+                    let row = y * size;
+                    pixels[row + px0..row + px1].fill(0);
+                }
+            }
+        }
         let turn = life.turn.sin_cos();
         let tilt = life.angle.sin_cos();
         let pitch = life.pitch.sin_cos();
@@ -308,8 +377,10 @@ impl Renderer {
         for (part, mesh) in self.mesh.chunks_exact_mut(COUNT).enumerate() {
             for (index, (v, &q)) in mesh.iter_mut().zip(&self.sphere).enumerate() {
                 let p = if part < 6 {
-                    let mut petal = PETALS[part].point(
+                    let row = &self.petal_rows[part][index / U];
+                    let mut petal = PETALS[part].point_cached(
                         q,
+                        row,
                         (life.opening[part] - 0.18).clamp(-0.59, 0.94),
                         life.bend[part],
                         &wraps[part][index / U],
@@ -442,10 +513,19 @@ impl Renderer {
                 *p = (self.mesh[k].p + self.mesh[k + U / 2].p) * 0.5;
             }
         }
+        let mut min_x = w as f32;
+        let mut min_y = w as f32;
+        let mut max_x = 0.0f32;
+        let mut max_y = 0.0f32;
         for part in [7, 8, 5, 4, 3, 6, 0, 1, 2] {
             let mesh = &mut self.mesh[part * COUNT..(part + 1) * COUNT];
 
             let tint = if part < 6 { life.tint } else { V::default() };
+            let matte_dark = if part < 7 {
+                MATTE[part].0 + tint
+            } else {
+                V::default()
+            };
             for j in 0..=L {
                 for k in 0..U {
                     let idx = j * U + k;
@@ -456,13 +536,28 @@ impl Renderer {
                     if normal.2 > -0.24 || part >= 7 {
                         mesh[idx].color = shade(normal, mesh[idx].p, part, &lobes) + tint;
                     } else {
-                        mesh[idx].color = MATTE[part].0 + tint;
+                        mesh[idx].color = matte_dark;
                     }
                 }
             }
+            let half_w = w as f32 * 0.5;
             for v in mesh.iter_mut() {
-                v.p.0 = w as f32 * 0.5 + scale * v.p.0;
-                v.p.1 = w as f32 * 0.5 + scale * (v.p.1 + anchor);
+                let sx = half_w + scale * v.p.0;
+                let sy = half_w + scale * (v.p.1 + anchor);
+                v.p.0 = sx;
+                v.p.1 = sy;
+                if sx < min_x {
+                    min_x = sx;
+                }
+                if sx > max_x {
+                    max_x = sx;
+                }
+                if sy < min_y {
+                    min_y = sy;
+                }
+                if sy > max_y {
+                    max_y = sy;
+                }
             }
             for j in 0..L {
                 for k in 0..U {
@@ -479,36 +574,74 @@ impl Renderer {
                 }
             }
         }
+        let inv_ss = 1.0 / ss as f32;
+        let x0 = ((min_x * inv_ss).floor() as isize - 1).clamp(0, size as isize) as usize;
+        let y0 = ((min_y * inv_ss).floor() as isize - 1).clamp(0, size as isize) as usize;
+        let x1 = ((max_x * inv_ss).ceil() as isize + 2).clamp(0, size as isize) as usize;
+        let y1 = ((max_y * inv_ss).ceil() as isize + 2).clamp(0, size as isize) as usize;
+        let bounds = if x0 < x1 && y0 < y1 {
+            [x0, y0, x1, y1]
+        } else {
+            [0, 0, 0, 0]
+        };
         // Resolve coverage in premultiplied BGRA, keeping interiors fully opaque.
-        match ss {
-            4 => resolve::<4>(&self.samples, pixels, size),
-            3 => resolve::<3>(&self.samples, pixels, size),
-            _ => resolve::<2>(&self.samples, pixels, size),
+        if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
+            match ss {
+                4 => resolve_rect::<4>(&self.samples, pixels, size, bounds),
+                3 => resolve_rect::<3>(&self.samples, pixels, size, bounds),
+                _ => resolve_rect::<2>(&self.samples, pixels, size, bounds),
+            }
         }
+        self.prev_bounds = bounds;
     }
 }
 
 // Specialize the small box filter so LLVM can unroll it and eliminate divides.
-fn resolve<const S: usize>(samples: &[u32], pixels: &mut [u32], size: usize) {
+fn resolve_rect<const S: usize>(
+    samples: &[u32],
+    pixels: &mut [u32],
+    size: usize,
+    [x0, y0, x1, y1]: [usize; 4],
+) {
     let count = (S * S) as u32;
+    let half = count / 2;
     let w = size * S;
-    for (row, block) in pixels
-        .chunks_exact_mut(size)
-        .zip(samples.chunks_exact(w * S))
-    {
-        for (x, out) in row.iter_mut().enumerate() {
+    for y in y0..y1 {
+        let out_row = &mut pixels[y * size + x0..y * size + x1];
+        let base_y = y * S * w;
+        for (i, out) in out_row.iter_mut().enumerate() {
+            let x = x0 + i;
             let (mut rb, mut ag) = (0u32, 0u32);
             for j in 0..S {
-                let base = x * S + j * w;
-                for &s in &block[base..base + S] {
+                let base = base_y + j * w + x * S;
+                for &s in &samples[base..base + S] {
                     rb += s & 0x00ff00ff;
                     ag += (s >> 8) & 0x00ff00ff;
                 }
             }
-            let avg = |v: u32| {
-                ((v & 65535) + count / 2) / count | ((((v >> 16) + count / 2) / count) << 16)
-            };
+            let avg = |v: u32| ((v & 65535) + half) / count | ((((v >> 16) + half) / count) << 16);
             *out = avg(rb) | (avg(ag) << 8);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_rect_clear_matches_full_clear_across_frames() {
+        let mut opt = Renderer::new();
+        let mut life = Life::new();
+        let size = 128usize;
+        let mut pixels_opt = vec![0u32; size * size];
+        for i in 0..4 {
+            life.update(0.05, super::super::life::Input { roll: i as f32 * 0.25, ..Default::default() });
+            opt.draw(&life, size, 32.0, &mut pixels_opt, true, f32::INFINITY);
+            let mut fresh = Renderer::new();
+            let mut pixels_ref = vec![0u32; size * size];
+            fresh.draw(&life, size, 32.0, &mut pixels_ref, true, f32::INFINITY);
+            assert_eq!(pixels_opt, pixels_ref, "frame {i} diverged from full clear");
         }
     }
 }
@@ -537,11 +670,11 @@ fn shade(n: V, p: V, part: usize, lobes: &[[V; 3]; 7]) -> V {
         if i == part {
             continue;
         }
-        let reach = [0.49, 0.51, 0.47, 0.357, 0.36, 0.33, 0.586][i];
+        let inv_r2 = INV_REACH_SQ[i];
         let mut shade = 0f32;
         for &c in centres {
             let d = c - p;
-            let near = (1. - d.dot(d) / ((reach + 0.23) * (reach + 0.23))).max(0.);
+            let near = (1. - d.dot(d) * inv_r2).max(0.);
             shade = shade.max(near * near * (0.51 + n.dot(d)).max(0.));
         }
         contact += shade;
