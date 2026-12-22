@@ -175,7 +175,7 @@ enum Submission {
 impl Core {
     pub fn open(config: Config, mut credentials: Credentials) -> anyhow::Result<Arc<Self>> {
         let models = crate::models::Models::new(&config.profile);
-        let store = Storage::open(&config, &credentials)?;
+        let store = Storage::open(&config, &credentials, models.clone())?;
         let key = credentials.deepseek_api_key.take();
         let key_configured = key.is_some();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())

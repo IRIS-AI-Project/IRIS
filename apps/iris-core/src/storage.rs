@@ -30,6 +30,7 @@ pub(crate) struct Storage {
 
 pub(crate) struct Profile {
     pub db: Connection,
+    pub e5: Option<crate::recall::E5>,
     pub root: PathBuf,
     pub settings: Settings,
     policy: EpisodePolicy,
@@ -71,8 +72,18 @@ pub(crate) struct Turn {
 }
 
 impl Storage {
-    pub fn open(config: &Config, credentials: &Credentials) -> anyhow::Result<Self> {
+    pub fn open(
+        config: &Config,
+        credentials: &Credentials,
+        models: std::sync::Arc<crate::models::Models>,
+    ) -> anyhow::Result<Self> {
         let mut profile = Profile::open(config, credentials)?;
+        if std::env::var("IRIS_EMBEDDING").as_deref() == Ok("e5") {
+            profile.e5 = Some(crate::recall::E5 {
+                runtime: tokio::runtime::Handle::current(),
+                models,
+            });
+        }
         let (sender, mut receiver) = mpsc::channel(64);
         let thread = thread::Builder::new()
             .name("iris-profile".into())
@@ -153,6 +164,7 @@ impl Profile {
         db.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
             .context("Could not take exclusive SQLite ownership of the profile")?;
         let mut profile = Self {
+            e5: None,
             db,
             settings,
             root: config.profile.clone(),
@@ -445,12 +457,26 @@ impl Profile {
                 evidence.push(json!({"fact":item["canonical_text"]}));
             }
             if self.settings.semantic() {
-                evidence.extend(crate::recall::related(
-                    &self.db,
-                    &turn.user.content,
-                    &crate::recall::Hash,
-                    cancel,
-                )?);
+                evidence.extend(
+                    crate::recall::related(
+                        &self.db,
+                        &turn.user.content,
+                        crate::recall::provider(&self.e5),
+                        cancel,
+                    )
+                    .or_else(|e| {
+                        if self.e5.is_some() {
+                            crate::recall::related(
+                                &self.db,
+                                &turn.user.content,
+                                &crate::recall::Hash,
+                                cancel,
+                            )
+                        } else {
+                            Err(e)
+                        }
+                    })?,
+                );
             }
             let mut summaries=self.db.prepare("SELECT substr(s.summary_text,1,1000) FROM episode_summaries s JOIN conversation_episodes e ON e.id=s.episode_id WHERE e.timeline_id='primary-timeline' AND s.superseded_at IS NULL AND e.status='closed' ORDER BY s.created_at DESC LIMIT 2")?;
             for summary in summaries.query_map([], |r| r.get::<_, String>(0))? {

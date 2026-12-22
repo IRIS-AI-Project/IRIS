@@ -205,9 +205,7 @@ async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Ht
         _ => return Err(HttpError::invalid("Invalid profile")),
     };
     core.models.game(profile).await;
-    Ok(Json(
-        json!({"profile":profile,"applied":profile,"transitioning":false}),
-    ))
+    Ok(Json(json!({"settled":true,"error":null})))
 }
 async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>) -> HttpResult {
     let settings = core.settings().await?;
@@ -534,7 +532,18 @@ async fn memories(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> H
 }
 async fn reindex(State(c): State<Arc<Core>>) -> HttpResult {
     Ok(Json(
-        c.store.call(|p| crate::recall::rebuild(&mut p.db)).await?,
+        c.store
+            .call(|p| {
+                crate::recall::rebuild(
+                    &mut p.db,
+                    if p.settings.semantic() {
+                        crate::recall::provider(&p.e5)
+                    } else {
+                        &crate::recall::Hash
+                    },
+                )
+            })
+            .await?,
     ))
 }
 async fn explain(State(c): State<Arc<Core>>, Query(q): Query<MemoryQuery>) -> HttpResult {

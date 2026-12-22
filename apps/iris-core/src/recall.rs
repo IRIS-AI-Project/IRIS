@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 
 pub trait EmbeddingProvider {
     fn model(&self) -> &str;
-    fn embed(&self, text: &str) -> Vec<f32>;
-    fn query(&self, text: &str) -> Vec<f32> {
+    fn embed(&self, text: &str) -> Result<Vec<f32>>;
+    fn query(&self, text: &str) -> Result<Vec<f32>> {
         self.embed(text)
     }
 }
@@ -14,7 +14,7 @@ impl EmbeddingProvider for Hash {
     fn model(&self) -> &str {
         "hash-multilingual-v1"
     }
-    fn embed(&self, text: &str) -> Vec<f32> {
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
         let mut v = vec![0f32; 256];
         let mut add = |feature: &str| {
             let digest = blake2b_simd::Params::new()
@@ -44,7 +44,49 @@ impl EmbeddingProvider for Hash {
                 *x /= norm
             }
         }
-        v
+        Ok(v)
+    }
+}
+
+pub struct E5 {
+    pub runtime: tokio::runtime::Handle,
+    pub models: std::sync::Arc<crate::models::Models>,
+}
+impl E5 {
+    fn encode(&self, op: &str, text: &str) -> Result<Vec<f32>> {
+        // Storage owns a separate blocking thread, never a Tokio executor thread.
+        let (_, bytes) = self
+            .runtime
+            .block_on(self.models.request(
+                crate::models::Kind::E5,
+                json!({"op":op,"text":text}),
+                &[],
+            ))
+            .map_err(|_| crate::core::Error::unavailable("E5 offline"))?;
+        if bytes.len() != 384 * 4 {
+            return Err(crate::core::Error::unavailable("Invalid E5 dimension"));
+        }
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
+            .collect())
+    }
+}
+impl EmbeddingProvider for E5 {
+    fn model(&self) -> &str {
+        "intfloat/multilingual-e5-small@614241f622f53c4eeff9890bdc4f31cfecc418b3"
+    }
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        self.encode("passage", text)
+    }
+    fn query(&self, text: &str) -> Result<Vec<f32>> {
+        self.encode("query", text)
+    }
+}
+pub fn provider(e5: &Option<E5>) -> &dyn EmbeddingProvider {
+    match e5 {
+        Some(m) if m.models.status(crate::models::Kind::E5)["status"] != "suspended" => m,
+        _ => &Hash,
     }
 }
 
@@ -79,7 +121,7 @@ fn sync(
             break;
         }
         let data: Vec<u8> = model
-            .embed(&row.get::<_, String>(1)?)
+            .embed(&row.get::<_, String>(1)?)?
             .iter()
             .flat_map(|x| x.to_le_bytes())
             .collect();
@@ -87,11 +129,11 @@ fn sync(
     }
     Ok(())
 }
-pub fn rebuild(db: &mut Connection) -> Result<Value> {
+pub fn rebuild(db: &mut Connection, model: &dyn EmbeddingProvider) -> Result<Value> {
     let tx = db.transaction()?;
     prepare(&tx)?;
     tx.execute_batch("DELETE FROM iris_recall;DELETE FROM memory_fts;INSERT INTO memory_fts(memory_id,text) SELECT id,coalesce(nullif(search_text,''),canonical_text) FROM memory_items WHERE status='active';")?;
-    sync(&tx, &Hash, &Default::default())?;
+    sync(&tx, model, &Default::default())?;
     let n: i64 = tx.query_row("SELECT count(*) FROM iris_recall", [], |r| r.get(0))?;
     tx.commit()?;
     Ok(json!({"indexed":n}))
@@ -116,7 +158,7 @@ pub fn ranked(
         return Ok(lexical.into_iter().take(8).map(|id| (id, 1.)).collect());
     }
     sync(db, model, cancel)?;
-    let vector = model.query(q);
+    let vector = model.query(q)?;
     let mut stmt=db.prepare(&format!("SELECT r.id,r.vector FROM iris_recall r JOIN memory_items m ON m.id=r.id WHERE {ELIGIBLE} AND r.model=?"))?;
     let mut rows = stmt.query([model.model()])?;
     while let Some(row) = rows.next()? {
@@ -152,7 +194,7 @@ pub fn related(
     model: &dyn EmbeddingProvider,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Value>> {
-    let query = model.query(q);
+    let query = model.query(q)?;
     let mut result = Vec::new();
     for (namespace, sql) in [
         (
@@ -177,7 +219,7 @@ pub fn related(
             let text = row?;
             let score = query
                 .iter()
-                .zip(model.embed(&text))
+                .zip(model.embed(&text)?)
                 .map(|(x, y)| x * y)
                 .sum::<f32>();
             if score >= 0.3 {

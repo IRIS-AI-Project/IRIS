@@ -108,7 +108,38 @@ def speech():
         w.close()
 
 
+def embeddings():
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+    folder = Path(os.environ["IRIS_E5_DIR"])
+    tokenizer = Tokenizer.from_file(str(folder/"tokenizer.json"))
+    tokenizer.enable_truncation(512)
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 4
+    session = ort.InferenceSession(str(folder/"model.onnx"), opts, providers=["CPUExecutionProvider"])
+    w = Worker("e5")
+    vectors = []
+    for op, text in [("query","Где мой велосипед?"),("passage","Я оставил велосипед у школы."),
+                     ("passage","Кошка спит на диване."),("passage","I enjoy music."),("passage","слово "*550)]:
+        ids = np.array([tokenizer.encode(op+": "+text).ids], dtype=np.int64)
+        values = dict(input_ids=ids, attention_mask=np.ones_like(ids), token_type_ids=np.zeros_like(ids))
+        old = session.run(None, {v.name:values[v.name] for v in session.get_inputs()})[0].mean(axis=1)[0]
+        old /= np.linalg.norm(old)
+        start = time.perf_counter()
+        new = np.frombuffer(w.call(op=op,text=text)[1],"<f4")
+        print(op,len(ids[0]),"ms",round((time.perf_counter()-start)*1000,1),"max error",np.max(abs(old-new)))
+        assert np.allclose(old,new,atol=1e-5)
+        vectors.append(new)
+    scores = np.stack(vectors[1:]) @ vectors[0]
+    print("ranking",scores)
+    assert scores.argmax() == 0
+    w.close()
+
+
 if __name__ == "__main__":
+    if "e5" in sys.argv:
+        embeddings()
+        sys.exit()
     verify()
     if "tts" not in sys.argv:
         speech()
