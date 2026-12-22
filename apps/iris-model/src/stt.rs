@@ -5,10 +5,12 @@ struct Rnnt {
     dec: Session,
     joint: Session,
     vocab: Vec<String>,
-    cuda: bool,
+    device: &'static str,
+    fallback_reason: Option<String>,
+    frame_buf: Vec<f32>,
 }
 impl Rnnt {
-    fn load(c: &Config, cuda: bool) -> Result<Self> {
+    fn load(c: &Config, mode: DeviceMode) -> Result<Self> {
         let dir = c
             .root
             .join("gigaam-v3-rnnt-onnx/322c3b29492673eb7d0b434bfa9dfb8653e34d02");
@@ -22,13 +24,18 @@ impl Rnnt {
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(vocab.len() == 34 && vocab[33] == "<blk>");
+        let (enc, enc_dev, enc_fb) =
+            c.open_with_device(dir.join("v3_rnnt_encoder.onnx"), mode)?;
+        // Decoder & joint run tiny per-token LSTM steps; CPU avoids per-token GPU launch overhead.
         Ok(Self {
             pre: c.open(c.asset("IRIS_GIGA_FRONTEND", "gigaam_v3.onnx"), false)?,
-            enc: c.open(dir.join("v3_rnnt_encoder.onnx"), cuda)?,
-            dec: c.open(dir.join("v3_rnnt_decoder.onnx"), cuda)?,
-            joint: c.open(dir.join("v3_rnnt_joint.onnx"), cuda)?,
+            enc,
+            dec: c.open(dir.join("v3_rnnt_decoder.onnx"), false)?,
+            joint: c.open(dir.join("v3_rnnt_joint.onnx"), false)?,
             vocab,
-            cuda,
+            device: enc_dev,
+            fallback_reason: enc_fb,
+            frame_buf: Vec::new(),
         })
     }
     fn infer(&mut self, a: &[i16]) -> Result<String> {
@@ -49,11 +56,12 @@ impl Rnnt {
         let mut token = 33i64;
         let mut cached = None;
         let mut text = String::new();
+        self.frame_buf.resize(width, 0.0);
         for t in 0..steps {
-            let frame = Tensor::from_array((
-                [1, width, 1],
-                (0..width).map(|i| x[i * stride + t]).collect::<Vec<_>>(),
-            ))?;
+            for i in 0..width {
+                self.frame_buf[i] = x[i * stride + t];
+            }
+            let frame = Tensor::from_array(([1, width, 1], self.frame_buf.clone()))?;
             for _ in 0..3 {
                 if cached.is_none() {
                     let d = self.dec.run(ort::inputs![
@@ -121,15 +129,8 @@ fn merge(words: &mut Vec<String>, text: &str) {
     words.extend(next[n..].iter().map(|s| s.to_string()))
 }
 pub fn start(c: &Config) -> Result<()> {
-    let cuda = matches!(
-        std::env::var("IRIS_STT_DEVICE")
-            .or_else(|_| std::env::var("VOICE_STT_DEVICE"))
-            .as_deref()
-            .unwrap_or("auto"),
-        "cuda" | "auto"
-    );
-    let mut m =
-        Rnnt::load(c, cuda).or_else(|e| if cuda { Rnnt::load(c, false) } else { Err(e) })?;
+    let mode = DeviceMode::from_env("IRIS_STT_DEVICE", "VOICE_STT_DEVICE", DeviceMode::Auto);
+    let mut m = Rnnt::load(c, mode)?;
     let mut cache: Vec<(Vec<i16>, String)> = vec![];
     serve(|r, data| {
         if r["op"] == "reset" {
@@ -151,8 +152,10 @@ pub fn start(c: &Config) -> Result<()> {
                 s.clone()
             } else {
                 match m.infer(part) {
-                    Err(_) if m.cuda => {
-                        m = Rnnt::load(c, false)?;
+                    Err(err) if m.device != "cpu" => {
+                        let reason = format!("{} runtime fallback: {err}", m.device);
+                        m = Rnnt::load(c, DeviceMode::Cpu)?;
+                        m.fallback_reason = Some(reason);
                         m.infer(part)?
                     }
                     v => v?,
@@ -165,7 +168,13 @@ pub fn start(c: &Config) -> Result<()> {
         }
         cache = next;
         Ok((
-            json!({"text":words.join(" "),"reused":reused,"cuda":m.cuda}),
+            json!({
+                "text": words.join(" "),
+                "reused": reused,
+                "cuda": m.device == "cuda",
+                "device": m.device,
+                "fallback_reason": m.fallback_reason,
+            }),
             vec![],
         ))
     })

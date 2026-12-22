@@ -233,6 +233,7 @@ pub(crate) struct Settings {
     document: Value,
     defaults: Map<String, Value>,
     semantic: bool,
+    revision: u64,
 }
 
 const PATCHABLE: &[&str] = &[
@@ -247,6 +248,8 @@ const PATCHABLE: &[&str] = &[
     "fast_startup_enabled",
     "voice_preparation_mode",
     "voice_tts_enabled",
+    "voice_stt_device",
+    "voice_tts_device",
     "voice_tts_voice",
     "voice_tts_style",
     "voice_tts_expression_level",
@@ -362,7 +365,12 @@ impl Settings {
             path,
             document,
             defaults,
+            revision: 1,
         })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn coding_enabled(&self) -> bool {
@@ -528,6 +536,7 @@ impl Settings {
             };
             write().map_err(|_| (ErrorKind::Unavailable, "Could not persist settings"))?;
             self.document = staged;
+            self.revision = self.revision.wrapping_add(1);
         }
         Ok(self.public())
     }
@@ -650,6 +659,10 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
             "Unsupported expression",
         ),
         "voice_language" => allowed(&["auto", "ru", "en"], "Unsupported voice language"),
+        "voice_stt_device" | "voice_tts_device" => allowed(
+            &["auto", "cpu", "directml", "cuda"],
+            "Unsupported compute device",
+        ),
         "voice_microphone_profile" => allowed(
             &["headset", "balanced", "speakers"],
             "Unsupported microphone profile",

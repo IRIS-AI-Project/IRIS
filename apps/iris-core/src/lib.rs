@@ -19,6 +19,7 @@ mod environment;
 mod event;
 mod extraction;
 mod files;
+pub mod hardware;
 pub mod http;
 pub mod ipc;
 mod jobs;

@@ -123,7 +123,8 @@ pub struct Core {
     pub usage: Arc<SyncMutex<crate::telemetry::UsageTracker>>,
     pub excluded_memories: SyncMutex<HashMap<String, std::collections::HashSet<String>>>,
     pub ui_state: SyncMutex<Value>,
-    settings_cache: SyncMutex<Option<Value>>,
+    settings_cache: SyncMutex<Option<(u64, Value)>>,
+    hardware: crate::hardware::HardwareInfo,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
@@ -199,6 +200,7 @@ impl Core {
         let memes = Arc::new(crate::memes::MemeLibrary::open(&config.profile));
         let opinions = Arc::new(crate::opinions::OpinionStore::open(&config.profile));
         let telemetry = Arc::new(crate::telemetry::LlmTelemetry::open(&config.profile));
+        let hardware = crate::hardware::HardwareInfo::detect(&models.root);
         let core = Arc::new(Self {
             environment: crate::environment::Environment::with_budget_path(
                 config.profile.join("data/search_budget.sqlite3"),
@@ -216,6 +218,7 @@ impl Core {
             excluded_memories: SyncMutex::new(HashMap::new()),
             ui_state: SyncMutex::new(json!({})),
             settings_cache: SyncMutex::new(None),
+            hardware,
             store,
             documents: Default::default(),
             provider,
@@ -368,6 +371,8 @@ impl Core {
         if output["live_ready"] == true {
             output["phase"] = json!("ready");
         }
+        output["hardware"] = self.hardware.to_json();
+        output["models_runtime"] = self.models.list();
         if include_models {
             output["models"] = self.models.catalog.list(&self.models.root);
         }
@@ -414,6 +419,10 @@ impl Core {
         }
         Ok(val.to_string())
     }
+    pub fn hardware_info(&self) -> &crate::hardware::HardwareInfo {
+        &self.hardware
+    }
+
     pub fn invalidate_settings_cache(&self) {
         if let Ok(mut cache) = self.settings_cache.lock() {
             *cache = None;
@@ -421,19 +430,36 @@ impl Core {
     }
 
     pub async fn settings(&self) -> Result<Value> {
+        let cached_rev = self
+            .settings_cache
+            .lock()
+            .ok()
+            .and_then(|c| c.as_ref().map(|(r, _)| *r));
+        let (rev, fresh) = self
+            .store
+            .call(move |profile| {
+                let r = profile.settings.revision();
+                if cached_rev == Some(r) {
+                    Ok((r, None))
+                } else {
+                    Ok((r, Some(profile.settings.public())))
+                }
+            })
+            .await?;
+        if let Some(value) = fresh {
+            if let Ok(mut cache) = self.settings_cache.lock() {
+                *cache = Some((rev, value.clone()));
+            }
+            return Ok(value);
+        }
         if let Ok(cache) = self.settings_cache.lock() {
-            if let Some(ref value) = *cache {
+            if let Some((_, ref value)) = *cache {
                 return Ok(value.clone());
             }
         }
-        let value = self
-            .store
+        self.store
             .call(|profile| Ok(profile.settings.public()))
-            .await?;
-        if let Ok(mut cache) = self.settings_cache.lock() {
-            *cache = Some(value.clone());
-        }
-        Ok(value)
+            .await
     }
 
     pub async fn patch_settings(&self, patch: Map<String, Value>) -> Result<Value> {
@@ -442,17 +468,18 @@ impl Core {
         }
         let stt_device_changed = patch.contains_key("voice_stt_device");
         let tts_device_changed = patch.contains_key("voice_tts_device");
-        let settings = self
+        let (rev, settings) = self
             .store
             .call(|profile| {
-                profile
+                let val = profile
                     .settings
                     .patch(patch)
-                    .map_err(|(kind, detail)| Error::new(kind, detail))
+                    .map_err(|(kind, detail)| Error::new(kind, detail))?;
+                Ok((profile.settings.revision(), val))
             })
             .await?;
         if let Ok(mut cache) = self.settings_cache.lock() {
-            *cache = Some(settings.clone());
+            *cache = Some((rev, settings.clone()));
         }
         self.events.publish("backend.status", "info", "Runtime settings updated", json!({
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],

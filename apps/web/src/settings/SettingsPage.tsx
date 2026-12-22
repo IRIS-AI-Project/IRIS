@@ -1234,6 +1234,38 @@ export function SettingsPage({
                 ))}
               </CustomSelect>
             </label>
+
+            <label>
+              Устройство вычислений STT (GigaAM)
+              <CustomSelect
+                value={settings.voice_stt_device ?? "auto"}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  saveRuntimeSetting({ voice_stt_device: nextValue });
+                }}
+              >
+                <option value="auto">Авто (GPU при наличии, иначе CPU)</option>
+                <option value="cpu">CPU</option>
+                <option value="directml">DirectML (GPU, опционально)</option>
+                <option value="cuda">CUDA (NVIDIA GPU, опционально)</option>
+              </CustomSelect>
+            </label>
+
+            <label>
+              Устройство вычислений TTS (TeraTTSv2)
+              <CustomSelect
+                value={settings.voice_tts_device ?? "cpu"}
+                onChange={(event) => {
+                  const nextValue = event.target.value;
+                  saveRuntimeSetting({ voice_tts_device: nextValue });
+                }}
+              >
+                <option value="cpu">CPU (по умолчанию)</option>
+                <option value="auto">Авто (GPU при наличии, иначе CPU)</option>
+                <option value="directml">DirectML (GPU, опционально)</option>
+                <option value="cuda">CUDA (NVIDIA GPU, опционально)</option>
+              </CustomSelect>
+            </label>
           </div>
 
           {/* VOICE-RECOGNITION: STT Terms Card */}

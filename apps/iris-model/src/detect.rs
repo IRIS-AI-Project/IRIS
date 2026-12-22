@@ -68,8 +68,10 @@ pub fn turn(c: &Config) -> Result<()> {
         .map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / 400.).cos()) as f32)
         .collect();
     let filters = filters();
+    let mut a = vec![0f32; 128000];
+    let mut features = vec![0f32; 800 * 80];
     serve(|_, data| {
-        let mut a = vec![0f32; 128000];
+        a.fill(0.);
         for (x, v) in a.iter_mut().rev().zip(pcm(data)?.iter().rev()) {
             *x = *v as f32 / 32768.;
         }
@@ -80,7 +82,7 @@ pub fn turn(c: &Config) -> Result<()> {
                 *x = ((*x as f64 - mean) / (var + 1e-7).sqrt()) as f32;
             }
         }
-        let mut features = vec![0f32; 800 * 80];
+        features.fill(0.);
         let mut peak = -10f32;
         for t in 0usize..800 {
             for i in 0..400 {
@@ -102,7 +104,7 @@ pub fn turn(c: &Config) -> Result<()> {
         for x in &mut features {
             *x = ((*x).max(peak - 8.) + 4.) / 4.;
         }
-        let out = model.run(ort::inputs![Tensor::from_array(([1, 80, 800], features))?])?;
+        let out = model.run(ort::inputs![Tensor::from_array(([1, 80, 800], features.clone()))?])?;
         let p = out[0].try_extract_tensor::<f32>()?.1[0];
         Ok((json!({"probability":p,"complete":p>0.5}), vec![]))
     })

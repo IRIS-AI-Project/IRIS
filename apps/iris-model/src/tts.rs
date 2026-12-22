@@ -2,20 +2,32 @@ use super::*;
 use ndarray::s;
 use unicode_normalization::UnicodeNormalization;
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 // NumPy default_rng(seed).standard_normal uses 256 equal-area strips.
-// Reconstruct the boundaries once per utterance instead of shipping tables.
+// Precompute the strip boundaries once per process.
+fn ziggurat_tables() -> &'static ([f64; 257], [f64; 256]) {
+    static TABLES: OnceLock<([f64; 257], [f64; 256])> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        const R: f64 = 3.654152885361009;
+        const AREA: f64 = 0.004928673233974655;
+        let mut x = [0f64; 257];
+        let mut f = [1f64; 256];
+        x[255] = R;
+        f[255] = (-0.5 * R * R).exp();
+        x[256] = AREA / f[255];
+        for i in (1..255).rev() {
+            f[i] = f[i + 1] + AREA / x[i + 1];
+            x[i] = (-2. * f[i].ln()).sqrt();
+        }
+        (x, f)
+    })
+}
+
 fn noise(seed: u64, n: usize) -> Vec<f32> {
     const R: f64 = 3.654152885361009;
-    const AREA: f64 = 0.004928673233974655;
-    let mut x = [0f64; 257];
-    let mut f = [1f64; 256];
-    x[255] = R;
-    f[255] = (-0.5 * R * R).exp();
-    x[256] = AREA / f[255];
-    for i in (1..255).rev() {
-        f[i] = f[i + 1] + AREA / x[i + 1];
-        x[i] = (-2. * f[i].ln()).sqrt();
-    }
+    let (x, f) = ziggurat_tables();
     let mut rng = pcg64_np::numpy_pcg64_from_seed(seed);
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
@@ -48,7 +60,7 @@ fn numpy_seed() {
         vec![-1.6038368, 0.064099915, 0.7408913, 0.1526192]
     );
 }
-fn style(path: PathBuf, shape: [usize; 3]) -> Result<Tensor<f32>> {
+fn load_style_vec(path: PathBuf, shape: [usize; 3]) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() >= 10 && bytes.starts_with(b"\x93NUMPY\x01\x00"));
     let start = 10 + u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
@@ -58,13 +70,10 @@ fn style(path: PathBuf, shape: [usize; 3]) -> Result<Tensor<f32>> {
             && header.contains("False")
             && header.contains(&format!("(1, {}, {})", shape[1], shape[2]))
     );
-    Ok(Tensor::from_array((
-        shape,
-        bytes[start..]
-            .chunks_exact(4)
-            .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
-            .collect::<Vec<_>>(),
-    ))?)
+    Ok(bytes[start..]
+        .chunks_exact(4)
+        .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
+        .collect())
 }
 fn scale(r: &Value) -> f64 {
     let style = match r["style"].as_str() {
@@ -86,24 +95,33 @@ pub fn start(c: &Config) -> Result<()> {
     let root = c
         .root
         .join("teratts-v2/f05ea799094571a3553904a555df3834fb0b963b");
-    let open = |name: &str| c.open(root.join("models").join(name), false);
-    let mut encoder = open("text_encoder.onnx")?;
-    let mut predictor = open("duration_predictor.onnx")?;
-    let mut sampler = open(
-        if std::env::var("IRIS_TTS_DIFFUSION")
-            .or_else(|_| std::env::var("VOICE_TERATTS_DIFFUSION_MODEL"))
-            .as_deref()
-            == Ok("teacher")
-        {
-            "sampler_teacher_8step.onnx"
-        } else {
-            "sampler_distilled_cfg3_8step.onnx"
-        },
-    )?;
-    let mut vocoder = open("vocoder.onnx")?;
+    let mode = DeviceMode::from_env("IRIS_TTS_DEVICE", "VOICE_TTS_DEVICE", DeviceMode::Cpu);
+    let open_cpu = |name: &str| c.open(root.join("models").join(name), false);
+    let mut encoder = open_cpu("text_encoder.onnx")?;
+    let mut predictor = open_cpu("duration_predictor.onnx")?;
+    let sampler_name = if std::env::var("IRIS_TTS_DIFFUSION")
+        .or_else(|_| std::env::var("VOICE_TERATTS_DIFFUSION_MODEL"))
+        .as_deref()
+        == Ok("teacher")
+    {
+        "sampler_teacher_8step.onnx"
+    } else {
+        "sampler_distilled_cfg3_8step.onnx"
+    };
+    let (mut sampler, mut active_device, mut fallback_reason) =
+        c.open_with_device(root.join("models").join(sampler_name), mode)?;
+    let (mut vocoder, voc_dev, voc_fb) =
+        c.open_with_device(root.join("models").join("vocoder.onnx"), mode)?;
+    if active_device == "cpu" && voc_dev != "cpu" {
+        active_device = voc_dev;
+    }
+    if fallback_reason.is_none() {
+        fallback_reason = voc_fb;
+    }
     let table: Vec<i64> =
         serde_json::from_slice(&std::fs::read(root.join("unicode_indexer.json"))?)?;
     ensure!(table.len() == 65536);
+    let mut style_cache: HashMap<String, (Vec<f32>, Vec<f32>)> = HashMap::new();
     serve(|r, _| {
         let voice = r["voice"].as_str().unwrap_or("ru_f1");
         ensure!(
@@ -112,9 +130,15 @@ pub fn start(c: &Config) -> Result<()> {
                     .bytes()
                     .all(|v| v.is_ascii_alphanumeric() || v == b'_')
         );
-        let dir = root.join("styles").join(voice);
-        let ttl = style(dir.join("style_ttl.npy"), [1, 50, 256])?;
-        let dp = style(dir.join("style_dp.npy"), [1, 8, 16])?;
+        if !style_cache.contains_key(voice) {
+            let dir = root.join("styles").join(voice);
+            let ttl_v = load_style_vec(dir.join("style_ttl.npy"), [1, 50, 256])?;
+            let dp_v = load_style_vec(dir.join("style_dp.npy"), [1, 8, 16])?;
+            style_cache.insert(voice.to_owned(), (ttl_v, dp_v));
+        }
+        let (ttl_vec, dp_vec) = &style_cache[voice];
+        let ttl = Tensor::from_array(([1, 50, 256], ttl_vec.clone()))?;
+        let dp = Tensor::from_array(([1, 8, 16], dp_vec.clone()))?;
         let text = r["model_text"].as_str().context("requires prepared text")?;
         let tokens = |duration: bool| -> Result<_> {
             let ids = text
@@ -191,6 +215,14 @@ pub fn start(c: &Config) -> Result<()> {
         if r["delivery"] == true {
             pcm = crate::delivery::apply(&pcm, r)?;
         }
-        Ok((json!({"sample_rate":44100,"duration_scale":scale(r)}), pcm))
+        Ok((
+            json!({
+                "sample_rate": 44100,
+                "duration_scale": scale(r),
+                "device": active_device,
+                "fallback_reason": fallback_reason,
+            }),
+            pcm,
+        ))
     })
 }

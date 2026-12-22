@@ -289,6 +289,7 @@ export type PublicSettings = {
   voice_stt_model: string;
   voice_tts_enabled: boolean;
   voice_tts_provider: string;
+  voice_stt_device?: string | null;
   voice_tts_model: string | null;
   voice_tts_device: string | null;
   avatar_enabled: boolean;

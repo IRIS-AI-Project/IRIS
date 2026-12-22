@@ -39,6 +39,7 @@
   },
   "voice_input_diagnostic_audio_enabled": false,
   "voice_stt_model": "v3_rnnt",
+  "voice_stt_device": "auto",
   "voice_tts_enabled": false,
   "voice_tts_provider": "teratts",
   "voice_tts_model": "TeraSpace/TeraTTSv2",

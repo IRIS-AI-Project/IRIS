@@ -439,7 +439,10 @@ async fn voice_devices() -> Json<Value> {
 }
 
 async fn voice_state(State(core): State<Arc<Core>>) -> Json<Value> {
-    Json(core.voice.state_json())
+    let mut state = core.voice.state_json();
+    state["hardware"] = core.hardware_info().to_json();
+    state["models_runtime"] = core.models.list();
+    Json(state)
 }
 
 async fn voice_start(
