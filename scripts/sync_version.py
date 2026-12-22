@@ -33,7 +33,12 @@ def sync_mirrors(version: str, *, write: bool = False) -> list[str]:
         f"{DESKTOP}/Cargo.toml": (r'^\[package\]\r?\nname = "neuroasist-desktop"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
         f"{DESKTOP}/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "neuroasist-desktop"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
         "apps/iris-core/Cargo.toml": (r'^\[package\]\r?\nname = "iris-core"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
-        "apps/iris-core/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-core"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-core/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-core"\r?\nversion = "(?P<value>[^"\r\n]+)"',r'^\[\[package\]\]\r?\nname = "iris-ipc"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-model/Cargo.toml": (r'^\[package\]\r?\nname="iris-model"\r?\nversion="(?P<value>[^"\r\n]+)"',),
+        "apps/iris-model/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-model"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-ipc/Cargo.toml": (r'^\[package\]\r?\nname = "iris-ipc"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-ipc/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-ipc"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
+        "apps/iris-tiny/Cargo.lock": (r'^\[\[package\]\]\r?\nname = "iris-ipc"\r?\nversion = "(?P<value>[^"\r\n]+)"',),
     })
 
     errors = []
