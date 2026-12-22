@@ -98,7 +98,7 @@ impl IncrementalSegmenter {
 /// and IPC state broadcasting for IrisTiny / Bloom.
 pub struct VoiceRuntime {
     pub shared: Arc<AudioShared>,
-    pub active: AtomicBool,
+    pub active: Arc<AtomicBool>,
     pub generation: AtomicU64,
     pub phase_tx: watch::Sender<IrisBloomState>,
     pub phase_rx: watch::Receiver<IrisBloomState>,
@@ -123,7 +123,7 @@ impl VoiceRuntime {
         let (phase_tx, phase_rx) = watch::channel(initial);
         Self {
             shared: AudioShared::new(),
-            active: AtomicBool::new(false),
+            active: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
             phase_tx,
             phase_rx,

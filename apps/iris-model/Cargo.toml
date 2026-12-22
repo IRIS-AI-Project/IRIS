@@ -18,3 +18,8 @@ unicode-normalization="0.1"
 flate2="1"
 regex="1"
 sha2="0.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

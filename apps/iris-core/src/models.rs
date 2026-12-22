@@ -6,14 +6,14 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::{Mutex as AsyncMutex, Semaphore},
+    sync::{Mutex as AsyncMutex, Notify, Semaphore},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -66,6 +66,10 @@ struct State {
     manual: bool,
     game: bool,
     cancel: CancellationToken,
+    last_used: Option<Instant>,
+    device: Option<String>,
+    fallback_reason: Option<String>,
+    load_ms: Option<u64>,
 }
 #[derive(Default)]
 struct Slot {
@@ -82,6 +86,9 @@ pub struct Models {
     transition: AsyncMutex<()>,
     seq: AtomicU64,
     exe: PathBuf,
+    wake_reaper: Notify,
+    stt_device: Mutex<String>,
+    tts_device: Mutex<String>,
 }
 impl Models {
     pub fn new(profile: &std::path::Path) -> Arc<Self> {
@@ -119,7 +126,108 @@ impl Models {
             input_lock: Arc::new(Semaphore::new(1)),
             slots: Default::default(),
             seq: AtomicU64::new(1),
+            wake_reaper: Notify::new(),
+            stt_device: Mutex::new(
+                std::env::var("IRIS_STT_DEVICE")
+                    .or_else(|_| std::env::var("VOICE_STT_DEVICE"))
+                    .unwrap_or_else(|_| "auto".into()),
+            ),
+            tts_device: Mutex::new(
+                std::env::var("IRIS_TTS_DEVICE")
+                    .or_else(|_| std::env::var("VOICE_TTS_DEVICE"))
+                    .unwrap_or_else(|_| "cpu".into()),
+            ),
         })
+    }
+
+    pub fn apply_device_settings(&self, settings: &Value) {
+        if let Some(d) = settings["voice_stt_device"].as_str() {
+            if let Ok(mut g) = self.stt_device.lock() {
+                *g = d.to_owned();
+            }
+        }
+        if let Some(d) = settings["voice_tts_device"].as_str() {
+            if let Ok(mut g) = self.tts_device.lock() {
+                *g = d.to_owned();
+            }
+        }
+    }
+
+    fn idle_ttl(k: Kind) -> Option<Duration> {
+        let env_secs = |key: &str, default: u64| -> Option<Duration> {
+            let secs = std::env::var(key)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(default);
+            (secs > 0).then(|| Duration::from_secs(secs))
+        };
+        match k {
+            Kind::E5 => env_secs("IRIS_E5_IDLE_SECONDS", 180),
+            Kind::Tts | Kind::Accent => env_secs("IRIS_TTS_IDLE_SECONDS", 300),
+            _ => None,
+        }
+    }
+
+    pub fn spawn_reaper(
+        models: Arc<Self>,
+        shutdown: CancellationToken,
+        voice_active: Arc<AtomicBool>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                let mut next_wait: Option<Duration> = None;
+                let now = Instant::now();
+                for k in [Kind::E5, Kind::Tts, Kind::Accent] {
+                    let Some(ttl) = Self::idle_ttl(k) else {
+                        continue;
+                    };
+                    if matches!(k, Kind::Tts | Kind::Accent)
+                        && voice_active.load(Ordering::Acquire)
+                    {
+                        continue;
+                    }
+                    let slot = &models.slots[k as usize];
+                    let (last_used, manual, game) = {
+                        let s = slot.state.lock().unwrap();
+                        (s.last_used, s.manual, s.game)
+                    };
+                    if manual || game {
+                        continue;
+                    }
+                    let Some(last) = last_used else {
+                        continue;
+                    };
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed >= ttl {
+                        if let Ok(mut guard) = slot.child.try_lock() {
+                            if let Some(mut c) = guard.take() {
+                                let _ = c.kill().await;
+                                let mut s = slot.state.lock().unwrap();
+                                s.last_used = None;
+                                s.device = None;
+                                s.fallback_reason = None;
+                            }
+                        } else {
+                            // Busy right now; recheck after a full TTL.
+                            next_wait = Some(next_wait.map_or(ttl, |w| w.min(ttl)));
+                        }
+                    } else {
+                        let rem = ttl - elapsed;
+                        next_wait = Some(next_wait.map_or(rem, |w| w.min(rem)));
+                    }
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = models.wake_reaper.notified() => {}
+                    _ = async {
+                        match next_wait {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {}
+                }
+            }
+        });
     }
     pub(crate) fn epoch(&self, k: Kind) -> Result<CancellationToken> {
         let state = self.slots[k as usize].state.lock().unwrap();
@@ -133,6 +241,8 @@ impl Models {
         let mut cmd = Command::new(&self.exe);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
+        let stt_dev = self.stt_device.lock().map(|g| g.clone()).unwrap_or_else(|_| "auto".into());
+        let tts_dev = self.tts_device.lock().map(|g| g.clone()).unwrap_or_else(|_| "cpu".into());
         use std::process::Stdio;
         let child = cmd
             .arg(k.name())
@@ -140,6 +250,10 @@ impl Models {
             .arg(n.to_string())
             .env("OMP_NUM_THREADS", n.to_string())
             .env("RAYON_NUM_THREADS", "1")
+            .env("IRIS_STT_DEVICE", &stt_dev)
+            .env("VOICE_STT_DEVICE", &stt_dev)
+            .env("IRIS_TTS_DEVICE", &tts_dev)
+            .env("VOICE_TTS_DEVICE", &tts_dev)
             .env_remove("DEEPSEEK_API_KEY")
             .env_remove("TAVILY_API_KEY")
             .stdin(Stdio::piped())
@@ -186,15 +300,21 @@ impl Models {
         let mut guard = tokio::select! {g=slot.child.lock()=>g,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
         let _permit = tokio::select! {p=self.budget.acquire_many(n as u32)=>p?,_=cancel.cancelled()=>anyhow::bail!("cancelled")};
         ensure!(!cancel.is_cancelled(), "cancelled");
+        let mut freshly_spawned = false;
+        let spawn_started = Instant::now();
         let mut child = match guard.take() {
             Some(mut c) if c.id().is_some() => {
                 if c.try_wait()?.is_none() {
                     c
                 } else {
+                    freshly_spawned = true;
                     self.spawn(k, n)?
                 }
             }
-            _ => self.spawn(k, n)?,
+            _ => {
+                freshly_spawned = true;
+                self.spawn(k, n)?
+            }
         };
         let exchange = async {
             let input = child.stdin.as_mut().unwrap();
@@ -223,7 +343,11 @@ impl Models {
             }
         };
         let timeout = if k == Kind::Turn && meta["op"] != "load" {
-            Duration::from_millis(500)
+            if freshly_spawned {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_millis(1500)
+            }
         } else {
             Duration::from_secs(60)
         };
@@ -235,6 +359,24 @@ impl Models {
         }
         *guard = Some(child);
         let (response, audio) = result?;
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.last_used = Some(Instant::now());
+            if freshly_spawned {
+                s.load_ms = Some(spawn_started.elapsed().as_millis() as u64);
+            }
+            if let Some(dev) = response["device"].as_str() {
+                s.device = Some(dev.to_owned());
+            } else if response["cuda"] == true {
+                s.device = Some("cuda".to_owned());
+            }
+            if response.get("fallback_reason").is_some() {
+                s.fallback_reason = response["fallback_reason"].as_str().map(str::to_owned);
+            }
+        }
+        if Self::idle_ttl(k).is_some() {
+            self.wake_reaper.notify_one();
+        }
         if let Some(err) = response["error"].as_str() {
             anyhow::bail!("{err}")
         }
@@ -252,6 +394,12 @@ impl Models {
             let _ = c.kill().await;
         }
         slot.state.lock().unwrap().cancel = CancellationToken::new();
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.last_used = None;
+            s.device = None;
+            s.fallback_reason = None;
+        }
     }
     pub fn restore(&self, k: Kind) {
         self.slots[k as usize].state.lock().unwrap().manual = false;
@@ -292,7 +440,15 @@ impl Models {
         } else {
             "busy"
         };
-        json!({"id":k.name(),"status":status,"game":s.game,"manual":s.manual})
+        json!({
+            "id": k.name(),
+            "status": status,
+            "game": s.game,
+            "manual": s.manual,
+            "device": s.device,
+            "fallback_reason": s.fallback_reason,
+            "load_ms": s.load_ms,
+        })
     }
     pub async fn warm(&self, k: Kind) -> Result<()> {
         if self.status(k)["status"] == "ready" {

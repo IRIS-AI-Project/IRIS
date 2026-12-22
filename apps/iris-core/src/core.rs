@@ -123,6 +123,7 @@ pub struct Core {
     pub usage: Arc<SyncMutex<crate::telemetry::UsageTracker>>,
     pub excluded_memories: SyncMutex<HashMap<String, std::collections::HashSet<String>>>,
     pub ui_state: SyncMutex<Value>,
+    settings_cache: SyncMutex<Option<Value>>,
     pub(crate) store: Storage,
     pub(crate) documents: SyncMutex<crate::documents::DocumentService>,
     provider: Provider,
@@ -214,6 +215,7 @@ impl Core {
             usage: Arc::new(SyncMutex::new(usage_tracker)),
             excluded_memories: SyncMutex::new(HashMap::new()),
             ui_state: SyncMutex::new(json!({})),
+            settings_cache: SyncMutex::new(None),
             store,
             documents: Default::default(),
             provider,
@@ -243,6 +245,11 @@ impl Core {
             tokio::spawn(crate::extraction::run(core.clone()));
         }
         tokio::spawn(crate::reminders::schedule(core.clone()));
+        crate::models::Models::spawn_reaper(
+            core.models.clone(),
+            core.shutdown.clone(),
+            core.voice.active.clone(),
+        );
         crate::coding::start(&core);
         crate::pipe_ipc::spawn(core.clone());
         Ok(core)
@@ -407,16 +414,34 @@ impl Core {
         }
         Ok(val.to_string())
     }
+    pub fn invalidate_settings_cache(&self) {
+        if let Ok(mut cache) = self.settings_cache.lock() {
+            *cache = None;
+        }
+    }
+
     pub async fn settings(&self) -> Result<Value> {
-        self.store
+        if let Ok(cache) = self.settings_cache.lock() {
+            if let Some(ref value) = *cache {
+                return Ok(value.clone());
+            }
+        }
+        let value = self
+            .store
             .call(|profile| Ok(profile.settings.public()))
-            .await
+            .await?;
+        if let Ok(mut cache) = self.settings_cache.lock() {
+            *cache = Some(value.clone());
+        }
+        Ok(value)
     }
 
     pub async fn patch_settings(&self, patch: Map<String, Value>) -> Result<Value> {
         if patch.keys().any(|k| k.starts_with("text_editor_")) {
             return Err(Error::invalid("Use the editor settings endpoint"));
         }
+        let stt_device_changed = patch.contains_key("voice_stt_device");
+        let tts_device_changed = patch.contains_key("voice_tts_device");
         let settings = self
             .store
             .call(|profile| {
@@ -426,6 +451,9 @@ impl Core {
                     .map_err(|(kind, detail)| Error::new(kind, detail))
             })
             .await?;
+        if let Ok(mut cache) = self.settings_cache.lock() {
+            *cache = Some(settings.clone());
+        }
         self.events.publish("backend.status", "info", "Runtime settings updated", json!({
             "model":settings["model"], "personality":settings["personality"], "interface_locale":settings["interface_locale"],
             "memory_mode":settings["memory_mode"],"memory_incognito":settings["memory_incognito"]
@@ -435,6 +463,13 @@ impl Core {
             .unwrap()
             .set_paused(settings["memory_incognito"] == true);
         self.voice.apply_settings(&settings);
+        self.models.apply_device_settings(&settings);
+        if stt_device_changed {
+            self.models.stop(crate::models::Kind::Stt, false).await;
+        }
+        if tts_device_changed {
+            self.models.stop(crate::models::Kind::Tts, false).await;
+        }
         self.extraction_wake.notify_one();
         self.reminder_wake.notify_one();
         Ok(settings)
