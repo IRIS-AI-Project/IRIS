@@ -106,16 +106,7 @@ fn run_maintenance(flag: &str, value: &str) -> Result<serde_json::Value> {
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .and_then(|v| v["directory"].as_str().map(std::path::PathBuf::from))
                 .unwrap_or_else(|| data_root.join("models"));
-            if value.is_empty()
-                || value.contains(['/', '\\', '.'])
-                || !value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                anyhow::bail!("Invalid model id");
-            }
-            let target = models_dir.join(value);
-            if target.exists() {
-                std::fs::remove_dir_all(&target)?;
-            }
+            iris_core::catalog::remove(&models_dir, value)?;
             Ok(serde_json::json!({"ok": true, "removed": value}))
         }
         _ => anyhow::bail!("Unsupported maintenance operation"),
