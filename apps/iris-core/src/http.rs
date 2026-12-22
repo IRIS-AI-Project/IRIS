@@ -120,6 +120,8 @@ pub fn router(core: Arc<Core>) -> Router {
         .route("/events", get(events))
         .route("/backups", get(list_backups).post(create_backup))
         .route("/models", get(models))
+        .route("/models/{id}/install", post(install_model))
+        .route("/models/{id}/cancel", post(cancel_model))
         .route("/voice/unload", post(unload_voice))
         .route("/voice/preparation/{action}", post(prepare_voice))
         .route("/internal/game-mode", axum::routing::put(game_mode))
@@ -208,8 +210,16 @@ async fn readiness(State(core): State<Arc<Core>>, Query(query): Query<Readiness>
     ))
 }
 
+async fn install_model(State(core): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    core.models.catalog.run(&core.models.root, &id, "install").map(Json).map_err(|_| HttpError::invalid("Unknown model"))
+}
+
+async fn cancel_model(State(core): State<Arc<Core>>, Path(id): Path<String>) -> HttpResult {
+    core.models.catalog.run(&core.models.root, &id, "cancel").map(Json).map_err(|_| HttpError::invalid("Unknown model"))
+}
+
 async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
-    Json(json!({"models":core.models.list(),"directory":core.models.root}))
+    Json(json!({"models":core.models.catalog.list(&core.models.root),"directory":core.models.root}))
 }
 
 async fn unload_voice(State(core): State<Arc<Core>>) -> HttpResult {

@@ -1,7 +1,8 @@
 pub mod audio;
 pub mod audio_dsp;
 pub mod avatar;
-mod backup;
+pub mod backup;
+pub mod catalog;
 mod coding;
 mod coding_history;
 mod coding_sandbox;

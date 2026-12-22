@@ -73,6 +73,7 @@ struct Slot {
     child: AsyncMutex<Option<Child>>,
 }
 pub struct Models {
+    pub catalog: crate::catalog::Catalog,
     pub root: PathBuf,
     slots: [Slot; 6],
     pub(crate) input_lock: Arc<Semaphore>,
@@ -109,6 +110,7 @@ impl Models {
                     })
             });
         Arc::new(Self {
+            catalog: Default::default(),
             root,
             exe,
             limit,

@@ -1,0 +1,42 @@
+[
+  {
+    "id": "smart-turn-v3.2",
+    "name": "Smart Turn 3.2",
+    "revision": "f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+    "relative_path": "smart-turn/3.2",
+    "delivery": "upstream_download",
+    "source_url": "https://huggingface.co/pipecat-ai/smart-turn-v3/tree/f766f81d3cfdf7737ac64aad813d91bbfd56bf93",
+    "terms_url": "https://huggingface.co/terms-of-service",
+    "files": [
+      {
+        "path": "smart-turn-v3.2-cpu.onnx",
+        "size_bytes": 8679182,
+        "sha256": "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f",
+        "url": "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-cpu.onnx"
+      }
+    ]
+  },
+  {
+    "id": "multilingual-e5-small",
+    "name": "Multilingual E5 Small",
+    "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    "relative_path": "multilingual-e5-small",
+    "delivery": "upstream_download",
+    "source_url": "https://huggingface.co/intfloat/multilingual-e5-small/tree/614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    "terms_url": "https://huggingface.co/terms-of-service",
+    "files": [
+      {
+        "path": "model.onnx",
+        "size_bytes": 470268510,
+        "sha256": "ca456c06b3a9505ddfd9131408916dd79290368331e7d76bb621f1cba6bc8665",
+        "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/model.onnx"
+      },
+      {
+        "path": "tokenizer.json",
+        "size_bytes": 17082730,
+        "sha256": "0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39",
+        "url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/onnx/tokenizer.json"
+      }
+    ]
+  }
+]

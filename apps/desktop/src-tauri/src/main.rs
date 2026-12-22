@@ -621,13 +621,13 @@ impl DesktopState {
     }
 
     fn start_bloom_host(&self, app: &AppHandle) -> Result<(), String> {
-        if let Ok(mut guard) = self.bloom_process.lock() {
-            if let Some(child) = guard.as_mut() {
-                if matches!(child.try_wait(), Ok(None)) {
-                    return Ok(());
-                }
-                *guard = None;
+        let mut guard = self.bloom_process.lock().map_err(|_| "Bloom lock poisoned")?;
+        if self.closing_requested.load(Ordering::SeqCst) { return Err("Iris is closing".into()); }
+        if let Some(child) = guard.as_mut() {
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(());
             }
+            *guard = None;
         }
         let Some(exe) = resolve_bloom_executable(&self.root, app) else {
             return Err("IrisTiny.exe not found for Bloom avatar mode".into());
@@ -641,9 +641,7 @@ impl DesktopState {
             .spawn()
             .map_err(|e| format!("Could not launch Bloom (IrisTiny): {e}"))?;
         assign_child_to_job(child.id());
-        if let Ok(mut guard) = self.bloom_process.lock() {
-            *guard = Some(child);
-        }
+        *guard = Some(child);
         Ok(())
     }
 
@@ -656,9 +654,14 @@ impl DesktopState {
                     use windows::Win32::Foundation::{LPARAM, WPARAM};
                     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP};
                     if let Ok(hwnd) = FindWindowW(w!("IrisTiny.Avatar"), None) {
-                        if !hwnd.0.is_null() {
+                        let mut owner = 0;
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut owner));
+                        if owner == child.id() {
                             let _ = PostMessageW(Some(hwnd), WM_APP + 51, WPARAM(0), LPARAM(0));
-                            std::thread::sleep(Duration::from_millis(120));
+                            for _ in 0..40 {
+                                if matches!(child.try_wait(), Ok(Some(_))) { return; }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
                         }
                     }
                 }
@@ -1034,8 +1037,10 @@ fn model_information_url(model_id: &str, kind: &str) -> Result<String, String> {
         "terms" => "terms_url",
         _ => return Err("Unsupported model information kind".into()),
     };
-    let catalog: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../backend/app/model_manager/catalog.json"))
+    let mut catalog: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../backend/app/model_manager/catalog.json"))
         .map_err(|error| error.to_string())?;
+    catalog.extend(serde_json::from_str::<Vec<serde_json::Value>>(include_str!("../../../iris-core/src/native-catalog.json"))
+        .map_err(|error| error.to_string())?);
     let url = catalog.iter().find(|item| item["id"].as_str() == Some(model_id))
         .and_then(|item| item[key].as_str())
         .ok_or("Unknown model information link")?;
