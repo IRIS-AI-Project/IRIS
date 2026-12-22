@@ -217,10 +217,16 @@ async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>
                     core.models.restore(k);
                 }
                 if core.models.wanted(k, &settings)
-                    && (action == "start" || action == settings["voice_preparation_mode"])
+                    && (action == "start"
+                        || action == settings["voice_preparation_mode"]
+                        || (action == "interface"
+                            && matches!(
+                                settings["voice_preparation_mode"].as_str(),
+                                Some("background" | "startup")
+                            )))
                 {
                     core.models
-                        .request(k, json!({"op":"load"}), &[])
+                        .warm(k)
                         .await
                         .map_err(|_| HttpError::unavailable("Voice model unavailable"))?;
                 }

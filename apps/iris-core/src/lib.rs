@@ -22,6 +22,7 @@ mod reminder_http;
 mod reminders;
 mod skills;
 mod storage;
+pub mod voice;
 
 use chrono::{SecondsFormat, Utc};
 use uuid::Uuid;

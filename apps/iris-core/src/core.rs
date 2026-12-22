@@ -127,6 +127,7 @@ pub struct Core {
     submissions: Arc<Semaphore>,
     active: Mutex<Option<ActiveTurn>>,
     live: broadcast::Sender<Value>,
+    pub(crate) audio: broadcast::Sender<crate::voice::Audio>,
     live_clients: Arc<SyncMutex<HashMap<String, usize>>>,
     pub(crate) events: Events,
     pub(crate) extraction_wake: tokio::sync::Notify,
@@ -203,6 +204,7 @@ impl Core {
             submissions: Arc::new(Semaphore::new(16)),
             active: Mutex::new(None),
             live: broadcast::channel(128).0,
+            audio: broadcast::channel(4).0,
             live_clients: Arc::new(SyncMutex::new(HashMap::new())),
             events: Events::new(),
             extraction_wake: Default::default(),
@@ -314,6 +316,15 @@ impl Core {
         }
         output["game_mode_voice_paused"] = self.models.status(Stt)["game"].clone();
         output["tts_paused"] = self.models.status(Tts)["game"].clone();
+        output["game_mode_profile"] = if self.models.status(E5)["game"] == true {
+            json!("all")
+        } else if output["game_mode_voice_paused"] == true {
+            json!("voice")
+        } else if output["tts_paused"] == true {
+            json!("tts")
+        } else {
+            Value::Null
+        };
         output["voice_preparation"] = self.models.preparation(&settings);
         if include_models {
             output["models"] = self.models.list();
@@ -799,7 +810,29 @@ impl Core {
                     json!({"reply":assistant.content,
                     "memory_updates":[],"usage":assistant.metadata["tokens"]}),
                 );
-                self.emit_live(turn, "voice.utterance.finished", json!({}));
+                if let (Some(session), Some(id)) =
+                    (&turn.user.session_id, &turn.assistant.utterance_id)
+                    && self
+                        .speak(session, id, &assistant.content, &cancel)
+                        .await
+                        .is_err()
+                    && !cancel.is_cancelled()
+                {
+                    self.emit_live(
+                        turn,
+                        "voice.error",
+                        json!({"code":"tts_unavailable","message":"Voice synthesis unavailable"}),
+                    );
+                }
+                self.emit_live(
+                    turn,
+                    if cancel.is_cancelled() {
+                        "voice.utterance.cancelled"
+                    } else {
+                        "voice.utterance.finished"
+                    },
+                    json!({}),
+                );
             }
             "completed" => {
                 self.events.publish("chat.completed","info","Chat request completed",json!({

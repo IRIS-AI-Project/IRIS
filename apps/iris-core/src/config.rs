@@ -220,6 +220,10 @@ const PATCHABLE: &[&str] = &[
     "reflection_min_significance",
     "fast_startup_enabled",
     "voice_preparation_mode",
+    "voice_tts_enabled",
+    "voice_tts_voice",
+    "voice_tts_style",
+    "voice_tts_expression_level",
     "voice_language",
     "voice_microphone_profile",
     "voice_playback_rate",
@@ -261,6 +265,15 @@ impl Settings {
         );
         let mut defaults: Map<String, Value> =
             serde_json::from_str(include_str!("settings-defaults.json"))?;
+        defaults.insert(
+            "voice_tts_enabled".into(),
+            json!(env_bool("VOICE_TTS_ENABLED", false)?),
+        );
+        if let Ok(voice) = std::env::var("VOICE_TERATTS_VOICE")
+            && validate("voice_tts_voice", &json!(voice)).is_ok()
+        {
+            defaults.insert("voice_tts_voice".into(), json!(voice));
+        }
         let environment = credentials.availability();
         defaults.extend(environment.as_object().unwrap().clone());
         defaults.extend(
@@ -490,6 +503,36 @@ fn validate(name: &str, value: &Value) -> Result<Value, (ErrorKind, &'static str
         "personality" => allowed(&["default"], "Unsupported personality"),
         "memory_mode" if candidate == "ask" => Ok(json!("balanced")),
         "memory_mode" => allowed(&["off", "balanced", "automatic"], "Unsupported memory mode"),
+        "voice_tts_voice" => allowed(
+            &[
+                "ru_f1",
+                "ru_f2",
+                "ru_m1",
+                "ru_m5",
+                "eng_f3",
+                "eng_f4_whisper",
+                "eng_f5",
+                "eng_m2_whisper",
+                "eng_m3",
+                "eng_m4",
+            ],
+            "Unsupported Tera voice",
+        ),
+        "voice_tts_style" => allowed(
+            &[
+                "auto",
+                "normal",
+                "calm",
+                "thoughtful",
+                "energetic",
+                "assertive",
+            ],
+            "Unsupported Tera style",
+        ),
+        "voice_tts_expression_level" => allowed(
+            &["minimal", "natural", "noticeable"],
+            "Unsupported expression",
+        ),
         "voice_language" => allowed(&["auto", "ru", "en"], "Unsupported voice language"),
         "voice_microphone_profile" => allowed(
             &["headset", "balanced", "speakers"],
