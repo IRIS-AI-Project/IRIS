@@ -289,12 +289,9 @@ impl VoiceRuntime {
             }
             #[cfg(windows)]
             if changed {
-                if let Some(h) = self.wasapi.lock().ok().and_then(|g| g.as_ref().map(|_| ())) {
-                    let _ = h;
-                    if let Ok(g) = self.wasapi.lock() {
-                        if let Some(ref handle) = *g {
-                            handle.reload_devices();
-                        }
+                if let Ok(g) = self.wasapi.lock() {
+                    if let Some(ref handle) = *g {
+                        handle.reload_capture();
                     }
                 }
             }
@@ -311,7 +308,7 @@ impl VoiceRuntime {
             if changed {
                 if let Ok(g) = self.wasapi.lock() {
                     if let Some(ref handle) = *g {
-                        handle.reload_devices();
+                        handle.reload_playback();
                     }
                 }
             }
@@ -1025,7 +1022,7 @@ impl Core {
                 opened["session_id"].as_str().unwrap_or("default").to_owned()
             }
         };
-        let mut input = self.models.input()?;
+        let mut input = self.models.input_replaceable().await?;
         let token = self.shutdown_token().child_token();
         if let Ok(mut slot) = self.voice.cancel.lock() {
             *slot = Some(token.clone());
@@ -1036,6 +1033,20 @@ impl Core {
         if let Ok(mut err) = self.voice.last_error.lock() {
             *err = None;
         }
+        self.voice.shared.set_muted(false);
+        self.voice.update_diagnostics(|d| {
+            d.mode = Some("native_wasapi".into());
+            d.source_sample_rate = 16_000;
+            d.canonical_sample_rate = 16_000;
+            d.channels = 1;
+            d.vad_provider = Some(if self.models.wanted(Kind::Vad, &settings) {
+                "silero".into()
+            } else {
+                "energy".into()
+            });
+            d.last_stage = Some("native_voice_started".into());
+            d.last_error = None;
+        });
         self.voice.active.store(true, Ordering::Release);
         self.voice.set_phase(IrisBloomPhase::Listening, false);
 
@@ -1101,6 +1112,10 @@ impl Core {
                 let mut pcm_bytes = Vec::with_capacity(4096);
                 let mut barge_in_frames = 0u32;
                 let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
+                let mut pending_frames = 0u64;
+                let mut pending_bytes = 0u64;
+                let mut pending_samples = 0u64;
+                let mut pending_non_silent = 0u64;
                 while !loop_token.is_cancelled() {
                     let mut samples = tokio::select! {
                         _ = loop_token.cancelled() => break,
@@ -1133,11 +1148,40 @@ impl Core {
                         &dsp_cfg.interruption_sensitivity,
                     );
 
+                    pending_frames += 1;
+                    pending_bytes += (samples.len() * 2) as u64;
+                    pending_samples += samples.len() as u64;
+                    if rms > 0.008 {
+                        pending_non_silent += 1;
+                    }
+                    if pending_frames >= 20 {
+                        let f = pending_frames;
+                        let b = pending_bytes;
+                        let s = pending_samples;
+                        let ns = pending_non_silent;
+                        pending_frames = 0;
+                        pending_bytes = 0;
+                        pending_samples = 0;
+                        pending_non_silent = 0;
+                        core.voice.update_diagnostics(|d| {
+                            d.input_frames += f;
+                            d.input_bytes += b;
+                            d.canonical_samples += s;
+                            d.non_silent_frames += ns;
+                            d.last_rms = rms;
+                        });
+                    }
+
                     // Instant natural barge-in when user speaks clearly over Iris TTS.
                     // Never blocks the audio loop: cancels in-flight turn and preserves this frame.
+                    let required_frames = match dsp_cfg.interruption_sensitivity.as_str() {
+                        "high" => 6,
+                        "low" => 16,
+                        _ => 10,
+                    };
                     if core.voice.shared.is_speaking() && is_user && rms > 0.045 {
                         barge_in_frames += 1;
-                        if barge_in_frames >= 2 {
+                        if barge_in_frames >= required_frames {
                             barge_in_frames = 0;
                             core.voice.shared.interrupt_playback(None);
                             if let Some(prev) = active_turn_task.take() {
@@ -1159,49 +1203,151 @@ impl Core {
                     for s in &samples {
                         pcm_bytes.extend_from_slice(&s.to_le_bytes());
                     }
-                    let stt_start = Instant::now();
-                    match input.feed(&pcm_bytes).await {
-                        Ok(texts) => {
-                            for text in texts {
-                                let terms = crate::dictionaries::for_voice(&core.config.profile, true);
-                                let text = crate::dictionaries::correct_stt(&text, &terms);
-                                let stt_ms = stt_start.elapsed().as_millis() as u64;
-                                core.voice.set_phase(IrisBloomPhase::Processing, false);
-                                core.events.publish(
-                                    "voice.transcript.final",
-                                    "info",
-                                    "Voice transcript finalized",
-                                    json!({"session_id": session_for_loop, "text": text, "stt_ms": stt_ms}),
-                                );
-                                // Spawn turn generation asynchronously so mic DSP & barge-in stay live.
-                                if let Some(prev) = active_turn_task.take() {
-                                    prev.abort();
+                    match input.feed_detailed(&pcm_bytes).await {
+                        Ok(events) => {
+                            for ev in events {
+                                match ev {
+                                    FeedEvent::SpeechStarted => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.speech_starts += 1;
+                                            d.last_stage = Some("speech_started".into());
+                                        });
+                                        core.voice.set_phase(IrisBloomPhase::Listening, false);
+                                        core.events.publish(
+                                            "voice.speech_started",
+                                            "info",
+                                            "User speech started",
+                                            json!({"session_id": session_for_loop}),
+                                        );
+                                    }
+                                    FeedEvent::VadFallback { reason } => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.vad_provider = Some("energy".into());
+                                            d.vad_fallback_reason = Some(reason.clone());
+                                            d.last_stage = Some("vad_fallback".into());
+                                        });
+                                        core.events.publish(
+                                            "voice.vad_fallback",
+                                            "warning",
+                                            "Silero VAD unavailable; energy fallback active",
+                                            json!({"session_id": session_for_loop, "active_provider": "energy", "reason": reason}),
+                                        );
+                                    }
+                                    FeedEvent::TurnCandidate => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.turn_candidates += 1;
+                                            d.last_stage = Some("turn_candidate".into());
+                                        });
+                                        core.events.publish(
+                                            "voice.turn_candidate",
+                                            "info",
+                                            "Turn candidate detected",
+                                            json!({"session_id": session_for_loop}),
+                                        );
+                                    }
+                                    FeedEvent::TurnPending => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.last_stage = Some("endpoint_pending".into());
+                                        });
+                                        core.events.publish(
+                                            "voice.turn_pending",
+                                            "info",
+                                            "Waiting for user to continue speaking",
+                                            json!({"session_id": session_for_loop}),
+                                        );
+                                    }
+                                    FeedEvent::TurnCompleted { forced, provider } => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.turn_completions += 1;
+                                            d.last_stage = Some("turn_completed".into());
+                                        });
+                                        core.events.publish(
+                                            "voice.turn_completed",
+                                            "info",
+                                            "Turn completed",
+                                            json!({"session_id": session_for_loop, "provider": provider, "fallback": forced}),
+                                        );
+                                    }
+                                    FeedEvent::Finalizing => {
+                                        core.voice.update_diagnostics(|d| {
+                                            d.last_stage = Some("finalizing".into());
+                                        });
+                                        core.events.publish(
+                                            "voice.finalizing",
+                                            "info",
+                                            "Finalizing transcript",
+                                            json!({"session_id": session_for_loop}),
+                                        );
+                                    }
+                                    FeedEvent::Transcript { raw, stt_ms, audio_ms } => {
+                                        let terms = crate::dictionaries::for_voice(&core.config.profile, true);
+                                        let text = crate::dictionaries::correct_stt(&raw, &terms);
+                                        if text.trim().is_empty() {
+                                            continue;
+                                        }
+                                        core.voice.update_diagnostics(|d| {
+                                            d.transcripts += 1;
+                                            d.last_stt_ms = Some(stt_ms);
+                                            d.last_stage = Some("transcript_final".into());
+                                        });
+                                        core.voice.set_phase(IrisBloomPhase::Processing, false);
+                                        core.events.publish(
+                                            "voice.transcript.final",
+                                            "info",
+                                            "Voice transcript finalized",
+                                            json!({"session_id": session_for_loop, "text": text, "stt_ms": stt_ms, "audio_ms": audio_ms}),
+                                        );
+                                        // Spawn turn generation asynchronously so mic DSP & barge-in stay live.
+                                        if let Some(prev) = active_turn_task.take() {
+                                            prev.abort();
+                                        }
+                                        let turn_core = core.clone();
+                                        let turn_session = session_for_loop.clone();
+                                        active_turn_task = Some(tokio::spawn(async move {
+                                            if let Err(err) = turn_core
+                                                .chat(
+                                                    Chat {
+                                                        session_id: turn_session.clone(),
+                                                        message: text,
+                                                        client_message_id: None,
+                                                    },
+                                                    true,
+                                                )
+                                                .await
+                                            {
+                                                let msg = err.detail.to_owned();
+                                                turn_core.voice.update_diagnostics(|d| {
+                                                    d.errors += 1;
+                                                    d.last_stage = Some("chat_error".into());
+                                                    d.last_error = Some(msg.clone());
+                                                });
+                                                turn_core.events.publish(
+                                                    "voice.error",
+                                                    "warning",
+                                                    "Voice turn failed",
+                                                    json!({"session_id": turn_session, "message": msg}),
+                                                );
+                                            }
+                                        }));
+                                    }
                                 }
-                                let turn_core = core.clone();
-                                let turn_session = session_for_loop.clone();
-                                active_turn_task = Some(tokio::spawn(async move {
-                                    let _ = turn_core
-                                        .chat(
-                                            Chat {
-                                                session_id: turn_session,
-                                                message: text,
-                                                client_message_id: None,
-                                            },
-                                            true,
-                                        )
-                                        .await;
-                                }));
                             }
                         }
                         Err(err) => {
+                            let msg = err.to_string();
+                            core.voice.update_diagnostics(|d| {
+                                d.errors += 1;
+                                d.last_stage = Some("native_feed_error".into());
+                                d.last_error = Some(msg.clone());
+                            });
                             if let Ok(mut e) = core.voice.last_error.lock() {
-                                *e = Some(err.to_string());
+                                *e = Some(msg.clone());
                             }
                             core.events.publish(
                                 "voice.error",
                                 "warning",
                                 "Voice input stopped",
-                                json!({"message": err.to_string()}),
+                                json!({"session_id": session_for_loop, "message": msg}),
                             );
                             break;
                         }

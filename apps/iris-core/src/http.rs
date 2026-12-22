@@ -278,6 +278,9 @@ async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
 }
 
 async fn unload_voice(State(core): State<Arc<Core>>) -> HttpResult {
+    if core.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+        core.stop_native_voice();
+    }
     let settings = core.settings().await?;
     Ok(Json(core.models.unload_voice(&settings).await))
 }
@@ -287,6 +290,11 @@ async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Ht
         Some(Value::String(s)) if matches!(s.as_str(), "voice" | "all" | "tts") => Some(s.as_str()),
         _ => return Err(HttpError::invalid("Invalid profile")),
     };
+    if matches!(profile, Some("voice" | "all"))
+        && core.voice.active.load(std::sync::atomic::Ordering::Acquire)
+    {
+        core.stop_native_voice();
+    }
     let settings = core.settings().await?;
     core.models.game(profile, &settings).await;
     if profile.is_none() {

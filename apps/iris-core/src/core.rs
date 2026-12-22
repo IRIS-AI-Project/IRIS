@@ -262,15 +262,15 @@ impl Core {
             voice.apply_settings(&public);
         }
         let key = credentials.deepseek_api_key.take();
-        let key_configured = key.is_some();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
             .map_err(anyhow::Error::msg)?;
         let provider = Provider::new(
             &config.provider_url,
             config.model.clone(),
-            key,
+            key.clone(),
             config.provider_limits,
         )?;
+        let key_configured = key.is_some() || provider.is_local();
         let memes = Arc::new(crate::memes::MemeLibrary::open(&config.profile));
         let opinions = Arc::new(crate::opinions::OpinionStore::open(&config.profile));
         let telemetry = Arc::new(crate::telemetry::LlmTelemetry::open(&config.profile));
@@ -541,7 +541,10 @@ impl Core {
                 }
             })
             .await?;
-        if let Some(value) = fresh {
+        if let Some(mut value) = fresh {
+            if self.provider.is_local() {
+                value["api_key_configured"] = json!(true);
+            }
             if let Ok(mut cache) = self.settings_cache.lock() {
                 *cache = Some((rev, value.clone()));
             }
@@ -552,9 +555,13 @@ impl Core {
                 return Ok(value.clone());
             }
         }
-        self.store
+        let mut value = self.store
             .call(|profile| Ok(profile.settings.public()))
-            .await
+            .await?;
+        if self.provider.is_local() {
+            value["api_key_configured"] = json!(true);
+        }
+        Ok(value)
     }
 
     pub async fn patch_settings(&self, patch: Map<String, Value>) -> Result<Value> {
@@ -567,7 +574,7 @@ impl Core {
             || tts_device_changed
             || patch.contains_key("voice_tts_enabled")
             || patch.contains_key("voice_preparation_mode");
-        let (rev, settings) = self
+        let (rev, mut settings) = self
             .store
             .call(|profile| {
                 let val = profile
@@ -577,6 +584,9 @@ impl Core {
                 Ok((profile.settings.revision(), val))
             })
             .await?;
+        if self.provider.is_local() {
+            settings["api_key_configured"] = json!(true);
+        }
         if let Ok(mut cache) = self.settings_cache.lock() {
             *cache = Some((rev, settings.clone()));
         }
@@ -622,6 +632,9 @@ impl Core {
     pub async fn session(&self, reset: Option<String>) -> Result<Value> {
         let mut active = self.active.lock().await;
         if reset.is_some() {
+            if self.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+                self.stop_native_voice();
+            }
             Self::end_active(&mut active).await?;
         }
         let resetting = reset.is_some();
@@ -861,6 +874,9 @@ impl Core {
     }
 
     pub(crate) async fn live_disconnected(&self, session: &str) {
+        if self.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut active = self.active.lock().await;
         if active.as_ref().is_some_and(|active| {
             active.turn.assistant.utterance_id.is_some() && active.matches(session, None)

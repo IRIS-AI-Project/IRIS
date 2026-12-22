@@ -1438,7 +1438,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                         .and_then(|v| v["active"].as_bool())
                         .unwrap_or(false);
                     let path = if active { "/voice/stop" } else { "/voice/start" };
-                    let _ = core_request(&rt, "POST", path);
+                    let _ = core_request_json(&rt, "POST", path);
                 });
             }
             "voice-mute" => {

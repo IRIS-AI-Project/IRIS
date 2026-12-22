@@ -108,6 +108,10 @@ impl Provider {
         })
     }
 
+    pub fn is_local(&self) -> bool {
+        self.local
+    }
+
     pub async fn structured(
         &self,
         messages: Vec<Value>,
@@ -661,5 +665,31 @@ mod tests {
         assert_eq!(filter.companion()["emotion"], "happy");
         assert_eq!(filter.companion()["gesture"], "nod");
         assert_eq!(filter.companion()["intensity"], 0.7);
+    }
+
+    #[test]
+    fn provider_reports_local_loopback_endpoint() {
+        let limits = crate::config::ProviderLimits {
+            batch_tokens: 1024,
+            stream_tokens: 1024,
+            timeout_seconds: 30,
+        };
+        let local = super::Provider::new(
+            "http://127.0.0.1:18080/v1",
+            "deepseek-chat".into(),
+            None,
+            limits,
+        )
+        .unwrap();
+        assert!(local.is_local());
+
+        let remote = super::Provider::new(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat".into(),
+            None,
+            limits,
+        )
+        .unwrap();
+        assert!(!remote.is_local());
     }
 }

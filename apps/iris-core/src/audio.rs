@@ -813,6 +813,14 @@ mod wasapi_impl {
     }
 
     impl WasapiHandle {
+        pub fn reload_capture(&self) {
+            self.capture_reload_event.signal();
+        }
+
+        pub fn reload_playback(&self) {
+            self.playback_reload_event.signal();
+        }
+
         pub fn reload_devices(&self) {
             self.capture_reload_event.signal();
             self.playback_reload_event.signal();
@@ -1250,6 +1258,7 @@ mod wasapi_impl {
                         pending_out.clear();
                         current_utterance = None;
                         current_epoch = epoch;
+                        silent_since = None;
                         shared.speaking.store(false, Ordering::Release);
                         shared
                             .speech_energy_bits
@@ -1340,19 +1349,20 @@ mod wasapi_impl {
                             .speech_energy_bits
                             .store(rms.to_bits(), Ordering::Release);
                     } else {
-                        if let Some(utt) = current_utterance.take() {
-                            shared.speaking.store(false, Ordering::Release);
-                            shared
-                                .speech_energy_bits
-                                .store(0.0f32.to_bits(), Ordering::Release);
-                            let _ = shared.events.send(AudioEvent::PlaybackFinished {
-                                utterance_id: utt,
-                            });
-                        }
                         let since = *silent_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(1500)
-                            && shared.playback_queue.lock().ok().is_some_and(|q| q.is_empty())
-                        {
+                        let queue_empty = shared.playback_queue.lock().ok().is_some_and(|q| q.is_empty());
+                        if queue_empty && since.elapsed() >= Duration::from_millis(220) {
+                            if let Some(utt) = current_utterance.take() {
+                                shared.speaking.store(false, Ordering::Release);
+                                shared
+                                    .speech_energy_bits
+                                    .store(0.0f32.to_bits(), Ordering::Release);
+                                let _ = shared.events.send(AudioEvent::PlaybackFinished {
+                                    utterance_id: utt,
+                                });
+                            }
+                        }
+                        if since.elapsed() >= Duration::from_millis(1500) && queue_empty {
                             let _ = unsafe { client.Stop() };
                             suspended = true;
                         }
