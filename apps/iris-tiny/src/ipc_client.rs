@@ -351,6 +351,9 @@ fn read_loop(
                 muted,
                 speech_energy,
                 generation,
+                speech_text,
+                speech_duration_ms,
+                speech_segment_id,
             } => {
                 if let Ok(mut g) = latest_state.lock() {
                     if !stop.load(Ordering::Acquire) {
@@ -361,6 +364,9 @@ fn read_loop(
                             muted,
                             speech_energy,
                             generation,
+                            speech_text,
+                            speech_duration_ms,
+                            speech_segment_id,
                         });
                     }
                 }

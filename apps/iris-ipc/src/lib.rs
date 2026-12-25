@@ -31,6 +31,12 @@ pub struct IrisBloomState {
     pub muted: bool,
     pub speech_energy: f32,
     pub generation: u64,
+    #[serde(default)]
+    pub speech_text: Option<String>,
+    #[serde(default)]
+    pub speech_duration_ms: u32,
+    #[serde(default)]
+    pub speech_segment_id: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +113,12 @@ pub enum IpcMessage {
         muted: bool,
         speech_energy: f32,
         generation: u64,
+        #[serde(default)]
+        speech_text: Option<String>,
+        #[serde(default)]
+        speech_duration_ms: u32,
+        #[serde(default)]
+        speech_segment_id: u64,
     },
     Error {
         code: String,
@@ -123,6 +135,9 @@ impl From<&IrisBloomState> for IpcMessage {
             muted: state.muted,
             speech_energy: state.speech_energy,
             generation: state.generation,
+            speech_text: state.speech_text.clone(),
+            speech_duration_ms: state.speech_duration_ms,
+            speech_segment_id: state.speech_segment_id,
         }
     }
 }
@@ -286,5 +301,51 @@ mod tests {
         assert!(validate_action_name("exec_shell").is_err());
         assert!(validate_request_id("abc-123:ok").is_ok());
         assert!(validate_request_id("bad id with spaces").is_err());
+    }
+
+    #[test]
+    fn state_event_speech_fields_roundtrip_and_default() {
+        let state = IrisBloomState {
+            phase: IrisBloomPhase::Speaking,
+            iris_speaking: true,
+            voice_active: true,
+            muted: false,
+            speech_energy: 0.42,
+            generation: 7,
+            speech_text: Some("Привет!".into()),
+            speech_duration_ms: 1400,
+            speech_segment_id: 3,
+        };
+        let encoded = encode_frame(&IpcMessage::from(&state)).unwrap();
+        let decoded: IpcMessage = read_frame(&mut Cursor::new(encoded)).unwrap();
+        match decoded {
+            IpcMessage::StateEvent {
+                speech_text,
+                speech_duration_ms,
+                speech_segment_id,
+                ..
+            } => {
+                assert_eq!(speech_text.as_deref(), Some("Привет!"));
+                assert_eq!(speech_duration_ms, 1400);
+                assert_eq!(speech_segment_id, 3);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+
+        let legacy = r#"{"type":"state_event","phase":"idle","iris_speaking":false,"voice_active":false,"muted":false,"speech_energy":0.0,"generation":1}"#;
+        let parsed: IpcMessage = serde_json::from_str(legacy).unwrap();
+        match parsed {
+            IpcMessage::StateEvent {
+                speech_text,
+                speech_duration_ms,
+                speech_segment_id,
+                ..
+            } => {
+                assert!(speech_text.is_none());
+                assert_eq!(speech_duration_ms, 0);
+                assert_eq!(speech_segment_id, 0);
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 }

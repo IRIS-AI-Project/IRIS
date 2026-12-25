@@ -842,6 +842,17 @@ impl Bloom {
     pub fn owns(&self, hwnd: HWND) -> bool {
         self.desktop.as_ref().is_some_and(|d| d.hwnd == hwnd)
     }
+    pub fn desktop_anchor(&self) -> Option<(POINT, f32, u32)> {
+        if self.menu_active {
+            return None;
+        }
+        let d = self.desktop.as_ref()?;
+        if unsafe { IsWindowVisible(d.hwnd) } == 0 {
+            return None;
+        }
+        let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(d.hwnd) }.max(96);
+        Some((d.center.point(), R, dpi))
+    }
     pub fn tick(
         &mut self,
         motion: bool,

@@ -17,6 +17,8 @@ mod quick;
 #[cfg(windows)]
 mod selection;
 #[cfg(windows)]
+mod speech_bubble;
+#[cfg(windows)]
 mod tools_window;
 #[cfg(windows)]
 mod widget;

@@ -171,6 +171,7 @@ struct App {
     panel: Panel,
     quick: Quick,
     target: HWND,
+    speech_bubble: crate::speech_bubble::SpeechBubble,
     clock: Option<widget::Widget>,
     calendar: Option<widget::Widget>,
     memory: Option<widget::Widget>,
@@ -215,6 +216,7 @@ impl App {
             },
             quick: Quick::default(),
             target: null_mut(),
+            speech_bubble: crate::speech_bubble::SpeechBubble::new(hwnd)?,
             tray,
             config,
             clock: None,
@@ -242,6 +244,7 @@ impl App {
     fn bloom_tick(&mut self) -> io::Result<()> {
         let start = Instant::now();
         if self.palette.visible {
+            self.speech_bubble.hide();
             if self.palette.frame(&mut self.bloom, self.motion) {
                 return self.frames.schedule(start, 12);
             }
@@ -258,7 +261,17 @@ impl App {
             self.config.settings.bloom_autonomy,
             iris_state.as_ref(),
         );
-        self.frames.schedule(start, delay)?;
+        let bubble_delay = self.speech_bubble.tick(
+            self.bloom.desktop_anchor(),
+            iris_state.as_ref(),
+            self.motion,
+        );
+        let effective_delay = match (delay, bubble_delay) {
+            (0, b) => b,
+            (a, 0) => a,
+            (a, b) => a.min(b),
+        };
+        self.frames.schedule(start, effective_delay)?;
         if let Some(position) = position {
             self.config.settings.avatar_position = Some(position);
             self.config.save()?;

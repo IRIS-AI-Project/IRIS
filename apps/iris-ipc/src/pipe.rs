@@ -366,6 +366,9 @@ mod tests {
                 muted: false,
                 speech_energy: 0.0,
                 generation: 1,
+                speech_text: None,
+                speech_duration_ms: 0,
+                speech_segment_id: 0,
             },
         )
         .unwrap();
