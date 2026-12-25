@@ -25,7 +25,9 @@ pub enum QuickOutcome {
 }
 
 enum Outbound {
+    Shutdown,
     OpenMainUi,
+    Control(IpcRequest),
     ReaderClosed,
     QuickAction {
         request_id: String,
@@ -59,6 +61,9 @@ impl Default for IpcClient {
 impl Drop for IpcClient {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // The worker retains a sender for reader notifications, so dropping
+        // the client's sender alone cannot wake its blocking recv.
+        let _ = self.outbound.send(Outbound::Shutdown);
     }
 }
 
@@ -96,6 +101,10 @@ impl IpcClient {
 
     pub fn request_open_main_ui(&self) {
         let _ = self.outbound.send(Outbound::OpenMainUi);
+    }
+
+    pub fn control(&self, request: IpcRequest) -> bool {
+        self.is_connected() && self.outbound.send(Outbound::Control(request)).is_ok()
     }
 
     pub fn next_request_id(&self) -> String {
@@ -162,10 +171,11 @@ fn run_loop(
         // Drain queued requests as Unavailable while offline.
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                Outbound::Shutdown => return,
                 Outbound::QuickAction { reply, .. } | Outbound::QuickAsk { reply, .. } => {
                     let _ = reply.send(QuickOutcome::Unavailable);
                 }
-                Outbound::OpenMainUi | Outbound::ReaderClosed => {}
+                Outbound::OpenMainUi | Outbound::Control(_) | Outbound::ReaderClosed => {}
             }
         }
 
@@ -233,9 +243,14 @@ fn run_loop(
 
         while !stop.load(Ordering::Acquire) && !reader_stop.load(Ordering::Acquire) {
             match rx.recv() {
-                Ok(Outbound::ReaderClosed) => break,
+                Ok(Outbound::ReaderClosed | Outbound::Shutdown) => break,
                 Ok(Outbound::OpenMainUi) => {
                     if write_frame(&mut pipe, &IpcRequest::OpenMainUi).is_err() {
+                        break;
+                    }
+                }
+                Ok(Outbound::Control(request)) => {
+                    if write_frame(&mut pipe, &request).is_err() {
                         break;
                     }
                 }

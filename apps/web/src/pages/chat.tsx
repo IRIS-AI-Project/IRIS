@@ -39,7 +39,7 @@ import { canSelectAudioOutput, setAudioElementOutput } from "../audio-devices";
 import { BrowserVadRecorder, PcmInputClient } from "../vad";
 import { useShortcutCommands, useShortcutBindings, formatBinding } from "../shortcuts";
 import { DocumentAttachment } from "../components/DocumentAttachment";
-import { isDesktopApp, type AvatarHostStatus } from "../desktop";
+import { isDesktopApp, takeUiDraft, type AvatarHostStatus } from "../desktop";
 import { AppDialog } from "../components/AppDialog";
 import { IrisPortalBackground } from "../components/IrisPortalBackground";
 import { IrisSubtitles } from "../components/IrisSubtitles";
@@ -142,6 +142,18 @@ export function ChatPage({
 }) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
+  const trayDraft = useRef<ReturnType<typeof takeUiDraft> | null>(null);
+  useEffect(() => {
+    if (!sessionId || !isDesktopApp()) return;
+    let active = true;
+    const pending = trayDraft.current ??= takeUiDraft();
+    void pending.then(saved => {
+      if (!active || saved?.sessionId !== sessionId || typeof saved.composerDraft !== "string") return;
+      const text = saved.composerDraft;
+      setDraft(current => current || text);
+    });
+    return () => { active = false; };
+  }, [sessionId]);
   const [documentBusy, setDocumentBusy] = useState(false);
   const [desktopDocumentBusy, setDesktopDocumentBusy] = useState(false);
   const [desktopSubtitleCue, setDesktopSubtitleCue] = useState("");
@@ -2472,6 +2484,7 @@ export function ChatPage({
                 <DocumentAttachment sessionId={sessionId} disabled={loading || voiceState === "thinking" || sessionStarting} onBusyChange={setDocumentBusy} />
                 <textarea
                   ref={composerTextareaRef}
+                  data-iris-composer={liveSttTranscript ? undefined : sessionId ?? undefined}
                   value={liveSttTranscript || draft}
                   onFocus={() => {
                     if (liveSttTranscript) clearLiveSttTranscript();

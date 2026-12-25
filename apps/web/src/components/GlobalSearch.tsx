@@ -7,6 +7,7 @@ import {
   IconInterfaceCalendarMark as Calendar,
   IconInterfacePageControllerSettings as Settings,
 } from "../CustomIcons";
+import { isDesktopApp } from "../desktop";
 import { requestJson } from "../api";
 import type { MemoryItem, MemoryCommitment, TimelineMessage } from "../types";
 import { AppDialog } from "./AppDialog";
@@ -46,6 +47,11 @@ export function GlobalSearch({ open, developerMode, onClose, onSelect }: {
     const text = query.trim();
     setActiveIndex(0); setUnavailable([]);
     const settings: Result[] = searchSettings(text, developerMode).slice(0, 8).map(item => ({ id: `setting.${item.section}.${item.focusId ?? "page"}`, group: "Настройки", title: item.title, excerpt: "Открыть раздел", destination: { kind: "setting", section: item.section, focusId: item.focusId } }));
+    if (isDesktopApp() && !window.__NEUROASIST_DESKTOP_CONFIG__?.safeMode &&
+        (!text || (text.length >= 2 && "программы приложения установить удалить запустить winget apps programs install uninstall launch".includes(text.toLowerCase())))) {
+      settings.unshift({ id: "desktop.programs", group: "Компьютер", title: "Программы",
+        excerpt: "Запуск, установка и удаление", destination: { kind: "programs" } });
+    }
     setResults(settings);
     if (!text) { setLoading(false); return; }
     setLoading(true);

@@ -385,6 +385,29 @@ impl Renderer {
                         life.bend[part],
                         &wraps[part][index / U],
                     );
+                    // Draw the free ends around the face as the bud closes.
+                    // The roots stay attached to the calyx.
+                    let curl = life.bud_amount * ((1. - q.1) * 0.5).powi(2);
+                    match part {
+                        3 => {
+                            petal.0 += 0.22 * curl;
+                            petal.1 -= 0.07 * curl;
+                            petal.2 += 0.06 * curl;
+                        }
+                        4 => {
+                            petal.0 -= 0.22 * curl;
+                            petal.1 -= 0.07 * curl;
+                            petal.2 += 0.06 * curl;
+                        }
+                        5 => {
+                            petal.1 -= 0.21 * curl;
+                            petal.2 += 0.09 * curl;
+                        }
+                        _ => {
+                            petal.0 += (core.center.0 - petal.0) * 0.12 * curl;
+                            petal.1 += 0.10 * curl;
+                        }
+                    }
                     if part == 5 {
                         // Wrap in depth without pulling the lip into a point.
                         let shoulder = q.0 * q.0;
@@ -630,13 +653,80 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Writes visual inspection images to artifacts/bloom-poses"]
+    fn export_pose_previews() {
+        use super::super::life::Input;
+        use std::{fs, path::Path};
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/bloom-poses");
+        fs::create_dir_all(&dir).unwrap();
+        let size = 280usize;
+        for name in ["idle", "sleep", "bud", "curious"] {
+            let mut life = Life::new();
+            let input = match name {
+                "sleep" => Input {
+                    rest: 1.,
+                    ..Default::default()
+                },
+                "curious" => Input {
+                    near: 0.9,
+                    motion: 0.34,
+                    gaze: V(0.82, -0.28, 0.),
+                    gesture: super::super::life::Gesture {
+                        thought: 0.45,
+                        stretch: 0.24,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                _ => Input::default(),
+            };
+            if name == "bud" {
+                life.curl_bud(12.);
+            }
+            for _ in 0..if name == "sleep" { 600 } else { 90 } {
+                life.update(1. / 60., input);
+            }
+            let mut pixels = vec![0u32; size * size];
+            Renderer::new().draw(&life, size, 90., &mut pixels, false, f32::INFINITY);
+            // A top-down 32-bit BMP with an opaque background for inspection.
+            let mut bmp = Vec::new();
+            let bytes = (size * size * 4) as u32;
+            bmp.extend_from_slice(b"BM");
+            bmp.extend_from_slice(&(54 + bytes).to_le_bytes());
+            bmp.extend_from_slice(&[0; 4]);
+            bmp.extend_from_slice(&54u32.to_le_bytes());
+            bmp.extend_from_slice(&40u32.to_le_bytes());
+            bmp.extend_from_slice(&(size as i32).to_le_bytes());
+            bmp.extend_from_slice(&(-(size as i32)).to_le_bytes());
+            bmp.extend_from_slice(&1u16.to_le_bytes());
+            bmp.extend_from_slice(&32u16.to_le_bytes());
+            bmp.extend_from_slice(&0u32.to_le_bytes());
+            bmp.extend_from_slice(&bytes.to_le_bytes());
+            bmp.extend_from_slice(&[0; 16]);
+            for pixel in pixels {
+                let alpha = pixel >> 24;
+                let color = if alpha == 0 { 0xff302838 } else { pixel };
+                bmp.extend_from_slice(&color.to_le_bytes());
+            }
+            fs::write(dir.join(format!("{name}.bmp")), bmp).unwrap();
+        }
+    }
+
+    #[test]
     fn dirty_rect_clear_matches_full_clear_across_frames() {
         let mut opt = Renderer::new();
         let mut life = Life::new();
         let size = 128usize;
         let mut pixels_opt = vec![0u32; size * size];
         for i in 0..4 {
-            life.update(0.05, super::super::life::Input { roll: i as f32 * 0.25, ..Default::default() });
+            life.update(
+                0.05,
+                super::super::life::Input {
+                    roll: i as f32 * 0.25,
+                    ..Default::default()
+                },
+            );
             opt.draw(&life, size, 32.0, &mut pixels_opt, true, f32::INFINITY);
             let mut fresh = Renderer::new();
             let mut pixels_ref = vec![0u32; size * size];

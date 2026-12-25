@@ -25,6 +25,7 @@ pub fn ensure_schema(db: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_delivery ON scheduled_reminders(delivered_at);
         CREATE INDEX IF NOT EXISTS idx_commitments_due ON memory_commitments(status, due_at);
+        CREATE INDEX IF NOT EXISTS idx_commitments_due_julian ON memory_commitments(status, julianday(due_at));
     ")?;
     Ok(())
 }
@@ -70,18 +71,21 @@ pub fn list(db: &Connection, due_only: bool) -> Result<Value> {
     list_at(db, due_only, &stamp(Utc::now()))
 }
 fn list_at(db: &Connection, due_only: bool, at: &str) -> Result<Value> {
-    ensure_schema(db)?;
-    let sql = format!(
-        "{SELECT} WHERE (?1=0 OR (c.status='open' AND r.delivered_at IS NULL AND julianday(c.due_at)<=julianday(?2))) ORDER BY julianday(c.due_at), c.created_at"
-    );
+    let sql = if due_only {
+        format!("{SELECT} WHERE c.status='open' AND r.delivered_at IS NULL AND julianday(c.due_at)<=julianday(?1) ORDER BY julianday(c.due_at), c.created_at")
+    } else {
+        format!("{SELECT} ORDER BY julianday(c.due_at), c.created_at")
+    };
     let mut stmt = db.prepare(&sql)?;
-    let items = stmt
-        .query_map(params![due_only, at], row_json)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows = if due_only {
+        stmt.query_map([at], row_json)?
+    } else {
+        stmt.query_map([], row_json)?
+    };
+    let items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(items))
 }
 pub fn get(db: &Connection, id: &str) -> Result<Value> {
-    ensure_schema(db)?;
     db.query_row(&format!("{SELECT} WHERE c.id=?1"), [id], row_json)
         .optional()?
         .ok_or_else(|| anyhow::anyhow!("Напоминание не найдено"))
@@ -93,7 +97,6 @@ pub fn create(
     timezone_label: &str,
     source_key: Option<&str>,
 ) -> Result<Value> {
-    ensure_schema(db)?;
     if let Some(key) = source_key {
         if let Some(id) = db
             .query_row(
@@ -168,7 +171,6 @@ fn refresh_fts(db: &Connection, id: &str) -> Result<()> {
 }
 
 pub fn update(db: &Connection, id: &str, patch: &Value) -> Result<Value> {
-    ensure_schema(db)?;
     let obj = patch.as_object().context("Ожидается объект напоминания.")?;
     for key in obj.keys() {
         if !matches!(
@@ -229,13 +231,11 @@ pub fn update(db: &Connection, id: &str, patch: &Value) -> Result<Value> {
 }
 
 pub fn acknowledge(db: &Connection, id: &str, token: &str) -> Result<bool> {
-    ensure_schema(db)?;
     let now = stamp(Utc::now());
     Ok(db.execute("UPDATE scheduled_reminders SET delivered_at=?3 WHERE commitment_id=?1 AND revision=?2 AND delivered_at IS NULL AND EXISTS (SELECT 1 FROM memory_commitments c WHERE c.id=scheduled_reminders.commitment_id AND c.status='open' AND julianday(c.due_at)<=julianday(?3))", params![id,token,now])? == 1)
 }
 
 fn next_due(db: &Connection, at: &str) -> Result<Option<DateTime<Utc>>> {
-    ensure_schema(db)?;
     let due: Option<String> = db.query_row("SELECT c.due_at FROM memory_commitments c JOIN scheduled_reminders r ON r.commitment_id=c.id WHERE c.status='open' AND r.delivered_at IS NULL AND julianday(c.due_at)>julianday(?1) ORDER BY julianday(c.due_at) LIMIT 1", [at], |r| r.get(0)).optional()?;
     due.map(|s| parse_due(&s)).transpose()
 }
@@ -244,8 +244,26 @@ fn next_due(db: &Connection, at: &str) -> Result<Option<DateTime<Utc>>> {
 mod tests {
     use super::*;
     #[test]
+    fn legacy_profile_schema_and_due_query_are_idempotent() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        ensure_schema(&db)?;
+        ensure_schema(&db)?;
+        let due = Utc::now() + Duration::hours(1);
+        create(&db, "Проверка", &stamp(due), "UTC", None)?;
+        assert_eq!(list_at(&db, true, &stamp(due - Duration::minutes(1)))?.as_array().unwrap().len(), 0);
+        assert_eq!(list_at(&db, true, &stamp(due + Duration::minutes(1)))?.as_array().unwrap().len(), 1);
+        let index: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_commitments_due_julian'",
+            [], |r| r.get(0),
+        )?;
+        assert_eq!(index, 1);
+        Ok(())
+    }
+
+    #[test]
     fn lifecycle_and_idempotency() -> Result<()> {
         let db = Connection::open_in_memory()?;
+        ensure_schema(&db)?;
         let due = stamp(Utc::now() + Duration::hours(1));
         let item = create(&db, "Позвонить", &due, "UTC", Some("turn:1"))?;
         let id = item["id"].as_str().unwrap();
@@ -279,7 +297,6 @@ mod tests {
 /// Reschedule the most recent reminder requested in the same conversation session.
 /// A repeated turn reuses its recorded result.
 pub fn reschedule(db: &Connection, source_id: &str, due: DateTime<Utc>) -> Result<Option<Value>> {
-    ensure_schema(db)?;
     let key = format!("turn:{source_id}");
     if let Some(id) = db
         .query_row(

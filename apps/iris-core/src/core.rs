@@ -396,7 +396,7 @@ impl Core {
         if let Ok(initial) = crate::config::Settings::load(&config, &credentials) {
             let public = initial.public();
             models.apply_device_settings(&public);
-            voice.apply_settings(&public);
+            voice.apply_settings(&public, true);
         }
         let key = credentials.deepseek_api_key.take();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
@@ -706,11 +706,8 @@ impl Core {
         if patch.keys().any(|k| k.starts_with("text_editor_")) {
             return Err(Error::invalid("Use the editor settings endpoint"));
         }
-        let stt_device_changed = patch.contains_key("voice_stt_device");
-        let tts_device_changed = patch.contains_key("voice_tts_device");
-        let prep_relevant = stt_device_changed
-            || tts_device_changed
-            || patch.contains_key("voice_tts_enabled")
+        let mute_changed = patch.contains_key("voice_muted");
+        let prep_relevant = patch.contains_key("voice_tts_enabled")
             || patch.contains_key("voice_preparation_mode");
         let (rev, mut settings) = self
             .store
@@ -736,15 +733,15 @@ impl Core {
             .lock()
             .unwrap()
             .set_paused(settings["memory_incognito"] == true);
-        self.voice.apply_settings(&settings);
-        self.models.apply_device_settings(&settings);
+        self.voice.apply_settings(&settings, mute_changed);
+        let (stt_device_changed, tts_device_changed) = self.models.apply_device_settings(&settings);
         if stt_device_changed {
             self.models.stop(crate::models::Kind::Stt, false).await;
         }
         if tts_device_changed {
             self.models.stop(crate::models::Kind::Tts, false).await;
         }
-        if prep_relevant {
+        if prep_relevant || stt_device_changed || tts_device_changed {
             self.models.on_settings_changed(&settings);
         }
         self.extraction_wake.notify_one();
@@ -815,7 +812,18 @@ impl Core {
     }
 
     pub async fn create_backup(&self) -> Result<Value> {
-        self.store.call(backup::create).await
+        // Compression can be expensive. Serialize backups while allowing
+        // ordinary profile requests to continue during compression.
+        static BACKUP_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = BACKUP_SLOT.acquire().await
+            .map_err(|_| Error::unavailable("Backup worker unavailable"))?;
+        let prepared = self.store.call(backup::prepare).await?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            backup::finish(prepared)
+        })
+            .await
+            .map_err(|_| Error::unavailable("Backup worker failed"))?
     }
 
     pub(crate) async fn maintain(&self, action: crate::maintenance::Action) -> Result<Value> {

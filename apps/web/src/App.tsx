@@ -7,7 +7,7 @@ import { IconInterfaceHome2, IconMailChatBubbleTextSquare, IconInterfaceTimeStop
 import { lazy, memo, startTransition, Suspense, use, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentType } from "react";
 import { FigmaSettingsIcon } from "./FigmaIcons";
 import { getAvatarStatus, getAvatarOverlay, getEvents, getConversationSession, getModels, getSettings, getStatus, getReadiness, isDesktopManaged, resetConversationSession, WS_EVENTS_URL, type ConversationBoundaryReason } from "./api";
-import { getSkills, type BuiltinPluginStatus } from "./skills/api";
+import { EDITOR_SETTING_EVENT, getSkills, syncEditor, type BuiltinPluginStatus } from "./skills/api";
 import type { BackendEvent, AvatarStatusResponse, AvatarOverlaySettings, ManagedModel, PublicSettings, ReadinessResponse, StatusResponse, TimelineJournalItem, InterfaceLocale } from "./types";
 import { LoadingRing } from "./components/LoadingRing";
 import { WorkspaceView } from "./components/WorkspaceView";
@@ -34,6 +34,7 @@ import { animateButtonPress, animateTabSwitch, useInterfaceMotion, useDrawerMoti
 
 const AvatarDevStudioStandalonePage = lazy(() => import("./components/AvatarDevPanel").then(module => ({ default: module.AvatarDevStudioStandalonePage })));
 const Avatar2DPreviewPage = lazy(() => import("./components/Avatar2DPreview").then(module => ({ default: module.Avatar2DPreview })));
+const ProgramsDialog = lazy(() => import("./components/ProgramsDialog").then(module => ({ default: module.ProgramsDialog })));
 const DesktopAvatarPage = lazy(() => import("./components/DesktopAvatar").then(module => ({ default: module.DesktopAvatar })));
 const TextEditorPage = lazy(() => import("./skills/TextEditorWindow").then(module => ({ default: module.TextEditorWindow })));
 
@@ -245,6 +246,7 @@ function MainApp() {
   useEffect(() => {
     if (!showStartup) return preloadWorkspace();
   }, [showStartup]);
+  const [programsDialog, setProgramsDialog] = useState<"open" | "closed">();
   const [searchDialog, setSearchDialog] = useState<"open" | "closed">();
   const [changelogDialog, setChangelogDialog] = useState<"open" | "closed">();
   const handleOpenSearch = useCallback(() => setSearchDialog("open"), []);
@@ -253,6 +255,25 @@ function MainApp() {
     setChangelogDialog("open");
   }, []);
   const globalSearchOpen = searchDialog === "open";
+  useEffect(() => {
+    if (!isDesktopApp() || showStartup) return;
+    let active = true;
+    const subscription = Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core")])
+      .then(async ([{ listen }, { invoke }]) => {
+        const take = async () => {
+          if (!active) return;
+          const requested = await invoke<boolean>("take_programs_request").catch(() => false);
+          if (requested && active) {
+            setSearchDialog("closed");
+            setProgramsDialog("open");
+          }
+        };
+        const stop = await listen("iris-open-programs", take);
+        await take();
+        return stop;
+      });
+    return () => { active = false; void subscription.then(stop => stop()); };
+  }, [showStartup]);
   const changelogOpen = changelogDialog === "open";
   const [historyFocus, setHistoryFocus] = useState<SearchFocus>();
   const [historyEpisodeRequest, setHistoryEpisodeRequest] = useState<{ episode: TimelineJournalItem; requestId: string }>();
@@ -341,13 +362,12 @@ function MainApp() {
   }, []);
 
   const handleHideToTray = useCallback(() => {
-    if (settingsDraftRef.current) { setConfirmDiscardSettings(true); return; }
     if (isDesktopApp()) {
       void getCurrentWindow().close();
       return;
     }
-    setIsClosing(true);
-  }, []);
+    handleAppClose();
+  }, [handleAppClose]);
 
   useEffect(() => {
     if (isClosing) void startGracefulShutdown();
@@ -364,15 +384,14 @@ function MainApp() {
   }, [handleAppClose]);
 
   useEffect(() => {
-    let stop: (() => void) | undefined;
-    void listenForPrepareHide(async () => {
-      const activeEl = document.querySelector<HTMLTextAreaElement>("textarea");
-      const draft = activeEl ? { composerDraft: activeEl.value, page: window.location.hash || "" } : null;
-      await confirmMainHide(draft);
-    }).then((unlisten) => {
-      stop = unlisten;
+    const stop = listenForPrepareHide(id => {
+      // Ignore settings fields and partial live transcripts. Only the chat
+      // composer can hand off typed text to another instance of this window.
+      const composer = document.querySelector<HTMLTextAreaElement>("textarea[data-iris-composer]");
+      const draft = composer?.value ? { composerDraft: composer.value, sessionId: composer.dataset.irisComposer } : null;
+      return confirmMainHide(id, draft, settingsDraftRef.current);
     });
-    return () => stop?.();
+    return () => { void stop.then(unlisten => unlisten()); };
   }, []);
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [readiness, setReadiness] = useState<ReadinessResponse | null>(null);
@@ -507,6 +526,8 @@ function MainApp() {
 
   const avatarEngine = settings?.avatar_engine === "bloom" || settings?.avatar_engine === "none" ? settings.avatar_engine : "2d";
   const avatarPlacement = settings?.avatar_placement;
+  const overlayVisible = avatarEngine === "2d" && avatarPlacement === "desktop_overlay"
+    ? avatarOverlay?.visible : undefined;
   const avatarInChat = avatarEngine === "2d" && avatarPlacement === "in_app" && (settings?.avatar_in_app_visible ?? true)
     && !window.__NEUROASIST_DESKTOP_CONFIG__?.safeMode && avatarHostStatus?.phase !== "disabled";
   const avatarStarting = !avatarHostStatus || avatarHostStatus.phase === "starting" || avatarHostStatus.phase === "warming";
@@ -793,7 +814,7 @@ function MainApp() {
         // is unavailable. Avatar diagnostics show the connection state.
       });
     return () => { disposed = true; };
-  }, [servicesReady, avatarPlacement]);
+  }, [servicesReady, avatarPlacement, avatarEngine, overlayVisible]);
 
   const retryAvatar = useCallback(async () => {
     const revision = avatarHostRevision.current;
@@ -868,9 +889,9 @@ function MainApp() {
             applyReminderAvailability(event.metadata.enabled);
           }
           if (event.type === "skills.text_editor_changed" && desktopManaged) {
-            void Promise.all([import("./skills/api"), import("@tauri-apps/api/event")]).then(async ([editor, { emit }]) => {
-              const { text_editor } = await editor.getSkills();
-              if (!closed) await Promise.all([editor.syncEditor(), emit(editor.EDITOR_SETTING_EVENT, text_editor)]);
+            void import("@tauri-apps/api/event").then(async ({ emit }) => {
+              const { text_editor } = await getSkills();
+              if (!closed) await Promise.all([syncEditor(), emit(EDITOR_SETTING_EVENT, text_editor)]);
             }).catch(() => undefined);
           }
           if (desktopManaged && ["models.installed", "models.removed"].includes(event.type)) void refreshManagedModels();
@@ -925,7 +946,7 @@ function MainApp() {
     memory: () => switchView("memory"),
     plans: openPlans,
     sidebar: () => setSidebarCollapsed(current => !current),
-  }, !isClosing && !showStartup && !setupOpen);
+  }, !isClosing && !showStartup && !setupOpen && programsDialog !== "open");
   if (isClosing) {
     return <StartupScreen key="closing" status="closing" onClose={handleAppClose} />;
   }
@@ -982,7 +1003,7 @@ function MainApp() {
                 avatarStatus={avatarStatus}
                 avatarHostStatus={avatarHostStatus}
                 showInAppAvatar={avatarInChat}
-                avatarSuspended={globalSearchOpen || changelogOpen}
+                avatarSuspended={globalSearchOpen || changelogOpen || programsDialog === "open"}
                 onRefreshEvents={refreshEvents}
                 onOpenMemory={openMemory}
                 onOpenChat={openChat}
@@ -1096,8 +1117,10 @@ function MainApp() {
           )}
         </main>
         <Suspense fallback={null}>
-          {searchDialog && <GlobalSearch open={globalSearchOpen} developerMode={settings?.developer_mode_enabled ?? false} onClose={() => setSearchDialog("closed")} onSelect={destination => {
-            if (destination.kind === "history") { setHistoryFocus(destination.focus); switchView("journal"); }
+          {programsDialog && <ProgramsDialog open={programsDialog === "open"} onClose={() => setProgramsDialog("closed")} />}
+          {searchDialog && programsDialog !== "open" && <GlobalSearch open={globalSearchOpen} developerMode={settings?.developer_mode_enabled ?? false} onClose={() => setSearchDialog("closed")} onSelect={destination => {
+            if (destination.kind === "programs") setProgramsDialog("open");
+            else if (destination.kind === "history") { setHistoryFocus(destination.focus); switchView("journal"); }
             else if (destination.kind === "memory") { setMemoryFocus(destination.focus); switchView("memory"); }
             else if (destination.section === "changelog") handleOpenChangelog();
             else { setSettingsNavigationRequest({ section: destination.section as SettingsSection, focusId: destination.focusId || `settings-${destination.section}`, id: Date.now() }); switchView("settings"); }
@@ -1130,7 +1153,7 @@ function MainApp() {
           catch (error) { setRecoveryError(String(error)); }
           finally { setRecoveryBusy(false); }
         })(); } : undefined}
-        onRetry={() => void retryCore()} onClose={handleAppClose} revealTarget={appShellRef}
+        onRetry={() => void retryCore()} onClose={handleHideToTray} revealTarget={appShellRef}
         onReveal={() => setStartupRevealRequested(true)}
         onComplete={() => setShowStartup(false)} />
     )}

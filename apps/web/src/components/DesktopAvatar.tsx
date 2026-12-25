@@ -271,7 +271,7 @@ export function DesktopAvatar() {
   const controls=desktopAvatarControls(visualRect,work);
   const position=placePanel(visualRect, (displayChat ? 276 : 296)+(controls.size-44)*5, panelHeight, work);
   const poseState = useIrisDesktopPose({
-    enabled: geometry?.desktop_mode === "full_body" && Boolean(overlay?.visible),
+    enabled: geometry?.desktop_mode === "full_body" && renderVisible,
     physics: geometry?.physics,
     desktopMode: geometry?.desktop_mode ?? "full_body",
     rect,
@@ -288,7 +288,7 @@ export function DesktopAvatar() {
   const interacting = visible || busy || speaking || conversation.microphone_active ||
     conversation.microphone_starting ||
     ["recording", "transcribing", "thinking", "speaking", "stopping"].includes(conversation.voice_state);
-  const idleRest = renderVisible && overlay?.visible && poseState.debugPose === "auto" && !interacting &&
+  const idleRest = renderVisible && poseState.debugPose === "auto" && !interacting &&
     (physicsPose === "standing" || physicsPose === "sitting");
   useEffect(() => {
     if (!idleRest) return;
@@ -444,7 +444,7 @@ export function DesktopAvatar() {
   }} onFocusCapture={event => setFocused((event.target as HTMLElement).matches(":focus-visible") || Boolean(panel.current?.contains(event.target as Node)))} onBlurCapture={event => {
     if(!event.currentTarget.contains(event.relatedTarget as Node)) setFocused(false);
   }}>
-    <IrisSprite visible={renderVisible && overlay.visible} chest={geometry.desktop_mode === "waist"}
+    <IrisSprite visible={renderVisible} chest={geometry.desktop_mode === "waist"}
       pose={geometry.desktop_mode === "waist" ? "idle" : poseState.pose} facing={poseState.facing}
       grounded={poseState.debugPose === "auto" && (
         physicsPose === "standing" || (physicsPose === "settling" && poseState.autoPose === "idle") ||

@@ -9,7 +9,7 @@
 
 use crate::core::Core;
 use iris_ipc::{
-    MAX_FRAME_BYTES, IpcMessage, IpcRequest, PROTOCOL_VERSION, validate_action_name,
+    IpcMessage, IpcRequest, MAX_FRAME_BYTES, PROTOCOL_VERSION, validate_action_name,
     validate_protocol_version, validate_request_id,
 };
 use serde_json::json;
@@ -20,38 +20,54 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const MAX_CACHE: usize = 256;
 
-#[derive(Clone)]
-enum CachedAction {
-    InFlight,
-    Completed {
-        ok: bool,
-        text: Option<String>,
-        error: Option<String>,
-    },
-    Cancelled,
-}
-
 #[derive(Default)]
 struct IdempotencyCache {
-    entries: HashMap<String, CachedAction>,
+    completed: HashMap<String, IpcMessage>,
     order: VecDeque<String>,
+    pending: std::collections::HashSet<String>,
+}
+
+fn failed(id: &str, message: &str) -> IpcMessage {
+    IpcMessage::Result {
+        request_id: id.into(),
+        ok: false,
+        text: None,
+        error: Some(message.into()),
+    }
 }
 
 impl IdempotencyCache {
-    fn get(&self, id: &str) -> Option<CachedAction> {
-        self.entries.get(id).cloned()
+    // Lookup and reservation must share one lock across all pipe clients.
+    // In-flight entries stay outside the eviction queue until completion.
+    fn reserve(&mut self, id: &str) -> Option<IpcMessage> {
+        if let Some(result) = self.completed.get(id) {
+            return Some(result.clone());
+        }
+        if self.pending.contains(id) {
+            return Some(failed(id, "Этот запрос уже выполняется."));
+        }
+        if self.pending.len() >= 4 {
+            return Some(failed(
+                id,
+                "Уже выполняются четыре запроса. Повторите позже.",
+            ));
+        }
+        self.pending.insert(id.into());
+        None
     }
 
-    fn insert(&mut self, id: String, state: CachedAction) {
-        if !self.entries.contains_key(&id) {
-            if self.order.len() >= MAX_CACHE {
-                if let Some(old) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
-            }
-            self.order.push_back(id.clone());
+    fn finish(&mut self, id: String, result: IpcMessage) {
+        self.pending.remove(&id);
+        if self.completed.contains_key(&id) {
+            return;
         }
-        self.entries.insert(id, state);
+        if self.order.len() >= MAX_CACHE
+            && let Some(old) = self.order.pop_front()
+        {
+            self.completed.remove(&old);
+        }
+        self.order.push_back(id.clone());
+        self.completed.insert(id, result);
     }
 }
 
@@ -101,20 +117,21 @@ async fn run_server(core: Arc<Core>, pipe_name: String, cache: Arc<Mutex<Idempot
     let shutdown = core.shutdown_token();
     let mut first = true;
     while !shutdown.is_cancelled() {
-        let server_raw = match iris_ipc::pipe::create_restricted_pipe_server_overlapped(&pipe_name, first) {
-            Ok(s) => {
-                first = false;
-                s
-            }
-            Err(_) => {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        let server_raw =
+            match iris_ipc::pipe::create_restricted_pipe_server_overlapped(&pipe_name, first) {
+                Ok(s) => {
+                    first = false;
+                    s
                 }
-                first = false;
-                continue;
-            }
-        };
+                Err(_) => {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                    }
+                    first = false;
+                    continue;
+                }
+            };
         let raw_handle = server_raw.into_file().into_raw_handle();
         let server = match unsafe {
             tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(raw_handle)
@@ -162,6 +179,7 @@ async fn handle_client(
     let shutdown = core.shutdown_token();
     let hello = tokio::select! {
         _ = shutdown.cancelled() => return,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => return,
         r = read_frame_async(&mut reader) => match r {
             Ok(req) => req,
             Err(_) => return,
@@ -211,22 +229,12 @@ async fn handle_client(
 
     let mut subscribed = false;
     let mut phase_rx = core.voice.phase_rx.clone();
+    let (results, mut replies) = tokio::sync::mpsc::channel(4);
     loop {
         let next_req = tokio::select! {
-            _ = shutdown.cancelled() => break,
-            changed = phase_rx.changed(), if subscribed => {
-                if changed.is_err() {
-                    break;
-                }
-                let state = phase_rx.borrow_and_update().clone();
-                if write_frame_async(&mut writer, &IpcMessage::from(&state)).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            r = read_frame_async(&mut reader) => match r {
-                Ok(req) => req,
-                Err(_) => break,
+            _ = shutdown.cancelled() => return,
+            req = next_request(&mut reader, &mut writer, subscribed, &mut phase_rx, &mut replies) => {
+                match req { Ok(req) => req, Err(_) => return }
             }
         };
         match next_req {
@@ -257,6 +265,14 @@ async fn handle_client(
                     break;
                 }
             }
+            IpcRequest::OpenPrograms => {
+                core.events.publish(
+                    "ui.open_programs",
+                    "info",
+                    "Programs panel requested via IPC",
+                    json!({"source": "iris_tiny"}),
+                );
+            }
             IpcRequest::OpenMainUi => {
                 core.events.publish(
                     "ui.open_main",
@@ -266,10 +282,7 @@ async fn handle_client(
                 );
             }
             IpcRequest::ToggleVoice { active } => {
-                let currently = core
-                    .voice
-                    .active
-                    .load(std::sync::atomic::Ordering::Acquire);
+                let currently = core.voice.active.load(std::sync::atomic::Ordering::Acquire);
                 let target = active.unwrap_or(!currently);
                 if target && !currently {
                     let _ = core.start_native_voice(None).await;
@@ -281,44 +294,71 @@ async fn handle_client(
             }
             IpcRequest::ToggleMute { muted } => {
                 let target = muted.unwrap_or(!core.voice.shared.is_muted());
-                core.voice.shared.set_muted(target);
+                if core.set_voice_muted(target).await.is_err() {
+                    core.events.publish(
+                        "voice.state",
+                        "warning",
+                        "Could not persist microphone setting",
+                        core.voice.state_json(),
+                    );
+                }
                 let cur = core.voice.bloom_state();
-                core.events.publish(
-                    "voice.state",
-                    "info",
-                    "Microphone mute toggled via IPC",
-                    core.voice.state_json(),
-                );
                 let _ = write_frame_async(&mut writer, &IpcMessage::from(&cur)).await;
             }
             IpcRequest::CancelAction { request_id } => {
-                if validate_request_id(&request_id).is_ok() {
-                    cache
-                        .lock()
-                        .unwrap()
-                        .insert(request_id.clone(), CachedAction::Cancelled);
-                    let _ = write_frame_async(
-                        &mut writer,
-                        &IpcMessage::Ack {
-                            request_id,
-                            accepted: true,
-                            deduplicated: false,
-                        },
-                    )
-                    .await;
+                // A provider call already in flight cannot be recalled.
+                let accepted = {
+                    let mut cache = cache.lock().unwrap();
+                    let can_cancel = validate_request_id(&request_id).is_ok()
+                        && !cache.pending.contains(&request_id)
+                        && !cache.completed.contains_key(&request_id);
+                    if can_cancel {
+                        cache.finish(request_id.clone(), failed(&request_id, "Запрос отменён."));
+                    }
+                    can_cancel
+                };
+                if write_frame_async(
+                    &mut writer,
+                    &IpcMessage::Ack {
+                        request_id,
+                        accepted,
+                        deduplicated: false,
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    break;
                 }
             }
-            IpcRequest::QuickAction {
-                request_id,
-                action,
-                text,
-                instruction,
-            } => {
-                if validate_request_id(&request_id).is_err()
-                    || validate_action_name(&action).is_err()
+            req @ (IpcRequest::QuickAction { .. } | IpcRequest::QuickAsk { .. }) => {
+                let (request_id, prompt, text, valid) = match req {
+                    IpcRequest::QuickAction {
+                        request_id,
+                        action,
+                        text,
+                        instruction,
+                    } => {
+                        let valid = validate_action_name(&action).is_ok();
+                        let prompt = instruction
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| action_prompt(&action));
+                        (request_id, prompt, text, valid)
+                    }
+                    IpcRequest::QuickAsk {
+                        request_id,
+                        prompt,
+                        context,
+                    } => (request_id, prompt, context.unwrap_or_default(), true),
+                    _ => unreachable!(),
+                };
+                if !valid
+                    || validate_request_id(&request_id).is_err()
+                    || prompt.trim().is_empty()
+                    || prompt.len() > iris_ipc::MAX_TEXT_BYTES
                     || text.len() > iris_ipc::MAX_TEXT_BYTES
                 {
-                    let _ = write_frame_async(
+                    if write_frame_async(
                         &mut writer,
                         &IpcMessage::Ack {
                             request_id,
@@ -326,175 +366,83 @@ async fn handle_client(
                             deduplicated: false,
                         },
                     )
-                    .await;
-                    continue;
-                }
-                let existing = cache.lock().unwrap().get(&request_id);
-                if let Some(existing) = existing {
-                    let _ = write_frame_async(
-                        &mut writer,
-                        &IpcMessage::Ack {
-                            request_id: request_id.clone(),
-                            accepted: true,
-                            deduplicated: true,
-                        },
-                    )
-                    .await;
-                    if let CachedAction::Completed { ok, text, error } = existing {
-                        let _ = write_frame_async(
-                            &mut writer,
-                            &IpcMessage::Result {
-                                request_id,
-                                ok,
-                                text,
-                                error,
-                            },
-                        )
-                        .await;
+                    .await
+                    .is_err()
+                    {
+                        break;
                     }
                     continue;
                 }
-                cache
-                    .lock()
-                    .unwrap()
-                    .insert(request_id.clone(), CachedAction::InFlight);
+                let existing = cache.lock().unwrap().reserve(&request_id);
                 if write_frame_async(
                     &mut writer,
                     &IpcMessage::Ack {
                         request_id: request_id.clone(),
                         accepted: true,
-                        deduplicated: false,
+                        deduplicated: existing.is_some(),
                     },
                 )
                 .await
                 .is_err()
                 {
+                    if existing.is_none() {
+                        cache.lock().unwrap().pending.remove(&request_id);
+                    }
                     break;
                 }
-                let prompt = instruction
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(|s| s.to_owned())
-                    .unwrap_or_else(|| action_prompt(&action));
-                let result = core.quick_text_transform(&prompt, &text).await;
-                let (ok, out_text, out_err) = match result {
-                    Ok(t) => (true, Some(t), None),
-                    Err(e) => (false, None, Some(e)),
-                };
-                cache.lock().unwrap().insert(
-                    request_id.clone(),
-                    CachedAction::Completed {
-                        ok,
-                        text: out_text.clone(),
-                        error: out_err.clone(),
-                    },
-                );
-                if write_frame_async(
-                    &mut writer,
-                    &IpcMessage::Result {
-                        request_id,
-                        ok,
-                        text: out_text,
-                        error: out_err,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-            }
-            IpcRequest::QuickAsk {
-                request_id,
-                prompt,
-                context,
-            } => {
-                if validate_request_id(&request_id).is_err()
-                    || prompt.len() > iris_ipc::MAX_TEXT_BYTES
-                {
-                    let _ = write_frame_async(
-                        &mut writer,
-                        &IpcMessage::Ack {
-                            request_id,
-                            accepted: false,
-                            deduplicated: false,
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                let existing = cache.lock().unwrap().get(&request_id);
                 if let Some(existing) = existing {
-                    let _ = write_frame_async(
-                        &mut writer,
-                        &IpcMessage::Ack {
-                            request_id: request_id.clone(),
-                            accepted: true,
-                            deduplicated: true,
-                        },
-                    )
-                    .await;
-                    if let CachedAction::Completed { ok, text, error } = existing {
-                        let _ = write_frame_async(
-                            &mut writer,
-                            &IpcMessage::Result {
-                                request_id,
-                                ok,
-                                text,
-                                error,
-                            },
-                        )
-                        .await;
+                    if write_frame_async(&mut writer, &existing).await.is_err() {
+                        break;
                     }
                     continue;
                 }
-                cache
-                    .lock()
-                    .unwrap()
-                    .insert(request_id.clone(), CachedAction::InFlight);
-                if write_frame_async(
-                    &mut writer,
-                    &IpcMessage::Ack {
-                        request_id: request_id.clone(),
-                        accepted: true,
-                        deduplicated: false,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-                let result = core
-                    .quick_text_transform(&prompt, context.as_deref().unwrap_or(""))
-                    .await;
-                let (ok, out_text, out_err) = match result {
-                    Ok(t) => (true, Some(t), None),
-                    Err(e) => (false, None, Some(e)),
-                };
-                cache.lock().unwrap().insert(
-                    request_id.clone(),
-                    CachedAction::Completed {
-                        ok,
-                        text: out_text.clone(),
-                        error: out_err.clone(),
-                    },
-                );
-                if write_frame_async(
-                    &mut writer,
-                    &IpcMessage::Result {
-                        request_id,
-                        ok,
-                        text: out_text,
-                        error: out_err,
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
+                // Provider latency must not stall speech events or wheel controls.
+                let core = core.clone();
+                let cache = cache.clone();
+                let tx = results.clone();
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let response = tokio::select! {
+                        _ = shutdown.cancelled() => return,
+                        response = core.quick_text_transform(&prompt, &text) => response,
+                    };
+                    let result = match response {
+                        Ok(text) => IpcMessage::Result {
+                            request_id: request_id.clone(),
+                            ok: true,
+                            text: Some(text),
+                            error: None,
+                        },
+                        Err(error) => failed(&request_id, &error),
+                    };
+                    cache.lock().unwrap().finish(request_id, result.clone());
+                    let _ = tx.send(result).await;
+                });
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn next_request<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    subscribed: bool,
+    phase: &mut tokio::sync::watch::Receiver<iris_ipc::IrisBloomState>,
+    replies: &mut tokio::sync::mpsc::Receiver<IpcMessage>,
+) -> std::io::Result<IpcRequest> {
+    // read_exact can have consumed a partial frame before another event wins.
+    let frame = read_frame_async(reader);
+    tokio::pin!(frame);
+    loop {
+        tokio::select! {
+            req = &mut frame => return req,
+            changed = phase.changed(), if subscribed => {
+                changed.map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                let message = IpcMessage::from(&*phase.borrow_and_update());
+                write_frame_async(writer, &message).await?;
+            }
+            Some(result) = replies.recv() => write_frame_async(writer, &result).await?,
         }
     }
 }
@@ -503,7 +451,8 @@ fn action_prompt(action: &str) -> String {
     match action {
         "fix" => "Исправь ошибки, опечатки и пунктуацию. Верни только готовый текст.".into(),
         "simplify" => "Упрости текст, сохранив смысл. Верни только готовый текст.".into(),
-        "translate" | "translate_ru" => {
+        "translate_ru" => "Переведи текст на русский. Верни только перевод.".into(),
+        "translate" => {
             "Переведи текст на русский (или на английский, если текст уже русский). Верни только перевод.".into()
         }
         "translate_en" => "Translate the text into English. Return only the translation.".into(),
@@ -516,5 +465,63 @@ fn action_prompt(action: &str) -> String {
         "spelling" => "Исправь только орфографию. Верни только готовый текст.".into(),
         "grammar" => "Исправь только грамматику и пунктуацию. Верни только готовый текст.".into(),
         _ => format!("Выполни действие '{action}' над текстом и верни только результат."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_flight_reservations_survive_eviction_and_always_answer() {
+        let mut cache = IdempotencyCache::default();
+        assert!(cache.reserve("first").is_none());
+        for i in 0..=MAX_CACHE {
+            let id = i.to_string();
+            cache.finish(id.clone(), failed(&id, "done"));
+        }
+        assert!(matches!(
+            cache.reserve("first"),
+            Some(IpcMessage::Result { ok: false, .. })
+        ));
+        assert_eq!(cache.completed.len(), MAX_CACHE);
+        cache.finish("first".into(), failed("first", "answer"));
+        assert!(
+            matches!(cache.reserve("first"), Some(IpcMessage::Result { error: Some(e), .. }) if e == "answer")
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn speech_and_results_do_not_discard_a_partial_request() {
+        use tokio::io::duplex;
+        let (mut client, mut server) = duplex(2048);
+        let (mut reader, mut writer) = tokio::io::split(&mut server);
+        let (phase, mut state) = tokio::sync::watch::channel(iris_ipc::IrisBloomState::default());
+        let (results, mut replies) = tokio::sync::mpsc::channel(1);
+        let bytes = iris_ipc::encode_frame(&IpcRequest::OpenPrograms).unwrap();
+        client.write_all(&bytes[..2]).await.unwrap();
+        let request = next_request(&mut reader, &mut writer, true, &mut state, &mut replies);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("read completed without a full frame"),
+            _ = std::future::ready(()) => {}
+        }
+        let peer = async {
+            phase.send_modify(|s| s.muted = true);
+            results.send(failed("earlier", "test")).await.unwrap();
+            for _ in 0..2 {
+                let len = client.read_u32_le().await.unwrap() as usize;
+                client.read_exact(&mut vec![0; len]).await.unwrap();
+            }
+            client.write_all(&bytes[2..]).await.unwrap();
+        };
+        let (read, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(request, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(read.unwrap(), IpcRequest::OpenPrograms));
     }
 }

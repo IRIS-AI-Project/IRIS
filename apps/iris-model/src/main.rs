@@ -8,11 +8,8 @@ use ort::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
-    time::UNIX_EPOCH,
 };
 mod accent;
 mod delivery;
@@ -193,6 +190,24 @@ fn select_ort_dll(c: &Config, kind: &str) -> (PathBuf, &'static str) {
     }
 }
 type Reply = Result<(Value, Vec<u8>)>;
+
+// Text normalization uses the same expressions for each short speech segment.
+// Bound the cache even when a caller supplies a new expression.
+fn cached_regex(pattern: &str) -> Result<regex::Regex> {
+    use std::{collections::HashMap, sync::{Mutex, OnceLock}};
+    static CACHE: OnceLock<Mutex<HashMap<String, regex::Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(re) = cache.lock().unwrap().get(pattern).cloned() {
+        return Ok(re);
+    }
+    let re = regex::Regex::new(pattern)?;
+    let mut entries = cache.lock().unwrap();
+    if entries.len() >= 128 {
+        entries.clear();
+    }
+    entries.insert(pattern.to_owned(), re.clone());
+    Ok(re)
+}
 fn pcm(data: &[u8]) -> Result<Vec<i16>> {
     ensure!(data.len() % 2 == 0, "unaligned PCM16");
     Ok(data
@@ -236,54 +251,10 @@ fn send(meta: &Value, out: &[u8]) -> Result<()> {
     writer.flush()?;
     Ok(())
 }
-fn verify_cache_path() -> PathBuf {
-    std::env::temp_dir().join("iris-model-verify-cache-v1.json")
-}
-
-fn load_verify_cache() -> HashMap<String, Value> {
-    std::fs::read(verify_cache_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-fn save_verify_cache(cache: &HashMap<String, Value>) {
-    if let Ok(bytes) = serde_json::to_vec(cache) {
-        let path = verify_cache_path();
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
-    }
-}
-
-static VERIFY_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Value>>> = std::sync::OnceLock::new();
-
 fn verify(path: &Path, expected: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
-    let use_cache = std::env::var("IRIS_DISABLE_VERIFY_CACHE").as_deref() != Ok("1");
-    let meta = std::fs::metadata(path)?;
-    let size = meta.len();
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos().to_string())
-        .unwrap_or_else(|| "0".into());
-    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned();
-    let cache = VERIFY_CACHE.get_or_init(|| Mutex::new(load_verify_cache()));
-    if use_cache {
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.get(&key) {
-                if entry["size"].as_u64() == Some(size)
-                    && entry["mtime_ns"].as_str() == Some(mtime_ns.as_str())
-                    && entry["sha256"].as_str() == Some(expected)
-                {
-                    return Ok(());
-                }
-            }
-        }
-    }
+    // A writable temporary cache cannot establish the integrity of a model.
+    // Verify once at worker startup and reuse the loaded session thereafter.
     let mut file = std::fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut buf = vec![0u8; 512 * 1024];
@@ -300,13 +271,29 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
         "model digest mismatch: {}",
         path.display()
     );
-    if use_cache {
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(key, json!({"size": size, "mtime_ns": mtime_ns, "sha256": expected}));
-            save_verify_cache(&guard);
-        }
-    }
     Ok(())
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn verification_checks_the_actual_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let bytes = std::fs::read(&path).unwrap();
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        assert!(verify(&path, &digest).is_ok());
+        assert!(verify(&path, &"0".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn regex_cache_preserves_errors_and_matches() {
+        assert!(cached_regex("[").is_err());
+        assert!(cached_regex(r"\d+").unwrap().is_match("123"));
+        assert!(cached_regex(r"\d+").unwrap().is_match("456"));
+    }
 }
 fn check_pack(c: &Config, kind: &str) -> Result<()> {
     match kind {

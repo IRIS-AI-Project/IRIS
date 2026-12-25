@@ -1,7 +1,7 @@
 //! Context-sensitive expansions preceding ordinary integer and decimal replacement.
 use super::*;
 use crate::normalize::number;
-use regex::{Captures, Regex};
+use regex::Captures;
 fn ordinal(n: u64, form: &str, d: &Value) -> String {
     let tail = if n == 0 {
         0
@@ -52,7 +52,7 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
             false,
         ),
     ] {
-        s = Regex::new(pattern)?
+        s = crate::cached_regex(pattern)?
             .replace_all(&s, |m: &Captures| {
                 let (day, year) = if iso { (3, 1) } else { (1, 3) };
                 let day = m[day].parse::<usize>().unwrap();
@@ -76,7 +76,7 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
         .map(|x| x.as_str().unwrap())
         .collect::<Vec<_>>()
         .join("|");
-    s = Regex::new(&format!(r"(?i)\b(на|к)\s+([0-9]{{1,2}})\s+({months})\b"))?
+    s = crate::cached_regex(&format!(r"(?i)\b(на|к)\s+([0-9]{{1,2}})\s+({months})\b"))?
         .replace_all(&s, |m: &Captures| {
             let key = if m[1].to_lowercase() == "на" {
                 "DAY_ACCUSATIVE"
@@ -93,17 +93,17 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
             )
         })
         .into_owned();
-    s=Regex::new(r"(?i)\b(?:(в|во|к|с|от|до)\s+)?([12][0-9]{3})(?:[- ](?:й|ый|м|ом|му|ому|го|ого))?\s+(год[ау]?)\b")?.replace_all(&s,|m:&Captures|{
+    s=crate::cached_regex(r"(?i)\b(?:(в|во|к|с|от|до)\s+)?([12][0-9]{3})(?:[- ](?:й|ый|м|ом|му|ому|го|ого))?\s+(год[ау]?)\b")?.replace_all(&s,|m:&Captures|{
  let prep=m.get(1).map_or("",|x|x.as_str());
  let form=match m[3].to_lowercase().as_str(){"года"=>"го","году" if prep.to_lowercase()=="к"=>"му","году"=>"м",_=>"й"};
  format!("{} {} {}",prep,ordinal(m[2].parse().unwrap(),form,d),&m[3]).trim().to_owned()
  }).into_owned();
-    s = Regex::new(r"(?i)\b([0-9]{1,9})\s*-(ый|ой|ая|ое|ого|ому|ым|й|я|е|го|му|ом|м)\b")?
+    s = crate::cached_regex(r"(?i)\b([0-9]{1,9})\s*-(ый|ой|ая|ое|ого|ому|ым|й|я|е|го|му|ом|м)\b")?
         .replace_all(&s, |m: &Captures| {
             ordinal(m[1].parse().unwrap(), &m[2].to_lowercase(), d)
         })
         .into_owned();
-    s = Regex::new(
+    s = crate::cached_regex(
         r"(?i)\b([0-9]{1,9})\s+(место|число|окно|поле|задание|упражнение|месте|места)\b",
     )?
     .replace_all(&s, |m: &Captures| {
@@ -115,7 +115,7 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
         format!("{} {}", ordinal(m[1].parse().unwrap(), form, d), &m[2])
     })
     .into_owned();
-    s = Regex::new(r"(?i)\b(v|версия\s+v?|релиз\s+v?)?([0-9]+(?:\.[0-9]+)+)\b")?
+    s = crate::cached_regex(r"(?i)\b(v|версия\s+v?|релиз\s+v?)?([0-9]+(?:\.[0-9]+)+)\b")?
         .replace_all(&s, |m: &Captures| {
             if m.get(1).is_none() && m[2].matches('.').count() < 2 {
                 return m[0].into();
@@ -139,7 +139,7 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
         .chars()
         .all(|c| c.is_ascii_digit() || " ().,+*/×÷^=-".contains(c));
     if !math {
-        s = Regex::new(r"(?i)\b(?:(от|с)\s+)?([0-9]{1,12})\s*(?:[-–—]|до)\s*([0-9]{1,12})\b")?
+        s = crate::cached_regex(r"(?i)\b(?:(от|с)\s+)?([0-9]{1,12})\s*(?:[-–—]|до)\s*([0-9]{1,12})\b")?
             .replace_all(&s, |m: &Captures| {
                 let genitive = |n: &str| {
                     number(n.parse().unwrap(), false, false)
@@ -158,7 +158,7 @@ pub fn expand(mut s: String, d: &Value) -> Result<String> {
             .into_owned();
     }
     for _ in 0..2 {
-        s = Regex::new(r"([0-9)])\s*(\*\*|[+\-^*×·/÷=])\s*([0-9(])")?
+        s = crate::cached_regex(r"([0-9)])\s*(\*\*|[+\-^*×·/÷=])\s*([0-9(])")?
             .replace_all(&s, |m: &Captures| {
                 let op = match &m[2] {
                     "+" => "плюс",

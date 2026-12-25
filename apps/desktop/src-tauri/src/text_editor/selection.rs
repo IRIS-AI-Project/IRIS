@@ -84,6 +84,7 @@ struct AutomationTarget {
     full: String,
     prefix: String,
     suffix: String,
+    rich_edit_terminator: bool,
 }
 
 struct Apartment(bool);
@@ -147,7 +148,10 @@ fn find_element<T>(
         // accessibility document lives under the top-level browser provider.
         // Resolve the saved runtime identity from that provider, not the HWND
         // hierarchy of the render host.
-        let root_hwnd = if focus.automation_id.is_some() && !is_edit(handle(focus.field)) {
+        let root_hwnd = if focus.automation_id.is_some()
+            && !is_edit(handle(focus.field))
+            && !is_rich_edit(handle(focus.field))
+        {
             focus.window
         } else {
             focus.field
@@ -443,6 +447,12 @@ fn is_edit(field: HWND) -> bool {
     length > 0 && String::from_utf16_lossy(&class[..length as usize]).eq_ignore_ascii_case("Edit")
 }
 
+fn is_rich_edit(field: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let length = unsafe { GetClassNameW(field, &mut class) };
+    length > 0 && String::from_utf16_lossy(&class[..length as usize]).eq_ignore_ascii_case("RichEdit50W")
+}
+
 fn edit_style(field: HWND) -> Option<i32> {
     if !is_edit(field) || !unsafe { IsWindowUnicode(field).as_bool() } {
         return None;
@@ -672,7 +682,13 @@ fn automation_selection(focus: Focus) -> Option<(String, Option<AutomationTarget
                 )
                 .ok()?;
             let suffix = String::from_utf16(&suffix.GetText(MAX_FIELD as i32 + 1).ok()?).ok()?;
-            if full != format!("{prefix}{text}{suffix}") {
+            let scoped = format!("{prefix}{text}{suffix}");
+            // RichEdit's value provider includes its mandatory final paragraph
+            // mark, which TextPattern excludes. Accept only this exact difference
+            // for a native RichEdit control.
+            let rich_edit_terminator = full == format!("{scoped}\r")
+                && is_rich_edit(element.CurrentNativeWindowHandle().ok()?);
+            if full != scoped && !rich_edit_terminator {
                 return None;
             }
             Some(AutomationTarget {
@@ -680,6 +696,7 @@ fn automation_selection(focus: Focus) -> Option<(String, Option<AutomationTarget
                 full,
                 prefix,
                 suffix,
+                rich_edit_terminator,
             })
         })();
         Some((text, target))
@@ -716,6 +733,7 @@ fn replace_automation(
                     && now.full == saved.full
                     && now.prefix == saved.prefix
                     && now.suffix == saved.suffix
+                    && now.rich_edit_terminator == saved.rich_edit_terminator
             })
         {
             return Err(CHANGED.into());
@@ -727,6 +745,11 @@ fn replace_automation(
         value
             .SetValue(&windows::core::BSTR::from(replacement.as_str()))
             .map_err(|_| CHANGED)?;
+        let expected = if saved.rich_edit_terminator {
+            format!("{replacement}\r")
+        } else {
+            replacement
+        };
         // WebView providers may acknowledge SetValue before their renderer
         // publishes the new accessible value. Observe completion without retrying
         // the write, so a delayed response cannot apply the edit twice.
@@ -737,7 +760,7 @@ fn replace_automation(
                 .ok()
                 .and_then(|text| String::from_utf16(&text).ok())
                 .as_ref()
-                == Some(&replacement)
+                == Some(&expected)
             {
                 break;
             }
@@ -813,7 +836,12 @@ mod tests {
     #[test]
     #[ignore = "Window fixture launched by the cross-process selection test"]
     fn editor_fixture() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
+        }
         unsafe {
+            assert!(!LoadLibraryW(w!("msftedit.dll").0).is_null());
             let root = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
@@ -849,12 +877,30 @@ mod tests {
             let writable = create(0);
             let readonly = create(ES_READONLY);
             let password = create(ES_PASSWORD);
-            for field in [writable, readonly, password] {
+            let rich = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("RICHEDIT50W"),
+                w!("До Срок 18 мая После"),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                300,
+                40,
+                Some(root),
+                None,
+                None,
+                None,
+            ).unwrap();
+            for field in [writable, readonly, password, rich] {
                 assert!(send(field, EM_SETSEL, 3, 14).is_some());
             }
             println!(
-                "fixture:{}:{}:{}:{}",
-                root.0 as usize, writable.0 as usize, readonly.0 as usize, password.0 as usize
+                "fixture:{}:{}:{}:{}:{}",
+                root.0 as usize,
+                writable.0 as usize,
+                readonly.0 as usize,
+                password.0 as usize,
+                rich.0 as usize
             );
             std::io::stdout().flush().unwrap();
             let mut message = MSG::default();
@@ -1036,7 +1082,35 @@ mod tests {
         assert!(!selected.replaceable && target.is_none());
         assert!(capture(focus(handles[3])).is_none());
 
-        let mut writable = focus(handles[1]);
+        let writable = focus(handles[1]);
+        let reset: Vec<u16> = "До Срок 18 мая После".encode_utf16().chain([0]).collect();
+        send(
+            handle(writable.field),
+            WM_SETTEXT,
+            0,
+            reset.as_ptr() as isize,
+        )
+        .unwrap();
+        send(handle(writable.field), EM_SETSEL, 3, 14).unwrap();
+        let (selected, target) = capture(writable).expect("Selection from a different process");
+        assert_eq!(selected.text, "Срок 18 мая");
+        assert!(selected.replaceable);
+        replace(target.unwrap(), "Дедлайн 18 мая", || true).unwrap();
+        assert_eq!(
+            String::from_utf16(&value(handle(writable.field)).unwrap()).unwrap(),
+            "До Дедлайн 18 мая После"
+        );
+
+        send(handle(writable.field), EM_SETSEL, 3, 10).unwrap();
+        let target = capture(writable).unwrap().1.unwrap();
+        send(handle(writable.field), EM_SETSEL, 3, 6).unwrap();
+        assert!(replace(target, "Другое", || true).is_err());
+        assert_eq!(
+            String::from_utf16(&value(handle(writable.field)).unwrap()).unwrap(),
+            "До Дедлайн 18 мая После"
+        );
+
+        let mut writable = focus(handles[4]);
         writable.automation_id = Some(RuntimeId {
             values: [-1; 64],
             length: 1,
@@ -1077,32 +1151,6 @@ mod tests {
         };
         send(handle(writable.field), EM_SETSEL, 3, 6).unwrap();
         assert!(replace(stale, "Другое", || true).is_err());
-        assert_eq!(
-            String::from_utf16(&value(handle(writable.field)).unwrap()).unwrap(),
-            "До Дедлайн 18 мая После"
-        );
-        let reset: Vec<u16> = "До Срок 18 мая После".encode_utf16().chain([0]).collect();
-        send(
-            handle(writable.field),
-            WM_SETTEXT,
-            0,
-            reset.as_ptr() as isize,
-        )
-        .unwrap();
-        send(handle(writable.field), EM_SETSEL, 3, 14).unwrap();
-        let (selected, target) = capture(writable).expect("Selection from a different process");
-        assert_eq!(selected.text, "Срок 18 мая");
-        assert!(selected.replaceable);
-        replace(target.unwrap(), "Дедлайн 18 мая", || true).unwrap();
-        assert_eq!(
-            String::from_utf16(&value(handle(writable.field)).unwrap()).unwrap(),
-            "До Дедлайн 18 мая После"
-        );
-
-        send(handle(writable.field), EM_SETSEL, 3, 10).unwrap();
-        let target = capture(writable).unwrap().1.unwrap();
-        send(handle(writable.field), EM_SETSEL, 3, 6).unwrap();
-        assert!(replace(target, "Другое", || true).is_err());
         assert_eq!(
             String::from_utf16(&value(handle(writable.field)).unwrap()).unwrap(),
             "До Дедлайн 18 мая После"

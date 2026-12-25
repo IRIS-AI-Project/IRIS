@@ -69,7 +69,10 @@ impl IncrementalSegmenter {
         let min_words = if self.emitted == 0 { 3 } else { 5 };
         for (i, &(byte_idx, ch)) in chars.iter().enumerate() {
             let next_byte = byte_idx + ch.len_utf8();
-            let at_space_or_end = i + 1 == chars.len() || chars[i + 1].1.is_whitespace();
+            // A delta can end halfway through a decimal or abbreviation.
+            // Wait for the next delta before treating terminal punctuation
+            // as a boundary. The caller flushes the final clause explicitly.
+            let at_space_or_end = i + 1 < chars.len() && chars[i + 1].1.is_whitespace();
             if !at_space_or_end {
                 continue;
             }
@@ -320,7 +323,7 @@ impl VoiceRuntime {
         })
     }
 
-    pub fn apply_settings(&self, settings: &Value) {
+    pub fn apply_settings(&self, settings: &Value, apply_mute: bool) {
         if let Some(id) = settings["voice_input_device_id"].as_str() {
             let mut changed = false;
             if let Ok(mut cur) = self.shared.input_device.lock() {
@@ -377,9 +380,23 @@ impl VoiceRuntime {
         if let Some(vol) = settings["voice_volume"].as_f64() {
             self.shared.set_volume(vol as f32);
         }
-        if let Some(muted) = settings["voice_muted"].as_bool() {
-            self.shared.set_muted(muted);
+        if apply_mute {
+            if let Some(muted) = settings["voice_muted"].as_bool() {
+                self.set_muted(muted);
+            }
         }
+    }
+
+    fn set_muted(&self, muted: bool) {
+        self.shared.set_muted(muted);
+        self.phase_tx.send_if_modified(|state| {
+            if state.muted == muted {
+                return false;
+            }
+            state.muted = muted;
+            state.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            true
+        });
     }
 
     pub fn stop(&self) {
@@ -1069,7 +1086,7 @@ impl Core {
             return Ok(self.voice.state_json());
         }
         let settings = self.settings().await?;
-        self.voice.apply_settings(&settings);
+        self.voice.apply_settings(&settings, false);
 
         // Respect manual unload and game mode — never silently revive suspended models.
         let required_kinds: &[Kind] = if self.models.wanted(Kind::Vad, &settings) {
@@ -1105,7 +1122,6 @@ impl Core {
         if let Ok(mut err) = self.voice.last_error.lock() {
             *err = None;
         }
-        self.voice.shared.set_muted(false);
         self.voice.update_diagnostics(|d| {
             d.mode = Some("native_wasapi".into());
             d.source_sample_rate = 16_000;
@@ -1449,6 +1465,7 @@ impl Core {
                     prev.abort();
                 }
                 core.voice.active.store(false, Ordering::Release);
+                core.models.voice_session_ended();
                 core.voice.set_phase(IrisBloomPhase::Idle, false);
             });
             if let Ok(mut t) = self.voice.task.lock() {
@@ -1464,13 +1481,40 @@ impl Core {
         Ok(self.voice.state_json())
     }
 
+    pub async fn set_voice_muted(&self, muted: bool) -> crate::core::Result<Value> {
+        // Silence immediately. Only enable capture after a successful write.
+        if muted {
+            self.voice.set_muted(true);
+        }
+        let patch = serde_json::Map::from_iter([("voice_muted".into(), json!(muted))]);
+        self.patch_settings(patch).await?;
+        let state = self.voice.state_json();
+        self.events.publish("voice.state", "info", "Microphone mute updated", state.clone());
+        Ok(state)
+    }
+
     pub fn stop_native_voice(&self) -> Value {
         self.voice.stop();
+        self.models.voice_session_ended();
         let state = self.voice.state_json();
         self.events
             .publish("voice.state", "info", "Native voice mode stopped", state.clone());
         state
     }
+}
+
+#[test]
+fn mute_survives_unrelated_settings_and_voice_restart() {
+    let voice = VoiceRuntime::new();
+    voice.apply_settings(&json!({"voice_muted": true}), true);
+    assert!(voice.phase_rx.borrow().muted);
+    voice.stop();
+    voice.apply_settings(&json!({"voice_muted": false, "voice_volume": 0.6}), false);
+    assert!(voice.shared.is_muted());
+    assert_eq!(voice.state_json()["muted"], true);
+    voice.apply_settings(&json!({"voice_muted": false}), true);
+    assert!(!voice.phase_rx.borrow().muted);
+    assert!(!voice.shared.is_muted());
 }
 
 #[test]
@@ -1480,6 +1524,14 @@ fn incremental_segmenter_splits_before_reply_ends() {
     assert!(seg.push("Как твои ").is_empty());
     let rest = seg.flush();
     assert_eq!(rest.as_deref(), Some("Как твои"));
+}
+#[test]
+fn incremental_segmenter_waits_for_punctuation_context() {
+    let mut seg = IncrementalSegmenter::default();
+    assert!(seg.push("Число 3.").is_empty());
+    assert!(seg.push("14 готово!").is_empty());
+    assert_eq!(seg.push(" Далее"), vec!["Число 3.14 готово!"]);
+    assert_eq!(seg.flush().as_deref(), Some("Далее"));
 }
 #[test]
 fn segment_unicode() {

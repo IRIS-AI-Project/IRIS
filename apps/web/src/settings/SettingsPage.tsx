@@ -302,10 +302,7 @@ export function SettingsPage({
     const initial = normalizeSettingsSection(initialSection ?? navigationRequest?.section ?? "conversation");
     return initial === "events" && !settings?.developer_mode_enabled ? "developer" : initial;
   });
-  const [visitedAnalytics, setVisitedAnalytics] = useState(activeSection === "token-usage");
-  useEffect(() => {
-    if (activeSection === "token-usage") setVisitedAnalytics(true);
-  }, [activeSection]);
+
   const [interfaceLocale, setInterfaceLocale] = useState<InterfaceLocale>("ru");
   const [fastStartup, setFastStartup] = useState(settings?.fast_startup_enabled ?? true);
   const [voicePreparationMode, setVoicePreparationMode] = useState<VoicePreparationMode>(settings?.voice_preparation_mode ?? "background");
@@ -542,13 +539,14 @@ export function SettingsPage({
   }, []);
 
   useEffect(() => {
+    if (activeSection !== "voice-devices") return;
     void refreshAudioDevices();
     const mediaDevices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
     if (!mediaDevices?.addEventListener) return undefined;
     const handleDeviceChange = () => void refreshAudioDevices();
     mediaDevices.addEventListener("devicechange", handleDeviceChange);
     return () => mediaDevices.removeEventListener("devicechange", handleDeviceChange);
-  }, [refreshAudioDevices]);
+  }, [activeSection, refreshAudioDevices]);
 
   const changeVoiceStyle = (value: string) => {
     const previousValue = voiceTtsStyle;
@@ -715,7 +713,8 @@ export function SettingsPage({
             onSettingsChanged={onSettingsChanged} />
         </div>
 
-        {onOpenSetup && <section className="settings-card" hidden={activeSection !== "system-overview"}>
+        {activeSection === "system-overview" && <>
+        {onOpenSetup && <section className="settings-card">
           <div className="settings-card-header">
             <div className="settings-card-title-group">
               <h3 className="settings-card-title">Первый разговор</h3>
@@ -726,7 +725,7 @@ export function SettingsPage({
             <MaterialButton materialKey="system.first-conversation" className="primary-button" onClick={onOpenSetup}>Настроить Iris</MaterialButton>
           </div>
         </section>}
-        <div className="settings-scenario-grid" hidden={activeSection !== "system-overview"}>
+        <div className="settings-scenario-grid">
           <article className="settings-scenario">
             <h3 className="settings-card-title">Ответы</h3>
             <p>{settings.api_key_configured ? "Ключ модели настроен" : "Нужен ключ модели"}</p>
@@ -748,7 +747,7 @@ export function SettingsPage({
             <MaterialButton materialKey="system.open-search" className="secondary" onClick={() => openSettingsSection("internet")}>Источники информации</MaterialButton>
           </article>
         </div>
-        <Disclosure materialKey="system.technical" label="Технические данные системы" hidden={activeSection !== "system-overview"}>
+        <Disclosure materialKey="system.technical" label="Технические данные системы">
         <div className="settings-grid system-status-grid">
           <InfoRow label="DeepSeek API" value={settings.api_key_configured ? "Настроен" : "Не настроен"} />
           <InfoRow label="Coding API" value={settings.coding_api_key_configured ? "Настроен" : "Не настроен"} />
@@ -762,9 +761,10 @@ export function SettingsPage({
           />
         </div></Disclosure>
 
+        </>}
         {activeSection === "shortcuts" && <ShortcutSettings />}
 
-        <div className="form-grid settings-form" hidden={activeSection !== "system-interface"}>
+        {activeSection === "system-interface" && <div className="form-grid settings-form">
           {/* Interface Language Card */}
           <div className="settings-card">
             <div className="settings-card-header">
@@ -828,9 +828,9 @@ export function SettingsPage({
           </>}
 
           {activeSection === "system-interface" && <section id="settings-system-window" tabIndex={-1} className="settings-section-anchor"><WindowSettings /></section>}
-        </div>
+        </div>}
 
-        <div className="form-grid settings-form" hidden={activeSection !== "game-mode"}>
+        {activeSection === "game-mode" && <div className="form-grid settings-form">
           <GameModeSettings
             settings={gameModeSettings}
             locale={interfaceLocale}
@@ -839,9 +839,9 @@ export function SettingsPage({
             onVoicePreparationAction={onVoicePreparationAction ?? (async () => undefined)}
             onRefreshReadiness={onRefreshReadiness ?? (async () => null)}
           />
-        </div>
+        </div>}
 
-        <div className="form-grid settings-form" hidden={activeSection !== "notifications"}>
+        {activeSection === "notifications" && <div className="form-grid settings-form">
           <div className="settings-card">
             <SettingsSwitch
               checked={backgroundConversationNotificationsEnabled}
@@ -889,8 +889,8 @@ export function SettingsPage({
               </CustomSelect>
             </label>
           </section>
-        </div>
-        <div className="form-grid settings-form" hidden={activeSection !== "developer"}>
+        </div>}
+        {activeSection === "developer" && <div className="form-grid settings-form">
           {/* Developer Tools & QA Studio Card */}
           <div className="settings-card">
             <div className="settings-card-header">
@@ -925,28 +925,28 @@ export function SettingsPage({
               }}
             />
           </div>
-        </div>
+        </div>}
         <div className="system-stack" hidden={!(["models", "backups", "maintenance", "events"] as SettingsSection[]).includes(activeSection)}>
-          <ViewActivity mode={activeSection === "models" ? "visible" : "hidden"}><div hidden={activeSection !== "models"}>
+          <VisitedPanel mode={activeSection === "models" ? "visible" : "hidden"}><div hidden={activeSection !== "models"}>
             <ModelManager
               developerMode={developerModeEnabled}
               onUnlockRequest={() => openSettingsSection("developer")}
             />
-          </div></ViewActivity>
-          <ViewActivity mode={activeSection === "backups" ? "visible" : "hidden"}><div hidden={activeSection !== "backups"}><BackupControls /></div></ViewActivity>
-          <ViewActivity mode={activeSection === "maintenance" ? "visible" : "hidden"}><div hidden={activeSection !== "maintenance"}>
+          </div></VisitedPanel>
+          <VisitedPanel mode={activeSection === "backups" ? "visible" : "hidden"}><div hidden={activeSection !== "backups"}><BackupControls /></div></VisitedPanel>
+          <VisitedPanel mode={activeSection === "maintenance" ? "visible" : "hidden"}><div hidden={activeSection !== "maintenance"}>
             <SystemMaintenance
               developerMode={developerModeEnabled}
               onUnlockRequest={() => openSettingsSection("developer")}
             />
-          </div></ViewActivity>
-          <ViewActivity mode={activeSection === "events" ? "visible" : "hidden"}><div hidden={activeSection !== "events"}>
+          </div></VisitedPanel>
+          <VisitedPanel mode={activeSection === "events" ? "visible" : "hidden"}><div hidden={activeSection !== "events"}>
             <EventsPage events={events} onRefreshEvents={onRefreshEvents} compact />
-          </div></ViewActivity>
+          </div></VisitedPanel>
         </div>
 
         {activeSection === "developer" && developerModeEnabled && <SystemMaintenance technical developerMode />}
-        <ViewActivity mode={activeSection === "avatar" || activeSection === "developer" && developerModeEnabled ? "visible" : "hidden"}><div hidden={activeSection !== "avatar" && !(activeSection === "developer" && developerModeEnabled)}>
+        <VisitedPanel mode={activeSection === "avatar" || activeSection === "developer" && developerModeEnabled ? "visible" : "hidden"}><div hidden={activeSection !== "avatar" && !(activeSection === "developer" && developerModeEnabled)}>
           <AvatarControls diagnostics={activeSection === "developer"}
             avatarStatus={avatarStatus}
             avatarEngine={settings.avatar_engine ?? "2d"}
@@ -963,9 +963,9 @@ export function SettingsPage({
             onSettingsChanged={onSettingsChanged}
             onOpenQaStudio={onOpenQaStudio}
           />
-        </div></ViewActivity>
+        </div></VisitedPanel>
 
-        <ViewActivity mode={activeSection === "environment" || activeSection === "internet" ? "visible" : "hidden"}><div className="form-grid settings-form" hidden={activeSection !== "environment" && activeSection !== "internet"}>
+        <VisitedPanel mode={activeSection === "environment" || activeSection === "internet" ? "visible" : "hidden"}><div className="form-grid settings-form" hidden={activeSection !== "environment" && activeSection !== "internet"}>
           <EnvironmentSettings section={activeSection === "internet" ? "search" : "context"}
             onDirtyChange={setCityDirty}
             onOpenNotifications={() => openSettingsSection("notifications")}
@@ -974,13 +974,13 @@ export function SettingsPage({
             onSaveSetting={saveEnvironmentSetting}
             onOpenApiKeys={() => openSettingsSection("api-keys", "credential-deepseek")}
           />
-        </div></ViewActivity>
+        </div></VisitedPanel>
 
-        {(visitedAnalytics || activeSection === "token-usage") && <ViewActivity mode={activeSection === "token-usage" ? "visible" : "hidden"}>
+        <VisitedPanel mode={activeSection === "token-usage" ? "visible" : "hidden"}>
           <div hidden={activeSection !== "token-usage"}>
             <Suspense fallback={<LoadingRing className="page-loading" />}><TokenAnalyticsSettings /></Suspense>
           </div>
-        </ViewActivity>}
+        </VisitedPanel>
 
         <div className="form-grid settings-form" hidden={!["conversation", "voice", "voice-devices", "voice-recognition", "memory", "developer"].includes(activeSection)}>
           {/* VOICE: Synthesis Card */}
@@ -1066,7 +1066,7 @@ export function SettingsPage({
           </div>
 
           {/* VOICE-DEVICES: Devices Card */}
-          <div className="settings-card" hidden={activeSection !== "voice-devices"}>
+          <VisitedPanel mode={activeSection === "voice-devices" ? "visible" : "hidden"}><div className="settings-card" hidden={activeSection !== "voice-devices"}>
 
 
             <div className="settings-card-grid">
@@ -1171,7 +1171,7 @@ export function SettingsPage({
               </MaterialButton>
               {audioDevicesMessage && <small role="status">{audioDevicesMessage}</small>}
             </div>
-          </div>
+          </div></VisitedPanel>
 
           {/* VOICE-RECOGNITION: VAD Card */}
           <div className="settings-card" hidden={activeSection !== "developer" || !developerModeEnabled}>
@@ -1559,7 +1559,7 @@ export function SettingsPage({
 
           {/* MEMORY: Long-term Memory Card */}
 
-          <div className="settings-card" hidden={activeSection !== "memory"}>
+          {activeSection === "memory" && <div className="settings-card">
             <div className="settings-card-header">
               <div className="settings-card-header-main">
                 <div className="settings-card-title-group">
@@ -1598,7 +1598,7 @@ export function SettingsPage({
                 saveRuntimeSetting({ memory_incognito: checked }, () => setMemoryIncognito(previousValue));
               }}
             /></div>
-          </div>
+          </div>}
         </div>
 
       </div>
@@ -1606,3 +1606,13 @@ export function SettingsPage({
   );
 }
 
+
+
+// Activity preserves local drafts after navigation. Defer the initial mount
+// so opening settings does not construct every hidden panel and its controls.
+function VisitedPanel({ mode, children }: { mode: "visible" | "hidden"; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(mode === "visible");
+  useEffect(() => { if (mode === "visible") setVisited(true); }, [mode]);
+  if (!visited && mode === "hidden") return null;
+  return <ViewActivity mode={mode}>{children}</ViewActivity>;
+}

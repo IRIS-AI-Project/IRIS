@@ -459,14 +459,7 @@ async fn voice_mute(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> H
     let muted = body["muted"]
         .as_bool()
         .ok_or_else(|| HttpError::invalid("muted boolean required"))?;
-    core.voice.shared.set_muted(muted);
-    let mut patch = Map::new();
-    patch.insert("voice_muted".into(), json!(muted));
-    let _ = core.patch_settings(patch).await;
-    let state = core.voice.state_json();
-    core.events
-        .publish("voice.state", "info", "Microphone mute updated", state.clone());
-    Ok(Json(state))
+    Ok(Json(core.set_voice_muted(muted).await?))
 }
 
 async fn voice_volume(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
@@ -474,10 +467,9 @@ async fn voice_volume(State(core): State<Arc<Core>>, Json(body): Json<Value>) ->
         .as_f64()
         .ok_or_else(|| HttpError::invalid("volume number required"))?;
     let clamped = vol.clamp(0.0, 1.5);
-    core.voice.shared.set_volume(clamped as f32);
     let mut patch = Map::new();
     patch.insert("voice_volume".into(), json!(clamped));
-    let _ = core.patch_settings(patch).await;
+    core.patch_settings(patch).await?;
     Ok(Json(core.voice.state_json()))
 }
 
@@ -617,7 +609,7 @@ async fn avatar_overlay_put(State(core): State<Arc<Core>>, Json(body): Json<Valu
             }
         }
     }
-    let _ = core.patch_settings(patch).await;
+    core.patch_settings(patch).await?;
     let overlay = avatar_overlay_get(State(core.clone())).await?;
     core.avatar.broadcast("overlay.updated", overlay.0.clone());
     core.events.publish("avatar.overlay_updated", "info", "Avatar overlay updated", overlay.0.clone());
@@ -716,12 +708,13 @@ async fn avatar_socket(
     }))
 }
 
-struct WsInputGuard(Arc<crate::voice::VoiceRuntime>);
+struct WsInputGuard(Arc<crate::voice::VoiceRuntime>, Arc<crate::models::Models>);
 impl Drop for WsInputGuard {
     fn drop(&mut self) {
         self.0
             .ws_input_sessions
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.1.voice_session_ended();
         if !self.0.is_any_voice_active() && !self.0.is_browser_speaking() {
             self.0.set_phase(iris_ipc::IrisBloomPhase::Idle, false);
         }
@@ -972,7 +965,7 @@ async fn voice_input_socket(
     core.voice
         .ws_input_sessions
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let _ws_guard = WsInputGuard(core.voice.clone());
+    let _ws_guard = WsInputGuard(core.voice.clone(), core.models.clone());
     Ok(socket
         .max_message_size(256 * 1024)
         .on_upgrade(move |mut socket| async move {
@@ -988,6 +981,9 @@ async fn voice_input_socket(
                     _ = shutdown.cancelled() => break,
                     frame = socket.recv() => match frame {
                         Some(Ok(Message::Binary(bytes))) if started => {
+                            if core.voice.shared.is_muted() {
+                                continue;
+                            }
                             if bytes.len() % 2 != 0 {
                                 core.voice.update_diagnostics(|d| {
                                     d.errors += 1;

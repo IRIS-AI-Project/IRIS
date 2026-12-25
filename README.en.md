@@ -1,6 +1,6 @@
 <a id="top"></a>
 
-**Local test build 0.10.0-rc.1.** Windows 10/11 x64 with WebView2 runs the Rust core on CPU without Python, PyTorch, Unity or developer tools. Check SHA256SUMS.txt and run the unsigned installer in a disposable VM. Text chat requires a provider key for replies. Voice and E5 downloads are optional. Choose Iris Pixel, Bloom or no avatar. Back up the entire test profile before upgrading. Live audio, GPU, upgrade and removal still need qualification. Download links and measurements below refer to the published 0.9.1 release.
+**Local test build 0.10.0-rc.3.** Windows 10/11 x64 with WebView2 runs the Rust core on CPU without Python, PyTorch, Unity or developer tools. Check SHA256SUMS.txt and run the unsigned installer in a disposable VM. Text chat requires a provider key for replies. Voice and E5 downloads are optional. Choose Iris Pixel, Bloom or no avatar. Back up the entire test profile before upgrading. Live audio, GPU, upgrade and removal still need qualification. Download links and measurements below refer to the published 0.9.1 release.
 
 
 <div align="right">

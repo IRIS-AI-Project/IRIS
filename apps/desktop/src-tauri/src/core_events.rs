@@ -132,6 +132,7 @@ fn handle_event(app: &AppHandle, event: &serde_json::Value) {
         .or_else(|| event["type"].as_str())
         .unwrap_or("");
     match kind {
+        "ui.open_programs" => crate::programs::open(app),
         "ui.open_main" => {
             crate::show_or_create_main_window(app);
         }
@@ -141,8 +142,10 @@ fn handle_event(app: &AppHandle, event: &serde_json::Value) {
                 .and_then(|w| w.is_focused().ok())
                 .unwrap_or(false);
             if !main_focused {
-                let body = event["payload"]["title"]
+                let body = event["metadata"]["title"]
                     .as_str()
+                    .or_else(|| event["metadata"]["text"].as_str())
+                    .or_else(|| event["payload"]["title"].as_str())
                     .or_else(|| event["payload"]["text"].as_str())
                     .or_else(|| event["message"].as_str())
                     .unwrap_or("Напоминание Iris");

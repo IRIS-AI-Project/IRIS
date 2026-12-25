@@ -102,7 +102,6 @@ pub struct PhysicsView {
 }
 #[derive(Clone)]
 struct Gesture {
-    kind: String,
     cursor: (f64, f64),
     rect: Rect,
 }
@@ -113,6 +112,7 @@ struct Inner {
     regions: Vec<Rect>,
     gesture: Option<Gesture>,
     active: bool,
+    destroyed: bool,
     click_through: Option<bool>,
     hovered: Option<bool>,
     last_cursor: Option<(f64, f64)>,
@@ -371,6 +371,7 @@ pub fn create_host(app: &AppHandle) -> Result<(), String> {
         let mut inner = state.inner.lock().unwrap();
         let was_active = inner.active;
         inner.active = true;
+        inner.destroyed = false;
         !was_active
     };
     state.wake_polling.notify_one();
@@ -384,13 +385,13 @@ pub fn create_host(app: &AppHandle) -> Result<(), String> {
             let mut watch = surfaces::WindowWatch::default();
             loop {
                 let state = app.state::<DesktopAvatarState>();
-                if app.get_webview_window("desktop_avatar").is_none() {
-                    state.polling.store(false, Ordering::SeqCst);
-                    break;
-                }
                 {
                     let mut inner = state.inner.lock().unwrap();
                     while !inner.active || !inner.config.visible {
+                        if inner.destroyed {
+                            state.polling.store(false, Ordering::SeqCst);
+                            return;
+                        }
                         #[cfg(windows)]
                         watch.track(None);
                         inner = state.wake_polling.wait(inner).unwrap();
@@ -737,6 +738,10 @@ pub async fn configure_desktop_avatar(
     app: AppHandle,
     config: Config,
 ) -> Result<Option<Geometry>, String> {
+    let mut config = config;
+    if app.state::<DesktopState>().tray_window.temporary_pixel.load(Ordering::SeqCst) {
+        config.visible = true;
+    }
     let visible = config.visible;
     if !matches!(config.desktop_mode.as_str(), "waist" | "full_body") {
         return Err("Unknown desktop avatar mode".into());
@@ -865,7 +870,6 @@ pub fn begin_desktop_avatar_transform(
             inner.last_edge_scan = None;
         } else if let Some(g) = &inner.geometry {
             inner.gesture = Some(Gesture {
-                kind,
                 cursor: (p.x as f64, p.y as f64),
                 rect: g.rect,
             });
@@ -923,9 +927,11 @@ pub fn destroy_host(app: &AppHandle) {
     if let Some(host) = app.get_webview_window("desktop_avatar") {
         let _ = host.destroy();
     }
-    if let Ok(mut inner) = app.state::<DesktopAvatarState>().inner.lock() {
-        inner.active = false;
+    let state = app.state::<DesktopAvatarState>();
+    if let Ok(mut inner) = state.inner.lock() {
+        *inner = Inner { destroyed: true, ..Default::default() };
     }
+    state.wake_polling.notify_all();
 }
 
 #[cfg(test)]

@@ -129,7 +129,6 @@ enum TestPose {
     Curious,
     Shy,
     Rest(f32),
-    Huddle,
     Busy,
 }
 impl Scene {
@@ -172,10 +171,6 @@ impl Scene {
                     input.grip.get_or_insert(V(0.57, -0.31, 0.));
                 }
                 TestPose::Rest(rest) => input.rest = rest,
-                TestPose::Huddle => {
-                    input.rest = 1.;
-                    input.huddle = true;
-                }
                 TestPose::Busy => input.busy = true,
             }
             if *remaining <= 0. {
@@ -193,7 +188,11 @@ impl Scene {
             pt.y,
             q(radius),
             i32::from(on_ground),
-            if clearance.is_finite() { q(clearance) } else { i32::MAX },
+            if clearance.is_finite() {
+                q(clearance)
+            } else {
+                i32::MAX
+            },
             q(self.life.turn),
             q(self.life.angle),
             q(self.life.pitch),
@@ -204,7 +203,10 @@ impl Scene {
             q(self.life.eyes[0].aperture + self.life.eyes[1].aperture),
             q(self.life.opening[0] + self.life.opening[2] + self.life.opening[5]),
             q(self.life.fold[0] + self.life.fold[3] + self.life.fold[5]),
-            q(self.life.core_offset.0 + self.life.core_offset.1 + self.life.tint.0 + self.life.heart),
+            q(self.life.core_offset.0
+                + self.life.core_offset.1
+                + self.life.tint.0
+                + self.life.heart),
         ];
         if self.last_frame_sig == Some(sig) {
             return;
@@ -592,6 +594,7 @@ pub struct Bloom {
     music: music::Listener,
     music_enabled: bool,
     speech_tail_until: Option<Instant>,
+    iris_active: bool,
     rest: f32,
 }
 struct MenuScene {
@@ -613,7 +616,7 @@ impl Bloom {
             5 => scene.life.wake(),
             6 => scene.test = Some((TestPose::Shy, 3.)),
             7 => scene.test = Some((TestPose::Rest(0.48), 6.)),
-            8 => scene.test = Some((TestPose::Huddle, 8.)),
+            8 => scene.life.curl_bud(8.),
             9 => {
                 scene.life.wake();
                 scene.test = Some((TestPose::Rest(0.), 3.));
@@ -643,6 +646,7 @@ impl Bloom {
             music: Default::default(),
             music_enabled,
             speech_tail_until: None,
+            iris_active: false,
             rest: 0.,
         }
     }
@@ -650,6 +654,20 @@ impl Bloom {
         self.music_enabled = enabled;
         if !enabled {
             self.music.stop();
+        }
+    }
+
+    /// Play a short, reversible bud pose on the desktop.
+    pub fn curl_bud(&mut self, seconds: f32) {
+        if let Some(d) = &mut self.desktop {
+            d.scene.life.curl_bud(seconds);
+        }
+    }
+
+    /// Respond warmly to an explicit user interaction.
+    pub fn greet(&mut self) {
+        if let Some(d) = &mut self.desktop {
+            d.scene.life.preview_heart();
         }
     }
     pub fn set_adaptation(&mut self, enabled: bool) -> io::Result<()> {
@@ -912,11 +930,15 @@ impl Bloom {
         }
         let iris_speaking = iris_state.is_some_and(|s| s.iris_speaking);
         let iris_busy = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Processing);
-        let iris_sleeping = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Sleeping);
-        let iris_interrupted = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Interrupted);
-        let iris_listening = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Listening);
+        let iris_sleeping =
+            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Sleeping);
+        let iris_interrupted =
+            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Interrupted);
+        let iris_listening =
+            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Listening);
         let iris_energy = iris_state.map_or(0., |s| s.speech_energy.clamp(0., 1.));
-        let music_suppressed = iris_speaking || self.speech_tail_until.is_some_and(|t| Instant::now() < t);
+        let music_suppressed =
+            iris_speaking || self.speech_tail_until.is_some_and(|t| Instant::now() < t);
         if iris_speaking {
             self.speech_tail_until = Some(Instant::now() + std::time::Duration::from_millis(600));
         }
@@ -944,18 +966,22 @@ impl Bloom {
             0.
         };
         let effective_busy = busy || iris_busy;
-        let effective_rest = if effective_busy || iris_speaking || iris_listening || iris_interrupted {
-            0.
-        } else if iris_sleeping {
-            self.rest.max(0.85)
-        } else {
-            self.rest
-        };
-        if (iris_speaking || iris_listening || iris_interrupted)
+        let effective_rest =
+            if effective_busy || iris_speaking || iris_listening || iris_interrupted {
+                0.
+            } else if iris_sleeping {
+                self.rest.max(0.85)
+            } else {
+                self.rest
+            };
+        let iris_active = iris_speaking || iris_listening || iris_interrupted;
+        if iris_active
+            && !self.iris_active
             && let Some(d) = &mut self.desktop
         {
             d.scene.life.wake();
         }
+        self.iris_active = iris_active;
         let input = Input {
             traits: self.memory.traits(),
             initiative: match autonomy {
@@ -967,7 +993,11 @@ impl Bloom {
             busy: effective_busy,
             voice,
             reduced: !motion,
-            rest: if effective_busy || voice > 0.15 { 0. } else { effective_rest },
+            rest: if effective_busy || voice > 0.15 {
+                0.
+            } else {
+                effective_rest
+            },
             ..Default::default()
         };
         if let Some(d) = &mut self.desktop {

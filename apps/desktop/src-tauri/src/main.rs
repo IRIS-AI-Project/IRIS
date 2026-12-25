@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
-    collections::HashSet,
     env,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -26,6 +25,9 @@ mod shortcut_preferences;
 use shortcut_preferences::{get_shortcut_preferences, set_shortcut_preferences, set_shortcut_recording, ShortcutPreferences};
 
 mod core_events;
+mod programs;
+mod tray_window;
+use tray_window::{confirm_main_hide, request_hide_main_to_tray};
 mod window_preferences;
 mod desktop_avatar;
 mod game_mode;
@@ -71,9 +73,7 @@ impl Default for AvatarPlacement {
 #[serde(rename_all = "snake_case")]
 enum AvatarLifecyclePhase {
     Disabled,
-    NotConfigured,
     Starting,
-    Warming,
     Ready,
     Failed,
 }
@@ -116,7 +116,7 @@ struct DesktopState {
     closing_requested: AtomicBool,
     maintenance: Mutex<()>,
     ui_draft: Mutex<Option<serde_json::Value>>,
-    hide_in_progress: AtomicBool,
+    tray_window: tray_window::TrayWindow,
     bloom_process: Mutex<Option<Child>>,
 }
 
@@ -156,7 +156,7 @@ impl DesktopState {
             closing_requested: AtomicBool::new(false),
             maintenance: Mutex::new(()),
             ui_draft: Mutex::new(None),
-            hide_in_progress: AtomicBool::new(false),
+            tray_window: tray_window::TrayWindow::default(),
             bloom_process: Mutex::new(None),
         }
     }
@@ -490,7 +490,11 @@ impl DesktopState {
         }
         self.stop_bloom_host();
         let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
-        if placement == AvatarPlacement::DesktopOverlay && visible {
+        let temporary = placement == AvatarPlacement::InApp
+            && self.tray_window.hidden.load(Ordering::SeqCst)
+            && avatar_in_app_visible_from_settings(&desktop_data_root(&self.root));
+        self.tray_window.temporary_pixel.store(temporary, Ordering::SeqCst);
+        if temporary || (placement == AvatarPlacement::DesktopOverlay && visible) {
             desktop_avatar::create_host(app)?;
         } else {
             desktop_avatar::destroy_host(app);
@@ -557,9 +561,6 @@ impl DesktopState {
             .avatar_lifecycle
             .lock()
             .map_err(|_| "avatar lifecycle mutex poisoned")?;
-        if placement == AvatarPlacement::InApp {
-            desktop_avatar::detach(app);
-        }
         let _ = self.start_avatar_locked(app, placement)?;
         self.avatar_host_status()
     }
@@ -581,7 +582,7 @@ impl DesktopState {
             .avatar_lifecycle
             .lock()
             .map_err(|_| "avatar lifecycle mutex poisoned")?;
-        if self.safe_mode.load(Ordering::SeqCst) {
+        if self.safe_mode.load(Ordering::SeqCst) || self.avatar_suspended_for_game.load(Ordering::SeqCst) || self.is_closing() {
             return Ok(false);
         }
         let engine = avatar_engine_from_settings(&desktop_data_root(&self.root));
@@ -607,11 +608,16 @@ impl DesktopState {
         if configured_placement == AvatarPlacement::InApp {
             let next = !avatar_in_app_visible_from_settings(&desktop_data_root(&self.root));
             avatar_in_app_visibility_request(&self.runtime(), next)?;
+            if self.tray_window.hidden.load(Ordering::SeqCst) {
+                self.start_avatar_locked(app, configured_placement)?;
+            }
             let _ = app.emit("desktop-avatar-visibility", next);
             return Ok(next);
         }
         let next = !avatar_overlay_visible_from_settings(&desktop_data_root(&self.root));
         avatar_overlay_visibility_request(&self.runtime(), next)?;
+        // A hidden overlay may have no WebView left to receive the WS event.
+        self.start_avatar_locked(app, configured_placement)?;
         Ok(next)
     }
 
@@ -633,7 +639,8 @@ impl DesktopState {
             return Err("IrisTiny.exe not found for Bloom avatar mode".into());
         };
         let mut cmd = Command::new(&exe);
-        cmd.arg("--avatar-host");
+        cmd.arg("--avatar-host")
+            .env("NEUROASIST_APP_DATA_DIR", desktop_data_root(&self.root));
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
         }
@@ -686,10 +693,10 @@ impl DesktopState {
 
 fn start_avatar_with_retries(app: AppHandle, placement: AvatarPlacement) {
     let state = app.state::<DesktopState>();
-    if avatar_placement_from_settings(&desktop_data_root(&state.root)) != placement {
-        return;
-    }
     for attempt in 0..5 {
+        if avatar_placement_from_settings(&desktop_data_root(&state.root)) != placement {
+            return;
+        }
         let outcome = {
             let Ok(_guard) = state.maintenance.lock() else { break; };
             if state.closing_requested.load(Ordering::SeqCst) { break; }
@@ -820,22 +827,6 @@ async fn export_backup(app: AppHandle, name: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn confirm_main_hide(app: AppHandle, draft: Option<serde_json::Value>) {
-    let state = app.state::<DesktopState>();
-    if let Ok(mut slot) = state.ui_draft.lock() {
-        *slot = draft.clone();
-    }
-    if let Some(payload) = draft {
-        let runtime = state.runtime();
-        let body = payload.to_string();
-        thread::spawn(move || {
-            let _ = core_request_body(&runtime, "PUT", "/ui/state", &body);
-        });
-    }
-    finish_destroy_main_window(&app);
-}
-
-#[tauri::command]
 fn take_ui_draft(app: AppHandle) -> Option<serde_json::Value> {
     app.state::<DesktopState>()
         .ui_draft
@@ -850,75 +841,13 @@ async fn configure_avatar_engine(app: AppHandle, engine: String) -> Result<Avata
         return Err("Unsupported avatar engine".into());
     }
     let state = app.state::<DesktopState>();
-    let runtime = state.runtime();
-    let body = format!(r#"{{"avatar_engine":"{engine}"}}"#);
-    let _ = core_request_body(&runtime, "PATCH", "/settings/runtime", &body);
-    let placement = avatar_placement_from_settings(&desktop_data_root(&state.root));
-    if engine == "none" {
-        state.stop_bloom_host();
-        desktop_avatar::destroy_host(&app);
-        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Disabled, None);
-    } else if engine == "bloom" {
-        desktop_avatar::destroy_host(&app);
-        state.start_bloom_host(&app)?;
-        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
-    } else {
-        state.stop_bloom_host();
-        let visible = avatar_overlay_visible_from_settings(&desktop_data_root(&state.root));
-        if placement == AvatarPlacement::DesktopOverlay && visible {
-            desktop_avatar::create_host(&app)?;
-        } else {
-            desktop_avatar::destroy_host(&app);
-        }
-        state.set_avatar_lifecycle(&app, AvatarLifecyclePhase::Ready, None);
+    // The settings page has already persisted the engine. A delayed request
+    // must not overwrite a newer choice, or bypass safe/game mode.
+    let root = desktop_data_root(&state.root);
+    if avatar_engine_from_settings(&root) != engine {
+        return Err("Настройка аватара изменилась. Обновите страницу настроек.".into());
     }
-    state.avatar_host_status()
-}
-
-fn finish_destroy_main_window(app: &AppHandle) {
-    let state = app.state::<DesktopState>();
-    if state.is_closing() {
-        return;
-    }
-    state.hide_in_progress.store(false, Ordering::SeqCst);
-    // Detach embedded Unity avatar if attached to main window before destroying it.
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.destroy();
-    }
-    // Close secondary WebView2 windows that aren't needed in tray mode so WebView2 releases RAM.
-    if let Some(qa) = app.get_webview_window("qa_studio") {
-        let _ = qa.destroy();
-    }
-    if let Some(ed) = app.get_webview_window("text_editor") {
-        let _ = ed.destroy();
-    }
-    let engine = avatar_engine_from_settings(&desktop_data_root(&state.root));
-    if engine != "2d" || !avatar_overlay_visible_from_settings(&desktop_data_root(&state.root)) {
-        desktop_avatar::destroy_host(app);
-    }
-}
-
-fn request_hide_main_to_tray(app: &AppHandle) {
-    let state = app.state::<DesktopState>();
-    if state.is_closing() {
-        return;
-    }
-    if state.hide_in_progress.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("desktop-prepare-hide", ());
-    }
-    let handle = app.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(400));
-        if handle.state::<DesktopState>().hide_in_progress.load(Ordering::SeqCst) {
-            let _ = handle.run_on_main_thread({
-                let inner = handle.clone();
-                move || finish_destroy_main_window(&inner)
-            });
-        }
-    });
+    state.configure_avatar_placement(&app, avatar_placement_from_settings(&root))
 }
 
 #[tauri::command]
@@ -1100,6 +1029,7 @@ fn search_keyring_account(provider: &str) -> Result<&'static str, String> {
 #[cfg(test)]
 mod search_credential_tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn search_keys_have_separate_accounts_and_reject_arbitrary_names() {
@@ -1217,8 +1147,12 @@ async fn is_qa_studio_open(app: AppHandle) -> bool {
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            show_or_create_main_window(app)
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|arg| arg == "--programs") {
+                programs::open(app);
+            } else {
+                show_or_create_main_window(app);
+            }
         }))
         .on_window_event(|window, event| {
             if matches!(window.label(), "text_editor" | "desktop_avatar") {
@@ -1269,6 +1203,7 @@ fn main() {
         .setup(|app| {
             let state = DesktopState::new();
             app.manage(state);
+            app.manage(programs::Programs::new());
             app.manage(DesktopAvatarState::default());
             app.manage(game_mode::GameMode::default());
             app.manage(text_editor::EditorState::default());
@@ -1318,6 +1253,10 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            programs::take_programs_request,
+            programs::list_programs,
+            programs::find_packages,
+            programs::program_action,
             game_mode::get_game_mode_status,
             game_mode::set_manual_model_unload,
             game_mode::list_game_mode_apps,
@@ -1429,14 +1368,15 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_or_create_main_window(app),
+            "programs" => programs::open(app),
             "voice-toggle" => {
                 let handle = app.clone();
                 thread::spawn(move || {
                     let rt = handle.state::<DesktopState>().runtime();
-                    let active = core_request_json(&rt, "GET", "/voice/state")
+                    let Some(active) = core_request_json(&rt, "GET", "/voice/state")
                         .ok()
                         .and_then(|v| v["active"].as_bool())
-                        .unwrap_or(false);
+                    else { return };
                     let path = if active { "/voice/stop" } else { "/voice/start" };
                     let _ = core_request_json(&rt, "POST", path);
                 });
@@ -1445,10 +1385,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 let handle = app.clone();
                 thread::spawn(move || {
                     let rt = handle.state::<DesktopState>().runtime();
-                    let muted = core_request_json(&rt, "GET", "/voice/state")
+                    let Some(muted) = core_request_json(&rt, "GET", "/voice/state")
                         .ok()
                         .and_then(|v| v["muted"].as_bool())
-                        .unwrap_or(false);
+                    else { return };
                     let body = format!(r#"{{"muted":{}}}"#, !muted);
                     let _ = core_request_body(&rt, "POST", "/voice/mute", &body);
                 });
@@ -1502,6 +1442,11 @@ fn set_tray_model_unload(app: &AppHandle, profile: Option<game_mode::Profile>) {
 pub(crate) fn show_or_create_main_window(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        let state = handle.state::<DesktopState>();
+        if state.is_closing() { return; }
+        if state.tray_window.reopen() {
+            tray_window::refresh_pixel(&handle);
+        }
         if let Some(window) = handle.get_webview_window("main") {
             let _ = window.unminimize();
             let _ = window.show();
@@ -1532,6 +1477,7 @@ fn restart_in_safe_mode(app: &AppHandle) {
         let Ok(_guard) = state.maintenance.lock() else { return; };
         if state.runtime().core_status == "closing" { return; }
         state.enable_safe_mode();
+        state.stop_bloom_host();
         let locale = interface_locale_from_settings(&desktop_data_root(&state.root));
         let _ = set_interface_locale(handle.clone(), locale);
         desktop_avatar::detach(&handle);
@@ -1658,26 +1604,26 @@ fn resolve_bloom_executable(root: &PathBuf, app: &AppHandle) -> Option<PathBuf> 
     None
 }
 
-fn configure_rust_core_env(command: &mut Command, rust_exe: &PathBuf, root: &PathBuf) {
-    if env::var_os("IRIS_MODEL_WORKER").is_none() {
-        if let Some(parent) = rust_exe.parent() {
-            let sibling = parent.join("iris-model.exe");
-            if sibling.exists() {
-                command.env("IRIS_MODEL_WORKER", sibling);
-            }
-        }
-    }
-    if env::var_os("ORT_DYLIB_PATH").is_none() {
-        if let Some(parent) = rust_exe.parent() {
-            let dll = parent.join("onnxruntime.dll");
-            if dll.exists() {
-                command.env("ORT_DYLIB_PATH", dll);
-            }
-        } else {
-            let dll = root.join("artifacts").join("iris-model-runtime").join("onnxruntime.dll");
-            if dll.exists() {
-                command.env("ORT_DYLIB_PATH", dll);
-            }
+fn configure_rust_core_env(command: &mut Command, rust_exe: &std::path::Path, root: &std::path::Path) {
+    // Packaged builds use siblings of Core. In a source checkout each crate
+    // has its own target directory and the pinned assets are staged separately.
+    let Some(parent) = rust_exe.parent() else { return };
+    let assets = root.join("artifacts/iris-model-runtime");
+    let dev = cfg!(debug_assertions) && root.join("apps/iris-model/Cargo.toml").is_file();
+    let profile = if parent.ends_with("debug") { "debug" } else { "release" };
+    let worker = root.join("apps/iris-model/target").join(profile).join("iris-model.exe");
+    for (key, file, fallback) in [
+        ("IRIS_MODEL_WORKER", "iris-model.exe", worker),
+        ("ORT_DYLIB_PATH", "onnxruntime.dll", assets.join("onnxruntime.dll")),
+        ("IRIS_GIGA_FRONTEND", "gigaam_v3.onnx", assets.join("gigaam_v3.onnx")),
+        ("IRIS_SILERO", "silero-vad/6.2.1/silero_vad.onnx", assets.join("silero-vad/6.2.1/silero_vad.onnx")),
+    ] {
+        if env::var_os(key).is_some() { continue; }
+        let bundled = parent.join(file);
+        if bundled.is_file() {
+            command.env(key, bundled);
+        } else if dev && fallback.is_file() {
+            command.env(key, fallback);
         }
     }
 }
@@ -1865,6 +1811,9 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     let voice_toggle = MenuItemBuilder::with_id("voice-toggle", voice_toggle_label).build(manager)?;
     let voice_mute = MenuItemBuilder::with_id("voice-mute", voice_mute_label).build(manager)?;
     let avatar = MenuItemBuilder::with_id("avatar", avatar_label).build(manager)?;
+    let programs = MenuItemBuilder::with_id("programs", if locale == "en" { "Programs…" } else { "Программы…" })
+        .enabled(cfg!(windows) && !manager.state::<DesktopState>().runtime().safe_mode)
+        .build(manager)?;
     let (models_label, tts_label, voice_label, all_label, restore_label) = if locale == "en" {
         (
             "Model unloading",
@@ -1893,7 +1842,7 @@ fn build_tray_menu<R: tauri::Runtime, M: Manager<R>>(
     let safe_mode = MenuItemBuilder::with_id("safe-mode", safe_mode_label).build(manager)?;
     let quit = MenuItemBuilder::with_id("quit", quit_label).build(manager)?;
     MenuBuilder::new(manager)
-        .items(&[&show, &voice_toggle, &voice_mute, &avatar, &models, &safe_mode, &quit])
+        .items(&[&show, &programs, &voice_toggle, &voice_mute, &avatar, &models, &safe_mode, &quit])
         .build()
 }
 

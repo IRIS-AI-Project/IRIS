@@ -1,5 +1,6 @@
 export type SearchFocus = { requestId: string; id: string; query: string; section?: "all" | "commitments" };
 export type SearchDestination =
+  | { kind: "programs" }
   | { kind: "history"; focus: SearchFocus }
   | { kind: "memory"; focus: SearchFocus }
   | { kind: "setting"; section: string; focusId?: string };

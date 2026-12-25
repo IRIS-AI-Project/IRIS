@@ -18,6 +18,47 @@ const FAN_OUTER: f32 = 304.;
 const FAN_HIT_EDGE: f32 = 316.;
 const PETAL_DELAY: f32 = 0.034;
 type Item = (&'static str, u32);
+pub(super) const PROGRAMS: u32 = 2000;
+pub(super) const VOICE: u32 = 2001;
+pub(super) const MUTE: u32 = 2002;
+pub(super) const GREET: u32 = 2003;
+pub(super) const BUD: u32 = 2004;
+const COMMANDS: [(Item, [Item; 4]); 6] = [
+    (("Открыть Iris", super::panel::OPEN_IRIS), [("", 0); 4]),
+    (("Программы", PROGRAMS), [("", 0); 4]),
+    (("Разговор", VOICE), [("", 0); 4]),
+    (("Микрофон", MUTE), [("", 0); 4]),
+    (
+        ("Bloom", GREET),
+        [
+            ("Привет", GREET),
+            ("Бутон", BUD),
+            ("Отдых", super::LIE),
+            ("Встать", super::STAND),
+        ],
+    ),
+    (
+        ("Редактор", super::panel::EDITOR),
+        [
+            ("Файлы", super::panel::FILES),
+            ("Часы", super::CLOCK),
+            ("Календарь", super::CALENDAR),
+            ("Память", super::MEMORY),
+        ],
+    ),
+];
+fn layer_items(commands: bool, page: u32) -> &'static [Item] {
+    let items = if commands {
+        &COMMANDS[page as usize].1
+    } else {
+        &SECTORS[page as usize].1
+    };
+    if commands && items[0].0.is_empty() {
+        &[]
+    } else {
+        items
+    }
+}
 const SECTORS: [(Item, [Item; 4]); 6] = {
     use quick::*;
     [
@@ -88,6 +129,7 @@ pub(super) fn action_title(cmd: u32) -> String {
     }
     "Введите текст".into()
 }
+#[cfg(test)]
 fn items(page: u32) -> &'static [Item] {
     &SECTORS[page as usize].1
 }
@@ -96,6 +138,7 @@ fn fan(j: usize) -> (f32, f32) {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
+    Layer,
     Result(u32),
     Core,
     Sector(u32),
@@ -200,6 +243,7 @@ pub struct Palette {
     down: Option<Hit>,
     selected: bool,
     dirty: bool,
+    commands: bool,
 }
 impl Drop for Palette {
     fn drop(&mut self) {
@@ -238,6 +282,7 @@ impl Palette {
             down: None,
             selected: false,
             dirty: true,
+            commands: false,
         })
     }
     pub fn open(&mut self) -> io::Result<()> {
@@ -281,6 +326,7 @@ impl Palette {
             self.sectors = Default::default();
             self.fans.clear();
             self.page = None;
+            self.commands = false;
         }
         self.closing = false;
         self.visible = true;
@@ -329,6 +375,9 @@ impl Palette {
     fn hit(&self, p: POINT) -> Option<Hit> {
         let dx = (p.x - self.anchor.x) as f32 / self.scale;
         let dy = (p.y - self.anchor.y) as f32 / self.scale;
+        if self.answer.is_none() && (150. ..=310.).contains(&dx) && (-310. ..=-267.).contains(&dy) {
+            return Some(Hit::Layer);
+        }
         let r = dx.hypot(dy);
         if r <= 34. {
             return Some(Hit::Core);
@@ -351,7 +400,7 @@ impl Palette {
         if let Some(page) = self.page
             && (SECTOR_EDGE..=FAN_HIT_EDGE).contains(&r)
         {
-            for j in 0..items(page).len() {
+            for j in 0..self.items(page).len() {
                 let (offset, w) = fan(j);
                 if delta(page as f32 * 60. + offset) <= w + 1. {
                     return Some(Hit::Child(page, j));
@@ -363,7 +412,14 @@ impl Palette {
     pub fn contains_cursor(&self) -> bool {
         self.visible && self.hit(win::cursor()).is_some()
     }
+    fn sectors(&self) -> &'static [(Item, [Item; 4]); 6] {
+        if self.commands { &COMMANDS } else { &SECTORS }
+    }
+    fn items(&self, page: u32) -> &'static [Item] {
+        layer_items(self.commands, page)
+    }
     fn navigate(&mut self, page: Option<u32>) {
+        let page = page.filter(|p| !self.items(*p).is_empty());
         self.page = page;
         if let Some(page) = page
             && !self.fans.iter().any(|f| f.page == page)
@@ -391,10 +447,17 @@ impl Palette {
                     return Some(0);
                 }
                 match hit? {
-                    Hit::Core => Some(quick::ASK),
+                    Hit::Layer => {
+                        self.commands = !self.commands;
+                        self.page = None;
+                        self.fans.clear();
+                        self.dirty = true;
+                        Some(0)
+                    }
+                    Hit::Core => Some(if self.commands { panel::OPEN_IRIS } else { quick::ASK }),
                     Hit::Result(cmd) => Some(cmd),
-                    Hit::Sector(i) => Some(SECTORS[i as usize].0.1),
-                    Hit::Child(page, j) => Some(items(page)[j].1),
+                    Hit::Sector(i) => Some(self.sectors()[i as usize].0.1),
+                    Hit::Child(page, j) => Some(self.items(page)[j].1),
                 }
             }
             WM_RBUTTONUP => Some(quick::RESET),
@@ -410,10 +473,14 @@ impl Palette {
         self.open_time += elapsed;
         let dt = if motion { elapsed } else { 1. };
         let cursor = win::cursor();
-        if self.answer.is_none() && !self.closing && self.down.is_none() {
+        if self.answer.is_none()
+            && !self.closing
+            && self.down.is_none()
+            && self.hit(cursor) != Some(Hit::Layer)
+        {
             let dx = (cursor.x - self.anchor.x) as f32 / self.scale;
             let dy = (cursor.y - self.anchor.y) as f32 / self.scale;
-            let next = hover_page(self.page, dx, dy);
+            let next = hover_page(self.page, dx, dy).filter(|p| !self.items(*p).is_empty());
             if next != self.page {
                 self.navigate(next);
             }
@@ -461,6 +528,8 @@ impl Palette {
         }
         self.fans
             .retain(|f| Some(f.page) == self.page || f.progress > 0.);
+        let sectors = self.sectors();
+        let commands = self.commands;
         let image = self.image.as_mut().unwrap();
         let side = image.size[0] as usize;
         let center = side as f32 * 0.5;
@@ -480,7 +549,7 @@ impl Palette {
             let hit = PathBuilder::from_circle(0., 0., SECTOR_EDGE).unwrap();
             fill(&mut canvas, &hit, fixed, 0, 1. / 255.);
             if let Some(page) = self.page {
-                for j in 0..items(page).len() {
+                for j in 0..layer_items(commands, page).len() {
                     let (offset, w) = fan(j);
                     fill(
                         &mut canvas,
@@ -518,16 +587,16 @@ impl Palette {
                     opacity,
                 );
                 let (u, v) = polar((57. + 0.12 * lift) * petal_zoom, a);
-                icon(
-                    &mut canvas,
-                    i,
-                    transform(center + u, center + v, petal_zoom),
-                    opacity,
-                );
+                let icon_transform = transform(center + u, center + v, petal_zoom);
+                if commands {
+                    child_icon(&mut canvas, sectors[i].0.1, icon_transform, BASE, opacity);
+                } else {
+                    icon(&mut canvas, i, icon_transform, opacity);
+                }
                 let (u, v) = polar((126. + 0.65 * lift) * petal_zoom, a);
                 self.labels.draw(
                     &mut canvas,
-                    SECTORS[i].0.0,
+                    sectors[i].0.0,
                     15.,
                     101,
                     scale,
@@ -536,6 +605,30 @@ impl Palette {
                     center + v,
                     None,
                     opacity,
+                );
+            }
+            if self.answer.is_none() {
+                let tr = transform(center + 230. * scale, center - 288. * scale, scale);
+                let mut box_path = PathBuilder::new();
+                box_path.push_rect(tiny_skia::Rect::from_xywh(-78., -20., 156., 40.).unwrap());
+                if let Some(path) = box_path.finish() {
+                    fill(&mut canvas, &path, tr, BASE, 1.);
+                }
+                self.labels.draw(
+                    &mut canvas,
+                    if self.commands {
+                        "Текст"
+                    } else {
+                        "Команды"
+                    },
+                    17.,
+                    140,
+                    scale,
+                    scale,
+                    center + 230. * scale,
+                    center - 288. * scale,
+                    Some(CREAM),
+                    1.,
                 );
             }
             if let Some(answer) = &self.answer {
@@ -572,7 +665,7 @@ impl Palette {
                 let t = f.progress;
                 let fan_zoom = if self.closing { zoom } else { scale };
                 let tr = transform(center, center, fan_zoom);
-                for (j, &(label, cmd)) in items(f.page).iter().enumerate() {
+                for (j, &(label, cmd)) in layer_items(commands, f.page).iter().enumerate() {
                     let (offset, w) = fan(j);
                     let a = f.page as f32 * 60. + offset;
                     let hover = f.glow[j];
@@ -636,6 +729,7 @@ impl Palette {
             Some(Hit::Child(p, j)) => Some(p as f32 * 60. + fan(j).0),
             Some(Hit::Result(cmd)) => Some(if cmd == 0 { 0. } else { 180. }),
             Some(Hit::Core) => None,
+            Some(Hit::Layer) => None,
             None => target.map(|i| i as f32 * 60.),
         }
         .map_or([0., 0.], |a| {
@@ -723,6 +817,44 @@ fn radial_routes() {
         }
         assert_eq!(hover_page(page, 0., 0.), None);
     }
+}
+
+#[test]
+fn command_layer_routes_without_text_actions() {
+    let mut menu = Palette::new().unwrap();
+    menu.visible = true;
+    let mut msg = MSG {
+        hwnd: menu.hwnd,
+        pt: POINT { x: 230, y: -288 },
+        message: WM_LBUTTONDOWN,
+        ..Default::default()
+    };
+    assert_eq!(menu.input(&msg), Some(0));
+    msg.message = WM_LBUTTONUP;
+    assert_eq!(menu.input(&msg), Some(0));
+    assert!(menu.commands);
+    msg.pt = menu.anchor;
+    msg.message = WM_LBUTTONDOWN;
+    assert_eq!(menu.input(&msg), Some(0));
+    msg.message = WM_LBUTTONUP;
+    let core_command = menu.input(&msg).unwrap();
+    assert_eq!(core_command, super::panel::OPEN_IRIS);
+    assert!(!quick::is_action(core_command));
+    for (i, ((_, cmd), _)) in COMMANDS.iter().enumerate() {
+        assert!(!quick::is_action(*cmd));
+        let (x, y) = polar(126., i as f32 * 60.);
+        msg.pt = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        msg.message = WM_LBUTTONDOWN;
+        assert_eq!(menu.input(&msg), Some(0));
+        msg.message = WM_LBUTTONUP;
+        assert_eq!(menu.input(&msg), Some(*cmd));
+    }
+    assert!(menu.items(0).is_empty());
+    assert_eq!(menu.items(4)[1].1, BUD);
+    assert_eq!(menu.items(5)[0].1, super::panel::FILES);
 }
 
 #[test]

@@ -233,10 +233,8 @@ impl App {
                 app.show_widget(kind)?;
             }
         }
-        app.bloom.desktop(
-            app.desktop_visible,
-            app.config.settings.avatar_position,
-        )?;
+        app.bloom
+            .desktop(app.desktop_visible, app.config.settings.avatar_position)?;
         app.bloom_tick()?;
         Ok(app)
     }
@@ -512,6 +510,33 @@ impl App {
     fn command(&mut self, command: u32) -> io::Result<()> {
         match command {
             SUMMON => self.summon()?,
+            palette::PROGRAMS => {
+                if self.ipc.is_connected() {
+                    if !self.ipc.control(iris_ipc::IpcRequest::OpenPrograms) {
+                        return Err(io::Error::other("Не удалось открыть программы в Iris"));
+                    }
+                } else {
+                    let path = match self.config.iris() {
+                        Some(path) => Some(path),
+                        None => self.select_iris()?,
+                    };
+                    if let Some(path) = path {
+                        config::launch_iris_with_args(&path, &["--programs"])?;
+                    }
+                }
+            }
+            palette::VOICE | palette::MUTE => {
+                let request = if command == palette::VOICE {
+                    iris_ipc::IpcRequest::ToggleVoice { active: None }
+                } else {
+                    iris_ipc::IpcRequest::ToggleMute { muted: None }
+                };
+                if !self.ipc.control(request) {
+                    return Err(io::Error::other("Для управления голосом запустите Iris"));
+                }
+            }
+            palette::GREET => self.bloom.greet(),
+            palette::BUD => self.bloom.curl_bud(5.),
             BLOOM_TEST_PANEL => {
                 if self.desktop_visible {
                     crate::bloom::test_panel::show(self.hwnd)?;
@@ -804,12 +829,13 @@ impl App {
             }
             panel::COMMAND => self.command(msg.wParam as u32),
             EXIT => self.command(QUIT),
-            ATTACH_AVATAR => {
-                self.bloom.desktop(true, self.config.settings.avatar_position).and_then(|_| {
+            ATTACH_AVATAR => self
+                .bloom
+                .desktop(true, self.config.settings.avatar_position)
+                .and_then(|_| {
                     self.desktop_visible = true;
                     self.bloom_tick()
-                })
-            }
+                }),
             DETACH_AVATAR => {
                 if self.hosted_by_iris {
                     unsafe { PostQuitMessage(0) };

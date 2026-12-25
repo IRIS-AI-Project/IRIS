@@ -66,6 +66,8 @@ pub enum IpcRequest {
         request_id: String,
     },
     OpenMainUi,
+    /// Navigation only. No package or execution parameters cross this boundary.
+    OpenPrograms,
     ToggleVoice {
         #[serde(default)]
         active: Option<bool>,
@@ -250,16 +252,23 @@ pub fn default_pipe_name() -> String {
             return trimmed.to_owned();
         }
     }
+    // The shell passes its resolved profile to Core. An independently
+    // started Tiny must resolve the same default even without an override.
+    let profile = std::env::var_os("NEUROASIST_APP_DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA")
+            .map(|dir| std::path::PathBuf::from(dir).join("NeuroAsist")))
+        .unwrap_or_default();
+    profile_pipe_name(&std::env::var("USERNAME").unwrap_or_default(), &profile.to_string_lossy())
+}
+
+fn profile_pipe_name(user: &str, profile: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    if let Ok(user) = std::env::var("USERNAME") {
-        hasher.update(user.to_ascii_lowercase().as_bytes());
-    }
+    hasher.update(user.to_ascii_lowercase().as_bytes());
     hasher.update(b"|");
-    if let Ok(profile) = std::env::var("NEUROASIST_APP_DATA_DIR") {
-        let normalized = profile.trim().replace('/', "\\").to_ascii_lowercase();
-        hasher.update(normalized.as_bytes());
-    }
+    let normalized = profile.trim().trim_end_matches(['/', '\\']).replace('/', "\\").to_ascii_lowercase();
+    hasher.update(normalized.as_bytes());
     let digest = hasher.finalize();
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!(r"\\.\pipe\IrisCore.v{PROTOCOL_VERSION}.{hex}")
@@ -269,6 +278,14 @@ pub fn default_pipe_name() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn profile_channel_matches_shell_and_standalone_paths() {
+        let name = profile_pipe_name("user", r"C:\Test\NeuroAsist");
+        assert_eq!(name, profile_pipe_name("USER", "c:/test/neuroasist/"));
+        assert_ne!(name, profile_pipe_name("user", "c:/test/other"));
+        assert_ne!(name, profile_pipe_name("other", "c:/test/neuroasist"));
+    }
 
     #[test]
     fn frame_roundtrip_and_bounds() {

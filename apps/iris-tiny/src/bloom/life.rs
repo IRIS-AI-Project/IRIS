@@ -158,6 +158,9 @@ pub struct Life {
     sleep_lean: Spring,
     cover: Spring,
     cover_target: f32,
+    bud: Spring,
+    bud_time: f32,
+    pub(super) bud_amount: f32,
     stir: f32,
     twitch: Spring,
     active_for: f32,
@@ -235,6 +238,12 @@ impl Life {
         self.reward = 1.;
         self.quiet = 0.;
     }
+
+    /// Briefly curl into a bud, then unfold. Repeated requests extend the pose.
+    pub(super) fn curl_bud(&mut self, seconds: f32) {
+        self.bud_time = self.bud_time.max(seconds.clamp(0.5, 12.));
+        self.active_for = self.active_for.max(0.5);
+    }
     pub(super) fn energy(&self) -> f32 {
         self.energy
     }
@@ -264,6 +273,7 @@ impl Life {
             return 100;
         }
         if self.active_for > 0.
+            || self.bud.v.abs() > 0.06
             || self.expression.heart_time > 0.
             || self.expression.heart.v.abs() > 0.1
             || self.blink < 0.09 && self.sleep.x < 0.85
@@ -286,6 +296,8 @@ impl Life {
 
     pub fn update(&mut self, dt: f32, i: Input) {
         let dt = dt.min(0.16);
+        self.bud_time = (self.bud_time - dt).max(0.);
+        let bud = f32::from(i.huddle || self.bud_time > 0.);
         let held = i.grip.is_some();
         let contact = i.impact.len();
         let excite = (i.motion * i.near).min(1.);
@@ -580,6 +592,8 @@ impl Life {
             self.petals[k].v += active * (impulse * 2.35 - acceleration.1 * 0.19 * top);
         }
         for _ in 0..n {
+            self.bud
+                .seek(bud, if bud > self.bud.x { 4.8 } else { 3.4 }, 0.96, h);
             self.delight.seek(
                 (self.reward * (1.52 + 0.26 * nature.playful)).max(gesture.relief * 0.85),
                 10.,
@@ -603,8 +617,8 @@ impl Life {
                 .seek(self.bias * agency, 2.4 * self.pace, 0.91, h);
             self.sleep
                 .seek(tired, if tired > self.sleep.x { 2.1 } else { 8. }, 0.98, h);
-            // The huddle reaction also closes the eyes, but has its own pose.
-            let nap = if i.huddle { 0. } else { tired };
+            // A bud closes its lids independently of the slower sleep pose.
+            let nap = tired * (1. - self.bud.x.clamp(0., 1.));
             self.nap
                 .seek(nap, if nap > self.nap.x { 2.1 } else { 8. }, 0.98, h);
             self.sleep_lean.seek(self.nest, 1.9, 0.99, h);
@@ -727,7 +741,7 @@ impl Life {
                 // Shyness lifts the near cheek; a huddle draws both sides in.
                 let cover = (expression.retreat.x * 0.54
                     + 0.26 * self.shy.x * (0.5 - 0.5 * side * self.fixation.0)
-                    + 0.62 * f32::from(i.huddle)
+                    + 0.88 * self.bud.x.clamp(0., 1.)
                     - 0.30 * expression.lift.x)
                     .clamp(0., 1.)
                     * body_motion
@@ -793,8 +807,11 @@ impl Life {
         // Blend the whole expression back to neutral before adding sleep motion.
         let nap = self.nap.x.clamp(0., 1.);
         let expressive = 1. - nap;
+        let bud = self.bud.x.clamp(0., 1.);
+        self.bud_amount = bud;
         self.height =
-            1. + expressive * (self.stretch.x.clamp(0.56, 1.42) - 1.) + nap * 0.013 * breath;
+            1. + expressive * (self.stretch.x.clamp(0.56, 1.42) - 1.) + nap * 0.013 * breath
+                - 0.085 * bud;
         // Let the rhythm lead while music is present. The presence envelope
         // also brings the ordinary head motion back gradually after playback.
         let idle_head = 1. - 0.55 * i.dance.content.clamp(0., 1.) * active;
@@ -817,7 +834,7 @@ impl Life {
         let frown = self.squint.x;
         let thought = self.pondering.x;
         let curious = self.curiosity.x;
-        let awake = (1. - self.sleep.x).clamp(0., 1.);
+        let awake = (1. - self.sleep.x).clamp(0., 1.) * (1. - 0.92 * bud);
         // Let surprise and physical interaction reopen the eyes as the
         // musical expression recedes. Sleep keeps its own lid motion.
         let music_expression = active
@@ -891,7 +908,7 @@ impl Life {
         ) * expressive
             + (V(self.core_lag[0].x, self.core_lag[1].x, 0.).limit(0.15) + shift * active)
                 * expressive
-            + V(0.11 * nest, weight * (0.125 - 0.009 * breath), 0.);
+            + V(0.085 * nest, weight * (0.095 - 0.009 * breath), 0.);
         self.core_squash = expressive * (0.045 * retreat - 0.095 * lift + active * i.dance.squash);
         let tilt = (7. * (lean / 0.74).clamp(-1., 1.)
             + 8. * ((lean.abs() - 0.74) / 0.26).clamp(0., 1.) * lean.signum())
@@ -988,5 +1005,47 @@ impl Life {
             p.1 * self.height,
             p.2,
         ) + d * expressive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bud_curls_and_unfolds_without_entering_sleep() {
+        let mut life = Life::new();
+        life.curl_bud(2.);
+        for _ in 0..60 {
+            life.update(1. / 60., Input::default());
+        }
+        assert!(life.bud.x > 0.9);
+        assert!(life.fold[3] > 0.3 && life.fold[4] > 0.3);
+        assert!(life.eyes[0].aperture < 0.2);
+        for _ in 0..240 {
+            life.update(1. / 60., Input::default());
+        }
+        assert!(life.bud.x.abs() < 0.02);
+        assert!(life.eyes[0].aperture > 0.5);
+    }
+
+    #[test]
+    fn sleep_and_bud_remain_finite_during_transitions() {
+        let mut life = Life::new();
+        let sleep = Input {
+            rest: 1.,
+            ..Input::default()
+        };
+        for _ in 0..360 {
+            life.update(1. / 60., sleep);
+        }
+        assert!(life.cradle > 0.9);
+        life.curl_bud(1.);
+        for _ in 0..480 {
+            life.update(1. / 60., sleep);
+            assert!(life.height.is_finite());
+            assert!(life.fold.iter().all(|v| v.is_finite()));
+        }
+        assert!(life.cradle > 0.9);
     }
 }

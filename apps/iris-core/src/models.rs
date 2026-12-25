@@ -244,17 +244,17 @@ impl Models {
         })
     }
 
-    pub fn apply_device_settings(&self, settings: &Value) {
-        if let Some(d) = settings["voice_stt_device"].as_str() {
-            if let Ok(mut g) = self.stt_device.lock() {
-                *g = d.to_owned();
+    pub fn apply_device_settings(&self, settings: &Value) -> (bool, bool) {
+        let update = |key: &str, device: &Mutex<String>| {
+            let Some(value) = settings[key].as_str() else { return false };
+            let mut current = device.lock().unwrap();
+            if *current == value {
+                return false;
             }
-        }
-        if let Some(d) = settings["voice_tts_device"].as_str() {
-            if let Ok(mut g) = self.tts_device.lock() {
-                *g = d.to_owned();
-            }
-        }
+            *current = value.to_owned();
+            true
+        };
+        (update("voice_stt_device", &self.stt_device), update("voice_tts_device", &self.tts_device))
     }
 
     fn idle_ttl(k: Kind) -> Option<Duration> {
@@ -272,6 +272,10 @@ impl Models {
         }
     }
 
+    pub(crate) fn voice_session_ended(&self) {
+        self.wake_reaper.notify_one();
+    }
+
     pub fn spawn_reaper(
         models: Arc<Self>,
         shutdown: CancellationToken,
@@ -282,15 +286,12 @@ impl Models {
             loop {
                 let mut next_wait: Option<Duration> = None;
                 let now = Instant::now();
-                let any_voice = voice_active.load(Ordering::Acquire)
+                let any_voice = || voice_active.load(Ordering::Acquire)
                     || ws_input_sessions.load(Ordering::Acquire) > 0;
                 for k in [Kind::E5, Kind::Tts, Kind::Accent] {
                     let Some(ttl) = Self::idle_ttl(k) else {
                         continue;
                     };
-                    if matches!(k, Kind::Tts | Kind::Accent) && any_voice {
-                        continue;
-                    }
                     let slot = &models.slots[k as usize];
                     let (last_used, manual, game) = {
                         let s = slot.state.lock().unwrap();
@@ -302,9 +303,25 @@ impl Models {
                     let Some(last) = last_used else {
                         continue;
                     };
+                    // Both native and WebSocket sessions wake us on exit.
+                    let in_use = || matches!(k, Kind::Tts | Kind::Accent) && any_voice();
+                    if in_use() {
+                        continue;
+                    }
                     let elapsed = now.saturating_duration_since(last);
                     if elapsed >= ttl {
                         if let Ok(mut guard) = slot.child.try_lock() {
+                            // A request may have completed after the initial snapshot.
+                            // Check again while holding the same child lock it uses.
+                            let still_idle = {
+                                let s = slot.state.lock().unwrap();
+                                !s.manual && !s.game && !in_use()
+                                    && s.last_used.is_some_and(|last| last.elapsed() >= ttl)
+                            };
+                            if !still_idle {
+                                next_wait = Some(next_wait.map_or(ttl, |w| w.min(ttl)));
+                                continue;
+                            }
                             if let Some(mut w) = guard.take() {
                                 let _ = w.child.kill().await;
                                 let mut s = slot.state.lock().unwrap();
@@ -525,6 +542,7 @@ impl Models {
                 }
             }
             Kind::Vad | Kind::Turn => Duration::from_secs(20),
+            _ if freshly_spawned => Duration::from_secs(120),
             _ => Duration::from_secs(45),
         };
         let wait_extra = async {
@@ -541,6 +559,13 @@ impl Models {
             r = exchange => r,
         };
         if result.is_err() || is_cancelled() {
+            {
+                let mut s = slot.state.lock().unwrap();
+                s.loaded = false;
+                s.last_used = None;
+                s.device = None;
+                s.fallback_reason = None;
+            }
             let _ = worker.child.kill().await;
             if is_cancelled() {
                 anyhow::bail!("cancelled");
@@ -555,7 +580,6 @@ impl Models {
                 format!("{}: {stderr_tail}", k.label())
             };
             let mut s = slot.state.lock().unwrap();
-            s.loaded = false;
             s.last_error = Some(msg.clone());
             anyhow::bail!("{msg}");
         }
@@ -618,8 +642,11 @@ impl Models {
         s.last_error = None;
         s.ttl_reaped = false;
     }
-    pub async fn game(&self, profile: Option<&str>, settings: &Value) {
+    pub async fn game(self: &Arc<Self>, profile: Option<&str>, settings: &Value) {
         self.game_inner(profile, Some(settings)).await;
+        if profile == Some("tts") {
+            self.maybe_resume_after_game(settings);
+        }
     }
     pub async fn unload_voice(self: &Arc<Self>, settings: &Value) -> Value {
         let cancel = {
@@ -653,11 +680,12 @@ impl Models {
     }
     async fn game_inner(&self, profile: Option<&str>, settings: Option<&Value>) {
         let _transition = self.transition.lock().await;
+        let tts_was_paused = self.slots[Kind::Tts as usize].state.lock().unwrap().game;
         let suspend_voice = matches!(profile, Some("voice" | "all"));
         if suspend_voice {
             let cancel = {
                 let mut p = self.prep.lock().unwrap();
-                p.resume_after_game = !p.manual_unloaded
+                p.resume_after_game |= !p.manual_unloaded
                     && !p.manual_paused
                     && matches!(
                         p.phase,
@@ -680,8 +708,13 @@ impl Models {
                 Some("voice") => k != Kind::E5,
                 _ => true,
             };
-            self.slots[k as usize].state.lock().unwrap().game = paused;
-            if paused {
+            let newly_paused = {
+                let mut s = self.slots[k as usize].state.lock().unwrap();
+                let newly_paused = paused && !s.game;
+                s.game = paused;
+                newly_paused
+            };
+            if newly_paused {
                 self.stop(k, false).await;
             }
         }
@@ -689,7 +722,7 @@ impl Models {
             let mut p = self.prep.lock().unwrap();
             p.phase = PrepPhase::Suspended;
             p.current = None;
-        } else if profile.is_none() {
+        } else {
             let mut p = self.prep.lock().unwrap();
             p.game_suspended = false;
             if p.manual_unloaded {
@@ -698,6 +731,12 @@ impl Models {
                 p.phase = PrepPhase::Paused;
             } else if p.phase == PrepPhase::Suspended || p.phase == PrepPhase::Suspending {
                 p.phase = PrepPhase::Waiting;
+            }
+            if profile.is_none() && tts_was_paused && p.phase == PrepPhase::Ready
+                && !p.manual_unloaded && !p.manual_paused
+            {
+                p.phase = PrepPhase::Waiting;
+                p.resume_after_game = true;
             }
             if let Some(s) = settings {
                 p.total = self.count_steps(s);
@@ -717,13 +756,19 @@ impl Models {
     }
     pub fn status(&self, k: Kind) -> Value {
         let slot = &self.slots[k as usize];
-        let s = slot.state.lock().unwrap();
+        let mut s = slot.state.lock().unwrap();
         let status = if s.manual || s.game {
             "suspended"
         } else if let Ok(mut g) = slot.child.try_lock() {
-            if g.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None))) {
+            if s.loaded && g.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None))) {
                 "ready"
             } else {
+                // A cancelled future or a crashed worker can drop the child
+                // without passing through the ordinary stop path.
+                s.loaded = false;
+                s.last_used = None;
+                s.device = None;
+                s.fallback_reason = None;
                 "unloaded"
             }
         } else {
@@ -750,7 +795,7 @@ impl Models {
         k: Kind,
         extra_cancel: Option<&CancellationToken>,
     ) -> Result<()> {
-        if self.status(k)["status"] == "ready" {
+        if self.is_loaded_ready(k) {
             return Ok(());
         }
         match extra_cancel {
@@ -948,8 +993,16 @@ impl Models {
         }
     }
     fn is_loaded_ready(&self, k: Kind) -> bool {
-        let st = self.status(k);
-        st["status"] == "ready" || (st["status"] == "busy" && st["loaded"] == true)
+        let slot = &self.slots[k as usize];
+        let s = slot.state.lock().unwrap();
+        if !s.loaded || s.manual || s.game {
+            return false;
+        }
+        match slot.child.try_lock() {
+            Ok(mut guard) => guard.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None))),
+            // An in-flight request holds the child lock. A loaded worker is ready.
+            Err(_) => true,
+        }
     }
     pub fn on_settings_changed(self: &Arc<Self>, settings: &Value) {
         let should_start = {
@@ -963,8 +1016,7 @@ impl Models {
                 p.phase = PrepPhase::Ready;
                 p.error = None;
                 false
-            } else if tts_on
-                && !tts_ready
+            } else if (!stt_ready || (tts_on && !tts_ready))
                 && !p.manual_unloaded
                 && !p.manual_paused
                 && !p.game_suspended
@@ -1172,6 +1224,75 @@ fn assign_to_kill_job(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_process_clears_stale_loaded_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let slot = &models.slots[Kind::Stt as usize];
+        {
+            let mut state = slot.state.lock().unwrap();
+            state.loaded = true;
+            state.device = Some("cpu".into());
+            state.last_used = Some(Instant::now());
+        }
+        let status = models.status(Kind::Stt);
+        assert_eq!(status["status"], "unloaded");
+        assert_eq!(status["loaded"], false);
+        assert!(status["device"].is_null());
+        assert!(slot.state.lock().unwrap().last_used.is_none());
+    }
+
+    #[test]
+    fn identical_device_settings_do_not_restart_workers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let settings = json!({"voice_stt_device":"cpu","voice_tts_device":"cpu"});
+        models.apply_device_settings(&settings);
+        assert_eq!(models.apply_device_settings(&settings), (false, false));
+        assert_eq!(
+            models.apply_device_settings(&json!({"voice_stt_device":"cuda","voice_tts_device":"cpu"})),
+            (true, false)
+        );
+        assert_eq!(models.apply_device_settings(&json!({})), (false, false));
+    }
+
+    #[tokio::test]
+    async fn changed_stt_moves_ready_preparation_to_waiting_in_ask_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        {
+            let mut prep = models.prep.lock().unwrap();
+            prep.phase = PrepPhase::Ready;
+            prep.ui_ready = true;
+        }
+        let settings = json!({"voice_tts_enabled":false,"voice_preparation_mode":"ask"});
+        models.on_settings_changed(&settings);
+        assert_eq!(models.preparation(&settings)["phase"], "waiting");
+    }
+
+    #[tokio::test]
+    async fn switching_full_game_profile_to_tts_releases_voice_suspension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let settings = json!({"voice_tts_enabled":true,"voice_preparation_mode":"ask"});
+        models.prep.lock().unwrap().phase = PrepPhase::Ready;
+        models.game_inner(Some("all"), Some(&settings)).await;
+        assert!(models.prep.lock().unwrap().resume_after_game);
+        models.game_inner(Some("voice"), Some(&settings)).await;
+        assert!(models.prep.lock().unwrap().resume_after_game);
+        models.game_inner(Some("tts"), Some(&settings)).await;
+        assert!(!models.prep.lock().unwrap().game_suspended);
+        assert_eq!(models.prep.lock().unwrap().phase, PrepPhase::Waiting);
+        assert!(!models.slots[Kind::Stt as usize].state.lock().unwrap().game);
+        assert!(models.slots[Kind::Tts as usize].state.lock().unwrap().game);
+        assert!(!models.slots[Kind::E5 as usize].state.lock().unwrap().game);
+        models.prep.lock().unwrap().phase = PrepPhase::Ready;
+        models.prep.lock().unwrap().resume_after_game = false;
+        models.game_inner(None, Some(&settings)).await;
+        assert_eq!(models.prep.lock().unwrap().phase, PrepPhase::Waiting);
+        assert!(models.prep.lock().unwrap().resume_after_game);
+    }
 
     #[test]
     fn cold_start_preparation_is_waiting_and_readiness_never_exposes_raw_states() {

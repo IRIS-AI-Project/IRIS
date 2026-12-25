@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 
 import httpx
 import psutil
@@ -27,6 +28,7 @@ def isolated_environment(profile):
             del env[key]
     env.update({
         "NEUROASIST_APP_DATA_DIR": str(profile),
+        "IRIS_IPC_PIPE_NAME": r"\\.\pipe\iris-contract-" + uuid.uuid4().hex,
         "SQLITE_PATH": str(profile / "data/neuroasist.sqlite3"),
         "VOICE_AUDIO_DIR": str(profile / "audio"),
         "SEMANTIC_RETRIEVAL_ENABLED": "false",
@@ -488,7 +490,9 @@ def check_integration(binary):
                 checked_json(client, "POST", "/chat", expected=502,
                              json={"session_id": session, "message": "fixture-fail"})
                 check_stream(client, url, token, session)
+                assert checked_json(client, "POST", "/voice/mute", json={"muted": True})["muted"]
                 checked_json(client, "PATCH", "/settings/runtime", json={"interface_locale": "en"})
+                assert checked_json(client, "GET", "/voice/state")["muted"]
                 backup = checked_json(client, "POST", "/backups", expected=201)
                 samples = []
                 for batch in range(2):
@@ -503,6 +507,9 @@ def check_integration(binary):
                 assert reset["session_id"] != session
                 checked_json(client, "POST", "/chat", expected=409,
                              json={"session_id": session, "message": "fixture-stale"})
+            with running_core("rust", profile, provider, binary) as (client, _, _, _):
+                assert checked_json(client, "GET", "/voice/state")["muted"]
+                assert not checked_json(client, "POST", "/voice/mute", json={"muted": False})["muted"]
             rows = database_state(database)
             assert rows[:len(original)] == original, "Legacy messages changed"
             by_id = {row[0]: row for row in rows}

@@ -118,17 +118,17 @@ export async function listenForAppCloseRequest(
 }
 
 export async function listenForPrepareHide(
-  listener: () => void | Promise<void>,
+  listener: (id: number) => void | Promise<void>,
 ): Promise<UnlistenFn> {
   if (!isDesktopApp()) return () => undefined;
-  return listen("desktop-prepare-hide", () => {
-    void listener();
+  return listen<number>("desktop-prepare-hide", ({ payload }) => {
+    void listener(payload);
   });
 }
 
-export async function confirmMainHide(draft: Record<string, unknown> | null = null): Promise<void> {
+export async function confirmMainHide(id: number, draft: Record<string, unknown> | null, retain: boolean): Promise<void> {
   if (!isDesktopApp()) return;
-  await invoke<void>("confirm_main_hide", { draft });
+  await invoke<void>("confirm_main_hide", { id, draft, retain });
 }
 
 export async function takeUiDraft(): Promise<Record<string, unknown> | null> {

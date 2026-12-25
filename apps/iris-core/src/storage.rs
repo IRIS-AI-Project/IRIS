@@ -167,6 +167,8 @@ impl Profile {
         db.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
         db.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
             .context("Could not take exclusive SQLite ownership of the profile")?;
+        // Older v22 profiles may not yet have the reminder tables.
+        crate::reminders::ensure_schema(&db)?;
         let mut profile = Self {
             e5: None,
             db,

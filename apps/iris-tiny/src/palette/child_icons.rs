@@ -43,6 +43,64 @@ pub(super) fn child_icon(
 ) {
     let mut path = PathBuilder::new();
     match cmd {
+        super::super::panel::OPEN_IRIS => {
+            line(
+                &mut path,
+                &[(-9., -7.), (9., -7.), (9., 7.), (-9., 7.), (-9., -7.)],
+            );
+            line(&mut path, &[(-9., -3.), (9., -3.)]);
+        }
+        super::PROGRAMS => {
+            line(
+                &mut path,
+                &[
+                    (-9., -5.),
+                    (-2., -5.),
+                    (0., -8.),
+                    (9., -8.),
+                    (9., 7.),
+                    (-9., 7.),
+                    (-9., -5.),
+                ],
+            );
+        }
+        super::VOICE | REPLY => bubble(&mut path),
+        super::MUTE => {
+            line(
+                &mut path,
+                &[
+                    (-8., -3.),
+                    (-3., -3.),
+                    (3., -8.),
+                    (3., 8.),
+                    (-3., 3.),
+                    (-8., 3.),
+                    (-8., -3.),
+                ],
+            );
+            line(&mut path, &[(6., -3.), (10., 3.)]);
+            line(&mut path, &[(10., -3.), (6., 3.)]);
+        }
+        super::GREET | super::BUD => {
+            circle(&mut path, 0., 1., 5.);
+            line(&mut path, &[(-5., -4.), (0., -9.), (5., -4.)]);
+            line(&mut path, &[(-5., 5.), (-8., 0.)]);
+            line(&mut path, &[(5., 5.), (8., 0.)]);
+        }
+        super::super::panel::EDITOR
+        | super::super::panel::FILES
+        | super::super::CLOCK
+        | super::super::CALENDAR
+        | super::super::MEMORY
+        | super::super::LIE
+        | super::super::STAND => {
+            line(
+                &mut path,
+                &[(-8., -8.), (8., -8.), (8., 8.), (-8., 8.), (-8., -8.)],
+            );
+            line(&mut path, &[(-4., -3.), (4., -3.)]);
+            line(&mut path, &[(-4., 2.), (4., 2.)]);
+        }
         TO_RU => {
             // Cyrillic Я.
             line(&mut path, &[(7., 9.), (7., -9.), (0., -9.)]);

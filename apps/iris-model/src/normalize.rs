@@ -1,5 +1,5 @@
 use super::*;
-use regex::{Captures, Regex};
+use regex::Captures;
 use unicode_normalization::UnicodeNormalization;
 fn plural(n: u64, words: [&str; 3]) -> &str {
     words[if (11..=14).contains(&(n % 100)) {
@@ -164,11 +164,11 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
         .replace('\u{a0}', " ");
     if !en {
         for pair in dict["tech"].as_array().unwrap() {
-            let re = Regex::new(&format!("(?i){}", pair[0].as_str().unwrap()))?;
+            let re = crate::cached_regex(&format!("(?i){}", pair[0].as_str().unwrap()))?;
             s = re.replace_all(&s, pair[1].as_str().unwrap()).into_owned();
         }
         s = crate::russian::expand(s, dict)?;
-        s = Regex::new(r"\b([01]?[0-9]|2[0-3]):([0-5][0-9])\b")?
+        s = crate::cached_regex(r"\b([01]?[0-9]|2[0-3]):([0-5][0-9])\b")?
             .replace_all(&s, |m: &Captures| {
                 let h = m[1].parse().unwrap();
                 let min = m[2].parse().unwrap();
@@ -197,7 +197,7 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join("|")
         };
-        s = Regex::new(&format!(r"(?i)\b([0-9]{{1,2}})\s+({})\b", list("MONTHS")))?
+        s = crate::cached_regex(&format!(r"(?i)\b([0-9]{{1,2}})\s+({})\b", list("MONTHS")))?
             .replace_all(&s, |m: &Captures| {
                 format!(
                     "{} {}",
@@ -208,7 +208,7 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
                 )
             })
             .into_owned();
-        s = Regex::new(&format!(
+        s = crate::cached_regex(&format!(
             r"(?i)\b([0-9]+)\s+({})\b",
             list("FEMININE_CARDINAL_NOUNS")
         ))?
@@ -222,7 +222,7 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
             )
         })
         .into_owned();
-        s = Regex::new(r"(-?[0-9]+(?:[.,][0-9]+)?)\s*%")?
+        s = crate::cached_regex(r"(-?[0-9]+(?:[.,][0-9]+)?)\s*%")?
             .replace_all(&s, |m: &Captures| {
                 format!(
                     "{} {}",
@@ -234,23 +234,23 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
                 )
             })
             .into_owned();
-        s = Regex::new(r"\s*[—–]\s*|\s+-\s+")?
+        s = crate::cached_regex(r"\s*[—–]\s*|\s+-\s+")?
             .replace_all(&s, "; ")
             .into_owned();
         s = s.replace('%', " процентов");
     } else {
-        s = Regex::new(r"\s*[—–]\s*|\s+-\s+")?
+        s = crate::cached_regex(r"\s*[—–]\s*|\s+-\s+")?
             .replace_all(&s, ", ")
             .into_owned();
         s = s.replace('%', " percent");
     }
-    s = Regex::new(r"-?[0-9]+(?:[.,][0-9]+)?")?
+    s = crate::cached_regex(r"-?[0-9]+(?:[.,][0-9]+)?")?
         .replace_all(&s, |m: &Captures| literal(&m[0], en))
         .into_owned();
-    s = Regex::new(r"\s+([,;:.!?…])")?
+    s = crate::cached_regex(r"\s+([,;:.!?…])")?
         .replace_all(&s, "$1")
         .into_owned();
-    s = Regex::new(r"([,.!?;:…])([^\s<])")?
+    s = crate::cached_regex(r"([,.!?;:…])([^\s<])")?
         .replace_all(&s, "$1 $2")
         .into_owned();
     Ok(s.replace('…', "...")
@@ -291,7 +291,7 @@ pub fn spans(r: &Value) -> Result<Vec<(String, String)>> {
                     .map(|k| regex::escape(k))
                     .collect::<Vec<_>>()
                     .join("|");
-                for m in Regex::new(&format!(r"(?i)\b(?:{pattern})\b"))?.find_iter(raw) {
+                for m in crate::cached_regex(&format!(r"(?i)\b(?:{pattern})\b"))?.find_iter(raw) {
                     s.push_str(&raw[pos..m.start()]);
                     let key = keys
                         .iter()
@@ -310,7 +310,7 @@ pub fn spans(r: &Value) -> Result<Vec<(String, String)>> {
         Ok(())
     };
     let mut end = 0;
-    for tag in Regex::new(r"(?s)<(ru|en)>(.*?)</(ru|en)>")?.captures_iter(text) {
+    for tag in crate::cached_regex(r"(?s)<(ru|en)>(.*?)</(ru|en)>")?.captures_iter(text) {
         let m = tag.get(0).unwrap();
         ensure!(tag[1] == tag[3], "invalid tags");
         let before = text[end..m.start()].replace(['<', '>'], " ");

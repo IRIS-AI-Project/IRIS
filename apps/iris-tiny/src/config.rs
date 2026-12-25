@@ -113,10 +113,15 @@ pub fn valid_iris(path: &Path) -> bool {
 }
 
 pub fn launch_iris(path: &Path) -> io::Result<()> {
+    launch_iris_with_args(path, &[])
+}
+
+pub fn launch_iris_with_args(path: &Path, args: &[&str]) -> io::Result<()> {
     if !valid_iris(path) {
         return Err(io::Error::new(io::ErrorKind::NotFound, "Выберите Iris.exe"));
     }
     Command::new(path)
+        .args(args)
         .current_dir(path.parent().expect("absolute Iris path"))
         .spawn()?;
     Ok(())

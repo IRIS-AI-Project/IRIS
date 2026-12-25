@@ -3,7 +3,7 @@
 > [!NOTE]
 > Iris 0.10.0 uses the native Rust Core ([`apps/iris-core`](../iris-core/)) by default and supports three active avatar modes: **Iris Pixel** (`2d`), **Bloom** (`bloom`, via [`apps/iris-tiny`](../iris-tiny/README.md)), and **No avatar** (`none`). The Unity 3D project is temporarily archived in [`archive/unity/`](../../archive/unity/RESTORE.md). Set `NEUROASIST_BACKEND=python` to run the legacy Python backend for parity checks or rollback.
 
-The desktop shell is a Tauri 2 application around the existing React UI and FastAPI core. It starts the core on a randomly selected loopback port, injects an ephemeral token into the WebView before React starts, and terminates its managed child processes on exit.
+The desktop shell is a Tauri 2 application around the React UI and Rust core. It starts the core on a randomly selected loopback port, injects an ephemeral token into the WebView before React starts, and terminates its managed child processes on exit.
 
 ## Development
 
@@ -19,17 +19,18 @@ npm ci --prefix apps/desktop
 npm ci --prefix apps/web
 ```
 
-Start the companion with one command:
+Build the native binaries and start the development shell from the repository root.
 
 ```powershell
+cargo build --release --manifest-path apps/iris-core/Cargo.toml --locked
+cargo build --release --manifest-path apps/iris-model/Cargo.toml --locked
+cargo build --release --manifest-path apps/iris-tiny/Cargo.toml --locked
 npm --prefix apps/desktop run dev
 ```
 
-The shell starts Vite and `python -m apps.backend.desktop_entry` itself, so no separate backend process or browser tab is required. If Windows asks `Terminate batch job (Y/N)?` after `Ctrl+C`, answer `Y`; the shell then stops the managed backend cleanly.
+The shell starts Vite and the selected backend. Rust is the default. Set `NEUROASIST_RUST_CORE_EXECUTABLE` or `IRIS_TINY_EXECUTABLE` to an absolute path to test a specific build.
 
-Unity 3D is temporarily archived pending licensing clarification. See the [restore guide](../../archive/unity/RESTORE.md) and the archived [split build guide](../../Docs/archive/avatar-distribution.md) before re-enabling a Unity Player. Active builds do not require Unity Editor or `apps/avatar-unity`.
-
-The shell gives Unity `NEUROASIST_BACKEND_URL` and `NEUROASIST_BACKEND_TOKEN`, enabling it to connect to the randomly selected, authenticated backend port. The tray **Show / hide avatar** action controls the active presentation. Desktop movement and resizing use the avatar's hover controls and their shared lock.
+Unity 3D is archived. See the [restore guide](../../archive/unity/RESTORE.md) for historical material.
 
 ## Keyboard shortcuts
 
@@ -50,59 +51,26 @@ The shortcuts use physical key positions, so they behave the same with Russian a
 
 System-wide **Show Iris window** and **Show / hide avatar** shortcuts have no default binding. Assign them on the same settings page. The tray menu can perform both actions without a shortcut. When recording a binding, Esc cancels it; leaving settings also discards the recording without saving. See the [user guide](../../Docs/user-guide.md#сочетания-клавиш) for shortcut conflict and reset behavior.
 
-## Avatar placement
+## Avatar and tray
 
-In **Settings → Conversation → Avatar**, choose where the renderer appears:
+Closing the main window leaves Iris running. An enabled Pixel inside the conversation moves to a temporary desktop window until Iris is reopened. An existing desktop Pixel or Bloom keeps its window. Hidden and disabled avatars stay hidden. Use **Quit** in the tray to stop Iris.
 
-- **Inside Iris** presents the Unity player as an Iris-owned, transparent, borderless native surface in the lower-left column of the **Dialog** screen. It is hidden outside the chat, scales with the available chat area, follows DPI changes, and has no second visible application window or Alt+Tab entry. Its **Show in dialog** switch is independent from the external-overlay visibility setting.
-- **On the desktop** offers **Waist up**, anchored to the bottom of the monitor work area above the taskbar, and **Full body**, a standing figure that can move freely between monitors. Each mode remembers its own monitor, size and position. The monitor selector moves the active mode to a chosen display; unavailable displays fall back to the primary monitor.
+Pixel uses the conversation bridge in the hidden main view. With Bloom or no visible avatar, the shell can release the main WebView after receiving the composer draft. Unsaved settings can keep it alive. The draft stays in process memory and belongs to its original conversation.
 
-Image quality is saved independently for **Inside Iris** and **On the desktop** and applies immediately. Low uses 2x MSAA at 30 FPS; Medium uses 4x MSAA at 60 FPS inside Iris or 30 FPS on the desktop; High uses 8x MSAA at 60 FPS. Shadow-map resolution follows the preset, while soft shadows remain enabled to preserve the character's original skin and clothing tones. Defaults are High inside Iris and Medium on the desktop. The GPU can fall back to its supported MSAA sample count.
+## Programs on Windows
 
-The choice is stored with the other non-secret runtime settings. Windows hosts Unity as a supervised transparent native popup, using D3D11 BitBlt and DWM coverage alpha. In-app ownership belongs to the main window; desktop ownership belongs to an independent transparent Tauri window, so minimizing Iris does not hide the desktop figure. Tauri alone controls desktop bounds and monitor/DPI conversion; the managed Unity host does not write its own bounds or scale its model root.
-
-Hover over the desktop figure to show microphone, Iris audio, text, tools, open-app and lock buttons. Unlocking reveals an upper-corner resize handle. The common lock prevents both moving and resizing while keeping the buttons usable; the locked figure passes clicks through to the desktop. Text and document attachments use the main window's existing conversation and audio owner. Attachments currently support TXT, MD and text PDF up to 10 MB.
-
-Desktop subtitles are independent from hover, appear during Iris speech, and disappear two seconds after playback ends. Idle snapshots and historical messages do not bring the last line back. They use at most two rendered lines and can be placed above, below, left or right. The host fits them inside the work area when the preferred side is unavailable. Audio mute keeps the speech clock and subtitles running and also mutes Unity's subsequent replies. New preference fields extend `/avatar/overlay`; legacy preferences migrate to the waist-up layout on first desktop-host initialization.
+Use the tray, **Ctrl+K → Программы**, the [Tiny wheel](../iris-tiny/README.md), or `--programs`. The last option requests navigation only. Launch targets come from local shortcuts without arguments. Package search and changes use WinGet. Every launch, installation and removal requires a native confirmation with the exact path or package ID. Safe Mode disables these operations.
 
 ## Safe Mode and recovery
 
-Start the desktop binary with `--safe-mode` to skip Unity and backend model preloads. A crashed core is reported to the WebView and automatically receives one restart attempt; the `restart_core` Tauri command is available for a later in-UI recovery button.
+Start the desktop binary with `--safe-mode` to skip avatars and backend model preloads. A crashed core is reported to the WebView. The `restart_core` command supports recovery from the UI.
 
-## Release build
+## Windows release build
 
-The supported release path builds a PyInstaller `--onedir` core and includes it
-as a Tauri resource:
+The release script builds the native core, model worker, Tiny and the Tauri shell. Prepare the pinned runtime files required by [stage_native_runtime.py](../../scripts/stage_native_runtime.py) first. Use a fresh artifact directory.
 
 ```powershell
-.\scripts\build-desktop-release.ps1
+.\scripts\build-desktop-release.ps1 -AppOnly -ArtifactDirectory artifacts/local-review
 ```
 
-The installer is written under
-`apps\desktop\src-tauri\target\release\bundle\nsis`. Use
-`apps\desktop\scripts\build-backend-onedir.ps1` only for an isolated core
-packaging check. Release prerequisites and acceptance gates are documented in
-[`Docs/operations.md`](../../Docs/operations.md) and
-[`Docs/release-checklist.md`](../../Docs/release-checklist.md).
-
-## Приложение перед установщиком
-
-Из корня репозитория выполните `scripts/build-preinstaller-app.ps1`. Команда
-собирает Unity, CPU onedir и Tauri с `--no-bundle`; путь Unity Editor задаётся
-через `NEUROASIST_UNITY_EDITOR`. Для уже проверенного аватара доступен
-`-SkipAvatarBuild`. Python-окружение разработчика не изменяется.
-
-Все изменяемые данные находятся в `%LOCALAPPDATA%\NeuroAsist`. Веса загружаются
-через настройки; восстановление ZIP и удаление моделей выполняются при
-остановленном ядре. При ошибке запуска импорт и восстановление доступны
-на стартовом экране. Coding-проекты выбираются системным диалогом; задания
-хранятся в пользовательском профиле.
-
-[Приёмка каталога приложения](../../Docs/preinstaller-readiness.md) предшествует
-сборке и испытанию установщика. Лицензии и реальные аппаратные сценарии
-подтверждаются отдельно от автоматики.
-
-Production CSP разрешает статический CSS Paper Shaders по SHA-256 и inline
-атрибуты стилей для React/Anime.js. Скрипты, соединения и медиаресурсы ограничены
-явными источниками. После обновления Paper Shaders проверяйте CSP в реальном
-WebView: изменение CSS требует обновления разрешённого хеша.
+Omit `-AppOnly` to also build the installer. See the [Rust review and test instructions](../../Docs/iris-rust-review.md) and [release checklist](../../Docs/release-checklist.md).

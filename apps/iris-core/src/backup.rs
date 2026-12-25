@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -58,11 +58,20 @@ pub(crate) fn delete(root: &Path, name: &str) -> Result<Value> {
     Ok(json!({"deleted": true}))
 }
 
-pub(crate) fn create(profile: &mut Profile) -> Result<Value> {
-    snapshot(profile).map_err(|_| Error::unavailable("Could not create verified profile backup"))
+pub(crate) struct PreparedBackup {
+    _work: tempfile::TempDir,
+    snapshot: PathBuf,
+    directory: PathBuf,
+    settings: Option<Vec<u8>>,
+    dictionaries: Vec<(&'static str, Vec<u8>)>,
+    timestamp: DateTime<Utc>,
 }
 
-fn snapshot(profile: &Profile) -> anyhow::Result<Value> {
+pub(crate) fn prepare(profile: &mut Profile) -> Result<PreparedBackup> {
+    prepare_snapshot(profile).map_err(|_| Error::unavailable("Could not create profile snapshot"))
+}
+
+fn prepare_snapshot(profile: &Profile) -> anyhow::Result<PreparedBackup> {
     let root = &profile.root;
     let directory = root.join("backups");
     fs::create_dir_all(&directory)?;
@@ -75,9 +84,42 @@ fn snapshot(profile: &Profile) -> anyhow::Result<Value> {
     {
         let mut target = Connection::open(&snapshot)?;
         Backup::new(&profile.db, &mut target)?.run_to_completion(128, Duration::ZERO, None)?;
-        check_db(&target)?;
     }
     let timestamp = Utc::now();
+    let settings = if profile.settings.exists() {
+        let bytes = serde_json::to_vec(&profile.settings.backup_document())?;
+        ensure!(bytes.len() <= 1024 * 1024, "Settings exceed ZIP v1 limits");
+        Some(bytes)
+    } else {
+        None
+    };
+    let mut dictionaries = Vec::new();
+    for &name in DICTIONARIES {
+        let path = root.join(name);
+        if path.exists() {
+            ensure!(path.canonicalize()?.starts_with(root), "Dictionary path is outside profile");
+            let mut raw = Vec::new();
+            File::open(path)?.take(1024 * 1024 + 1).read_to_end(&mut raw)?;
+            ensure!(
+                raw.len() <= 1024 * 1024 && serde_json::from_slice::<Value>(&raw)?.is_object(),
+                "Invalid dictionary format"
+            );
+            dictionaries.push((name, raw));
+        }
+    }
+    Ok(PreparedBackup { _work: work, snapshot, directory, settings, dictionaries, timestamp })
+}
+
+pub(crate) fn finish(prepared: PreparedBackup) -> Result<Value> {
+    finish_snapshot(prepared).map_err(|_| Error::unavailable("Could not create verified profile backup"))
+}
+
+fn finish_snapshot(prepared: PreparedBackup) -> anyhow::Result<Value> {
+    let PreparedBackup { _work, snapshot, directory, settings, dictionaries, timestamp } = prepared;
+    {
+        let db = Connection::open_with_flags(&snapshot, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        check_db(&db)?;
+    }
     let name = format!("neuroasist-{}.zip", timestamp.format("%Y%m%dT%H%M%S%6fZ"));
     let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
     let mut archive = ZipWriter::new(temporary.as_file_mut());
@@ -93,31 +135,11 @@ fn snapshot(profile: &Profile) -> anyhow::Result<Value> {
         DB_NAME,
         BufReader::new(File::open(&snapshot)?),
     )?;
-    if profile.settings.exists() {
-        let settings = serde_json::to_vec(&profile.settings.backup_document())?;
-        ensure!(
-            settings.len() <= 1024 * 1024,
-            "Settings exceed ZIP v1 limits"
-        );
+    if let Some(settings) = settings {
         add(&mut archive, &mut hashes, "settings.json", &settings[..])?;
     }
-    for name in DICTIONARIES {
-        let path = root.join(name);
-        if path.exists() {
-            ensure!(
-                path.canonicalize()?.starts_with(root),
-                "Dictionary path is outside profile"
-            );
-            let mut raw = Vec::new();
-            File::open(path)?
-                .take(1024 * 1024 + 1)
-                .read_to_end(&mut raw)?;
-            ensure!(
-                raw.len() <= 1024 * 1024 && serde_json::from_slice::<Value>(&raw)?.is_object(),
-                "Invalid dictionary format"
-            );
-            add(&mut archive, &mut hashes, name, &raw[..])?;
-        }
+    for (name, raw) in dictionaries {
+        add(&mut archive, &mut hashes, name, &raw[..])?;
     }
     archive.start_file("manifest.json", SimpleFileOptions::default())?;
     serde_json::to_writer(
@@ -533,6 +555,40 @@ mod tests {
             zip.write_all(b"unexpected").unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    #[test]
+    fn prepared_snapshot_is_verified_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        let snapshot = work.path().join("snapshot.sqlite3");
+        database(&snapshot);
+        let prepared = PreparedBackup {
+            _work: work,
+            snapshot,
+            directory: dir.path().to_owned(),
+            settings: None,
+            dictionaries: vec![("stt-terms.json", b"{}".to_vec())],
+            timestamp: Utc::now(),
+        };
+        let result = finish_snapshot(prepared).unwrap();
+        let archive = dir.path().join(result["name"].as_str().unwrap());
+        let staging = tempfile::tempdir().unwrap();
+        assert!(validate_archive(&archive, staging.path()).is_ok());
+
+        let work = tempfile::tempdir_in(dir.path()).unwrap();
+        let snapshot = work.path().join("broken.sqlite3");
+        fs::write(&snapshot, b"invalid database").unwrap();
+        let prepared = PreparedBackup {
+            _work: work,
+            snapshot,
+            directory: dir.path().to_owned(),
+            settings: None,
+            dictionaries: vec![],
+            timestamp: Utc::now(),
+        };
+        assert!(finish_snapshot(prepared).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

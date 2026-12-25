@@ -169,37 +169,20 @@ impl Quick {
     }
 
     fn process(&mut self, captured: Result<Source, String>, ipc: Option<&IpcClient>) -> Feedback {
-        let action = self.action;
-        let ipc_rx = if let Some(client) = ipc {
-            if let Ok(src) = &captured {
-                client.send_quick_action(
-                    Self::ipc_action_name(action),
-                    &src.text,
-                    Some(instruction(action).to_owned()),
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        self.process_with(captured, move |text, act| {
-            let fallback = || generate(text, instruction(act));
-            if let Some(rx) = ipc_rx {
-                let outcome = rx
-                    .recv_timeout(std::time::Duration::from_secs(45))
-                    .unwrap_or(QuickOutcome::DisconnectedAfterAccept);
-                Self::run_via_ipc_or_standalone(outcome, fallback)
-            } else {
-                fallback()
-            }
-        })
+        self.process_with(
+            captured,
+            |text, action| ipc?.send_quick_action(
+                Self::ipc_action_name(action), text, Some(instruction(action).to_owned()),
+            ),
+            |text, action| generate(text, instruction(action)),
+        )
     }
 
     fn process_with(
         &mut self,
         captured: Result<Source, String>,
-        request: impl FnOnce(&str, u32) -> Result<String, String> + Send + 'static,
+        dispatch: impl FnOnce(&str, u32) -> Option<mpsc::Receiver<QuickOutcome>>,
+        fallback: impl FnOnce(&str, u32) -> Result<String, String> + Send + 'static,
     ) -> Feedback {
         let action = self.action;
         let source = match captured {
@@ -252,11 +235,18 @@ impl Quick {
             return self.output();
         }
         let (tx, rx) = mpsc::channel();
+        // Dispatch only after filtering browser objects, checking limits and
+        // returning local edits. Both transports must see the same fragment.
+        let reply = dispatch(&source.text, action);
         let text = source.text.clone();
         self.source = Some(source);
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(request(&text, action));
+            let outcome = reply.map_or(QuickOutcome::Unavailable, |rx| {
+                rx.recv_timeout(std::time::Duration::from_secs(45))
+                    .unwrap_or(QuickOutcome::DisconnectedAfterAccept)
+            });
+            let _ = tx.send(Self::run_via_ipc_or_standalone(outcome, || fallback(&text, action)));
         });
         self.progress()
     }
@@ -300,18 +290,11 @@ impl Quick {
             if task.trim().is_empty() || task.encode_utf16().count() > 12000 {
                 return Feedback::message("Запрос должен содержать от 1 до 12 000 символов.");
             }
-            let ipc_rx = ipc.and_then(|c| c.send_quick_ask(&task, Some(source.text.clone())));
-            self.process_with(Ok(source), move |text, _| {
-                let fallback = || generate(text, &task);
-                if let Some(rx) = ipc_rx {
-                    let outcome = rx
-                        .recv_timeout(std::time::Duration::from_secs(45))
-                        .unwrap_or(QuickOutcome::DisconnectedAfterAccept);
-                    Self::run_via_ipc_or_standalone(outcome, fallback)
-                } else {
-                    fallback()
-                }
-            })
+            self.process_with(
+                Ok(source),
+                |text, _| ipc?.send_quick_ask(&task, Some(text.to_owned())),
+                { let task = task.clone(); move |text, _| generate(text, &task) },
+            )
         } else {
             self.process(Ok(source), ipc)
         }
@@ -633,6 +616,10 @@ fn browser_objects_never_reach_translation() {
     };
     let mixed = "\u{fffc}0:01 / 10:00\u{fffc}\u{fffc}OpenAI’s Sky Is Falling\u{fffc}";
     let view = quick.process_with(Ok(Source::fragment(mixed.into(), false)), |text, action| {
+        assert_eq!(action, TRANSLATE);
+        assert_eq!(text, "OpenAI’s Sky Is Falling");
+        None
+    }, |text, action| {
         assert_eq!(action, 42);
         assert_eq!(text, "OpenAI’s Sky Is Falling");
         Ok("Перевод".into())
@@ -794,5 +781,18 @@ fn input_waits_for_explicit_submission() {
         quick.captured(Ok(Source::fragment("контекст".into(), false)), None);
         assert_eq!(quick.input(), (action, "контекст"));
         assert!(quick.needs_input && !quick.busy());
+    }
+}
+
+
+#[test]
+fn offline_and_invalid_edits_never_reach_ipc() {
+    for (action, text) in [(CLEAN, "abc   def".into()), (LAYOUT, "ghbdtn".into()),
+        (TRANSLATE, "x".repeat(12_001)), (ASK, "x".repeat(12_001)), (TRANSLATE, " ".into())] {
+        let mut quick = Quick { action, ..Quick::default() };
+        quick.process_with(Ok(Source::fragment(text, true)),
+            |_, _| panic!("should not send to Core"),
+            |_, _| panic!("should not send to provider"));
+        assert!(!quick.busy());
     }
 }
