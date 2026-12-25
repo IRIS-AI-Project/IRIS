@@ -221,12 +221,13 @@ impl<'a> Accent<'a> {
             variants,
             sentence: Regex::new(r#"[^.!?…]+[.!?…]*["»“]*"#)?,
             token: Regex::new(r"\w+|[^\w\s]+")?,
-            cleanup: Regex::new(r"[^a-zA-Z0-9\sа-яА-ЯёЁ—.,!?:;'(){}\[\]«»„“”\-]")?,
+            cleanup: Regex::new(r"[^a-zA-Z0-9\sа-яА-ЯёЁ.,!?:;'()«»\-]")?,
             manual: Regex::new(r"(?i)[а-яё+\-]*\+[а-яё+\-]+")?,
         })
     }
     fn auto(&mut self, text: &str) -> Result<String> {
-        let clean = self.cleanup.replace_all(text, "");
+        let spaced = text.replace(['—', '–'], "; ");
+        let clean = self.cleanup.replace_all(&spaced, "");
         let mut out = String::new();
         let mut end = 0;
         for m in self.sentence.find_iter(&clean) {

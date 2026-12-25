@@ -157,6 +157,9 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
         .nfc()
         .collect::<String>()
         .replace(['−', '‑'], "-")
+        .replace(['„', '“', '”'], "\"")
+        .replace(['‘', '’'], "'")
+        .replace(['[', ']', '{', '}'], " ")
         .replace('\u{ad}', "")
         .replace('\u{a0}', " ");
     if !en {
@@ -234,6 +237,12 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
         s = Regex::new(r"\s*[—–]\s*|\s+-\s+")?
             .replace_all(&s, "; ")
             .into_owned();
+        s = s.replace('%', " процентов");
+    } else {
+        s = Regex::new(r"\s*[—–]\s*|\s+-\s+")?
+            .replace_all(&s, ", ")
+            .into_owned();
+        s = s.replace('%', " percent");
     }
     s = Regex::new(r"-?[0-9]+(?:[.,][0-9]+)?")?
         .replace_all(&s, |m: &Captures| literal(&m[0], en))
@@ -251,8 +260,21 @@ fn normalize(text: &str, en: bool, dict: &Value) -> Result<String> {
 }
 pub fn spans(r: &Value) -> Result<Vec<(String, String)>> {
     let dict: Value = serde_json::from_str(include_str!("lexicon.json"))?;
-    let text = r["text"].as_str().context("missing text")?;
-    ensure!(!text.trim().is_empty() && text.chars().count() <= 1024);
+    let raw_text = r["text"].as_str().context("missing text")?;
+    let text_owned: String;
+    let text = if raw_text.chars().count() > 1024 {
+        let mut prefix: String = raw_text.chars().take(1024).collect();
+        if let Some(pos) = prefix.rfind(char::is_whitespace) {
+            if pos > 0 {
+                prefix.truncate(pos);
+            }
+        }
+        text_owned = prefix;
+        text_owned.as_str()
+    } else {
+        raw_text
+    };
+    ensure!(!text.trim().is_empty());
     let mut result = vec![];
     let mut add = |lang: &str, raw: &str| -> Result<()> {
         if raw.trim().is_empty() {
@@ -290,18 +312,15 @@ pub fn spans(r: &Value) -> Result<Vec<(String, String)>> {
     let mut end = 0;
     for tag in Regex::new(r"(?s)<(ru|en)>(.*?)</(ru|en)>")?.captures_iter(text) {
         let m = tag.get(0).unwrap();
-        ensure!(
-            tag[1] == tag[3]
-                && !text[end..m.start()].contains(['<', '>'])
-                && !tag[2].contains(['<', '>']),
-            "invalid tags"
-        );
-        add("ru", &text[end..m.start()])?;
-        add(&tag[1], &tag[2])?;
+        ensure!(tag[1] == tag[3], "invalid tags");
+        let before = text[end..m.start()].replace(['<', '>'], " ");
+        let inner = tag[2].replace(['<', '>'], " ");
+        add("ru", &before)?;
+        add(&tag[1], &inner)?;
         end = m.end();
     }
-    ensure!(!text[end..].contains(['<', '>']), "invalid language tags");
-    add("ru", &text[end..])?;
+    let tail = text[end..].replace(['<', '>'], " ");
+    add("ru", &tail)?;
     ensure!(!result.is_empty());
     Ok(result)
 }

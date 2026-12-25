@@ -60,6 +60,32 @@ fn numpy_seed() {
         vec![-1.6038368, 0.064099915, 0.7408913, 0.1526192]
     );
 }
+
+#[test]
+fn sanitize_strips_unsupported_chars_and_preserves_tags() {
+    let mut table = vec![-1i64; 65536];
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZабвгдеёжзийклмнопрстуфхцчшщъыьэюяАБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ0123456789 .,!?:;+-'\"()<>/".chars() {
+        for c in ch.nfkd() {
+            table[c as usize] = 1;
+        }
+    }
+    let (cleaned, has_alnum) = sanitize_model_text_for_table(
+        "<ru>Прив+ет — „мир“ [тест] {ok} 😀 50%</ru>",
+        &table,
+    );
+    assert!(has_alnum);
+    assert_eq!(cleaned, "<ru>Прив+ет  мир тест ok  50</ru>");
+    let (_, only_sym) = sanitize_model_text_for_table("<ru>— 😀 [ ]</ru>", &table);
+    assert!(!only_sym);
+}
+
+#[test]
+fn scale_applies_tighter_styles_and_tempo() {
+    assert!((scale(&json!({"style": "normal", "tempo": 1.0})) - 1.0).abs() < 1e-6);
+    assert!((scale(&json!({"style": "calm", "expression": "natural", "tempo": 1.0})) - 1.10).abs() < 1e-6);
+    assert!((scale(&json!({"style": "thoughtful", "expression": "natural", "tempo": 1.0})) - 1.08).abs() < 1e-6);
+    assert!(scale(&json!({"style": "normal", "tempo": 1.2})) < 0.85);
+}
 fn load_style_vec(path: PathBuf, shape: [usize; 3]) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)?;
     ensure!(bytes.len() >= 10 && bytes.starts_with(b"\x93NUMPY\x01\x00"));
@@ -75,12 +101,92 @@ fn load_style_vec(path: PathBuf, shape: [usize; 3]) -> Result<Vec<f32>> {
         .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
         .collect())
 }
+fn sanitize_model_text_for_table(text: &str, table: &[i64]) -> (String, bool) {
+    let mut out = String::with_capacity(text.len());
+    let mut has_alnum = false;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let tag = ["<ru>", "</ru>", "<en>", "</en>"]
+            .into_iter()
+            .find(|t| rest.starts_with(t));
+        if let Some(t) = tag {
+            out.push_str(t);
+            rest = &rest[t.len()..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        let supported = ch
+            .nfd() // NFKD handled below for exact parity with encoder
+            .next()
+            .is_some()
+            && ch
+                .nfkd()
+                .all(|c| table.get(c as usize).copied().unwrap_or(-1) >= 0);
+        if supported {
+            if ch.is_alphanumeric() {
+                has_alnum = true;
+            }
+            out.push(ch);
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    (out, has_alnum)
+}
+
+fn truncate_model_text_for_tokens(text: &str, table: &[i64], max_tokens: usize) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut open_tag: Option<&'static str> = None;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(t) = ["<ru>", "</ru>", "<en>", "</en>"]
+            .into_iter()
+            .find(|t| rest.starts_with(t))
+        {
+            let t_len = t.nfkd().count();
+            let close_reserve = if t == "<ru>" || t == "<en>" { 5 } else { 0 };
+            if count + t_len + close_reserve > max_tokens {
+                break;
+            }
+            kept.push_str(t);
+            count += t_len;
+            open_tag = match t {
+                "<ru>" => Some("</ru>"),
+                "<en>" => Some("</en>"),
+                _ => None,
+            };
+            rest = &rest[t.len()..];
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        let ch_len = ch.nfkd().count();
+        let close_reserve = open_tag.map_or(0, str::len);
+        if count + ch_len + close_reserve > max_tokens {
+            if let Some(pos) = kept.rfind(char::is_whitespace) {
+                if pos > open_tag.map_or(0, |_| 4) {
+                    kept.truncate(pos);
+                }
+            }
+            break;
+        }
+        if ch.nfkd().all(|c| table.get(c as usize).copied().unwrap_or(-1) >= 0) {
+            kept.push(ch);
+            count += ch_len;
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    if let Some(close) = open_tag {
+        kept.push_str(close);
+    }
+    kept
+}
+
 fn scale(r: &Value) -> f64 {
     let style = match r["style"].as_str() {
-        Some("calm") => 1.18,
-        Some("thoughtful") => 1.15,
-        Some("energetic") => 0.88,
-        Some("assertive") => 0.90,
+        Some("calm") => 1.10,
+        Some("thoughtful") => 1.08,
+        Some("energetic") => 0.90,
+        Some("assertive") => 0.92,
         _ => 1.,
     };
     let strength = match r["expression"].as_str() {
@@ -139,7 +245,20 @@ pub fn start(c: &Config) -> Result<()> {
         let (ttl_vec, dp_vec) = &style_cache[voice];
         let ttl = Tensor::from_array(([1, 50, 256], ttl_vec.clone()))?;
         let dp = Tensor::from_array(([1, 8, 16], dp_vec.clone()))?;
-        let text = r["model_text"].as_str().context("requires prepared text")?;
+        let raw_text = r["model_text"].as_str().context("requires prepared text")?;
+        let (filtered_text, has_alnum) = sanitize_model_text_for_table(raw_text, &table);
+        if !has_alnum {
+            return Ok((
+                json!({
+                    "sample_rate": 44100,
+                    "skipped": true,
+                    "device": active_device,
+                    "fallback_reason": fallback_reason,
+                }),
+                vec![],
+            ));
+        }
+        let text = truncate_model_text_for_tokens(&filtered_text, &table, 1024);
         let tokens = |duration: bool| -> Result<_> {
             let ids = text
                 .nfkd()
@@ -161,7 +280,7 @@ pub fn start(c: &Config) -> Result<()> {
         let emb =
             encoder.run(ort::inputs!["text_ids"=>ids,"style_ttl"=>&ttl,"text_mask"=>&mask])?;
         let d = predictor.run(ort::inputs!["text_ids"=>dur,"style_dp"=>dp,"text_mask"=>dm])?;
-        let seconds = d[0].try_extract_tensor::<f32>()?.1[0] as f64 * scale(r) / 1.05;
+        let seconds = d[0].try_extract_tensor::<f32>()?.1[0] as f64 * scale(r) / 1.16;
         ensure!(seconds > 0. && seconds <= 60., "invalid duration");
         let samples = (seconds * 44100.).round_ties_even() as usize;
         let n = (seconds * 44100. / 3072.).ceil() as usize;
