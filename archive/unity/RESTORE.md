@@ -31,7 +31,7 @@ Unity 3D-аватар **временно выведен** из активной 
 | `Docs/archive/unity-source.md`, `Docs/archive/unity_avatar_runtime_v0.4.md` | Ранние архивные заметки |
 
 Последний коммит с активной Unity-интеграцией в оболочке Tauri, React UI и
-скриптах сборки: **`c3b6dfc8`** (ветка `codex/iris-rust-migration`).
+скриптах сборки: **`c3b6dfc8`** (ветка `feat/iris-rust-migration`).
 
 ## Замороженные версии инструментов и протокола
 

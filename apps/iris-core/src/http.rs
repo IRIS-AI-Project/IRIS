@@ -1426,7 +1426,16 @@ async fn voice_socket(
                                         }),
                                     );
                                 }
-                                Some("playback.owner" | "playback.timing" | "playback.segment.started" | "playback.segment.finished" | "playback.segment.decoded") => {}
+                                Some("playback.segment.started") => {
+                                    if let Some(text) = value["text"].as_str() {
+                                        let trimmed = text.trim();
+                                        if !trimmed.is_empty() {
+                                            let dur = value["duration_seconds"].as_f64().unwrap_or(0.0);
+                                            core.voice.set_speech_segment(trimmed.to_owned(), dur);
+                                        }
+                                    }
+                                }
+                                Some("playback.owner" | "playback.timing" | "playback.segment.finished" | "playback.segment.decoded") => {}
                                 _ => {}
                             }
                         }

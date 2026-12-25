@@ -137,6 +137,8 @@ pub struct VoiceRuntime {
     pub ws_input_sessions: Arc<AtomicUsize>,
     pub browser_speaking: Arc<AtomicBool>,
     pub generation: AtomicU64,
+    pub speech_segment_seq: AtomicU64,
+    current_speech: SyncMutex<Option<(u64, String, u32)>>,
     pub phase_tx: watch::Sender<IrisBloomState>,
     pub phase_rx: watch::Receiver<IrisBloomState>,
     pub last_error: SyncMutex<Option<String>>,
@@ -165,6 +167,8 @@ impl VoiceRuntime {
             ws_input_sessions: Arc::new(AtomicUsize::new(0)),
             browser_speaking: Arc::new(AtomicBool::new(false)),
             generation: AtomicU64::new(0),
+            speech_segment_seq: AtomicU64::new(0),
+            current_speech: SyncMutex::new(None),
             phase_tx,
             phase_rx,
             last_error: SyncMutex::new(None),
@@ -211,8 +215,36 @@ impl VoiceRuntime {
         })
     }
 
+    pub fn set_speech_segment(&self, text: String, duration_seconds: f64) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let seg_id = self.speech_segment_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let duration_ms = (duration_seconds * 1000.0).round().clamp(0.0, 60_000.0) as u32;
+        if let Ok(mut slot) = self.current_speech.lock() {
+            *slot = Some((seg_id, trimmed.to_owned(), duration_ms));
+        }
+        self.set_phase(IrisBloomPhase::Speaking, true);
+    }
+
+    pub fn clear_speech_segment(&self, immediate: bool) {
+        if immediate {
+            if let Ok(mut slot) = self.current_speech.lock() {
+                *slot = None;
+            }
+        }
+    }
+
     pub fn set_phase(&self, phase: IrisBloomPhase, iris_speaking: bool) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let (speech_segment_id, speech_text, speech_duration_ms) = self
+            .current_speech
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|(id, text, dur)| (id, Some(text), dur))
+            .unwrap_or((0, None, 0));
         let state = IrisBloomState {
             phase,
             iris_speaking,
@@ -220,6 +252,9 @@ impl VoiceRuntime {
             muted: self.shared.is_muted(),
             speech_energy: self.shared.speech_energy(),
             generation,
+            speech_text,
+            speech_duration_ms,
+            speech_segment_id,
         };
         let _ = self.phase_tx.send(state);
     }
@@ -230,6 +265,13 @@ impl VoiceRuntime {
         s.muted = self.shared.is_muted();
         s.iris_speaking = self.shared.is_speaking() || self.browser_speaking.load(Ordering::Acquire);
         s.speech_energy = self.shared.speech_energy();
+        if let Ok(g) = self.current_speech.lock() {
+            if let Some((id, text, dur)) = g.as_ref() {
+                s.speech_segment_id = *id;
+                s.speech_text = Some(text.clone());
+                s.speech_duration_ms = *dur;
+            }
+        }
         s
     }
 
@@ -362,8 +404,33 @@ impl VoiceRuntime {
         if let Ok(mut s) = self.session_id.lock() {
             *s = None;
         }
+        self.clear_speech_segment(true);
         self.set_phase(IrisBloomPhase::Idle, false);
     }
+}
+
+/// Stops playback immediately, records what the user actually heard for silent
+/// prompt adaptation, aborts any in-flight generation task, and cancels only the
+/// interrupted utterance so a newer turn is never accidentally cancelled.
+fn trigger_barge_in(
+    core: &Arc<Core>,
+    session_id: &str,
+    active_turn_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    let snapshot = core.voice.shared.interrupt_playback_with_snapshot(None);
+    let interrupted_utterance = snapshot.as_ref().map(|s| s.utterance_id.clone());
+    core.record_interruption(session_id, snapshot);
+    if let Some(prev) = active_turn_task.take() {
+        prev.abort();
+    }
+    let cancel_core = core.clone();
+    let cancel_session = session_id.to_owned();
+    tokio::spawn(async move {
+        let _ = cancel_core
+            .cancel(&cancel_session, interrupted_utterance.as_deref())
+            .await;
+    });
+    core.voice.set_phase(IrisBloomPhase::Listening, false);
 }
 
 #[derive(Clone)]
@@ -980,10 +1047,15 @@ impl Core {
             cancelled: cancel.clone(),
             epoch: model_epoch.clone(),
         });
-        let enqueued = self
-            .voice
-            .shared
-            .enqueue_playback(utterance.to_owned(), arc, playback_epoch);
+        let duration_seconds = arc.len() as f64 / (44_100.0 * 2.0);
+        let enqueued = self.voice.shared.enqueue_playback_segment(
+            utterance.to_owned(),
+            index,
+            segment.to_owned(),
+            duration_seconds,
+            arc,
+            playback_epoch,
+        );
         if enqueued {
             self.voice.set_phase(IrisBloomPhase::Speaking, true);
             Ok(Some(started_at.elapsed().as_millis() as u64))
@@ -1063,6 +1135,7 @@ impl Core {
 
         let core = self.clone();
         let event_token = token.clone();
+        let event_session = session.clone();
         let mut audio_events = self.voice.shared.events.subscribe();
         tokio::spawn(async move {
             loop {
@@ -1071,20 +1144,37 @@ impl Core {
                     ev = audio_events.recv() => match ev {
                         Ok(AudioEvent::PlaybackStarted { utterance_id }) => {
                             core.voice.set_phase(IrisBloomPhase::Speaking, true);
-                            core.events.publish("voice.playback_started", "info", "Native playback started", json!({"utterance_id": utterance_id}));
+                            core.events.publish("voice.playback_started", "info", "Native playback started", json!({"session_id": event_session, "utterance_id": utterance_id}));
+                        }
+                        Ok(AudioEvent::SegmentStarted { utterance_id, segment_id, text, duration_seconds }) => {
+                            core.voice.set_speech_segment(text.clone(), duration_seconds);
+                            core.events.publish(
+                                "voice.playback_segment_started",
+                                "info",
+                                "Native playback segment started",
+                                json!({
+                                    "session_id": event_session,
+                                    "utterance_id": utterance_id,
+                                    "segment_id": segment_id,
+                                    "text": text,
+                                    "duration_seconds": duration_seconds,
+                                }),
+                            );
                         }
                         Ok(AudioEvent::PlaybackFinished { utterance_id }) => {
+                            core.voice.clear_speech_segment(false);
                             let next = if core.voice.active.load(Ordering::Acquire) {
                                 IrisBloomPhase::Listening
                             } else {
                                 IrisBloomPhase::Idle
                             };
                             core.voice.set_phase(next, false);
-                            core.events.publish("voice.playback_finished", "info", "Native playback finished", json!({"utterance_id": utterance_id}));
+                            core.events.publish("voice.playback_finished", "info", "Native playback finished", json!({"session_id": event_session, "utterance_id": utterance_id}));
                         }
                         Ok(AudioEvent::PlaybackInterrupted { utterance_id }) => {
+                            core.voice.clear_speech_segment(true);
                             core.voice.set_phase(IrisBloomPhase::Interrupted, false);
-                            core.events.publish("voice.playback_interrupted", "info", "Native playback interrupted", json!({"utterance_id": utterance_id}));
+                            core.events.publish("voice.playback_interrupted", "info", "Native playback interrupted", json!({"session_id": event_session, "utterance_id": utterance_id}));
                         }
                         Ok(AudioEvent::DeviceChanged { kind, detail }) => {
                             core.events.publish("voice.device_changed", "info", "Audio device updated", json!({"kind": kind, "device_id": detail}));
@@ -1172,28 +1262,21 @@ impl Core {
                         });
                     }
 
-                    // Instant natural barge-in when user speaks clearly over Iris TTS.
-                    // Never blocks the audio loop: cancels in-flight turn and preserves this frame.
-                    let required_frames = match dsp_cfg.interruption_sensitivity.as_str() {
-                        "high" => 6,
-                        "low" => 16,
-                        _ => 10,
+                    // Fast, reliable natural barge-in with leaky integrator so consonant dips
+                    // do not reset detection while Iris is speaking.
+                    let (required_frames, rms_threshold) = match dsp_cfg.interruption_sensitivity.as_str() {
+                        "high" => (3u32, 0.022f32),
+                        "low" => (8u32, 0.042f32),
+                        _ => (5u32, 0.028f32),
                     };
-                    if core.voice.shared.is_speaking() && is_user && rms > 0.045 {
+                    if core.voice.shared.is_speaking() && is_user && rms > rms_threshold {
                         barge_in_frames += 1;
                         if barge_in_frames >= required_frames {
                             barge_in_frames = 0;
-                            core.voice.shared.interrupt_playback(None);
-                            if let Some(prev) = active_turn_task.take() {
-                                prev.abort();
-                            }
-                            let cancel_core = core.clone();
-                            let cancel_session = session_for_loop.clone();
-                            tokio::spawn(async move {
-                                let _ = cancel_core.cancel(&cancel_session, None).await;
-                            });
-                            core.voice.set_phase(IrisBloomPhase::Listening, false);
+                            trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
                         }
+                    } else if core.voice.shared.is_speaking() {
+                        barge_in_frames = barge_in_frames.saturating_sub(1);
                     } else {
                         barge_in_frames = 0;
                     }
@@ -1208,6 +1291,10 @@ impl Core {
                             for ev in events {
                                 match ev {
                                     FeedEvent::SpeechStarted => {
+                                        if core.voice.shared.is_speaking() {
+                                            barge_in_frames = 0;
+                                            trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
+                                        }
                                         core.voice.update_diagnostics(|d| {
                                             d.speech_starts += 1;
                                             d.last_stage = Some("speech_started".into());
@@ -1290,6 +1377,11 @@ impl Core {
                                             d.last_stt_ms = Some(stt_ms);
                                             d.last_stage = Some("transcript_final".into());
                                         });
+                                        // Guarantee any remaining old playback is flushed before starting the new turn.
+                                        if core.voice.shared.has_pending_playback() {
+                                            barge_in_frames = 0;
+                                            trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
+                                        }
                                         core.voice.set_phase(IrisBloomPhase::Processing, false);
                                         core.events.publish(
                                             "voice.transcript.final",

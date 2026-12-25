@@ -282,16 +282,37 @@ impl PcmRing {
 pub struct PlaybackChunk {
     pub epoch: u64,
     pub utterance_id: String,
+    pub segment_id: usize,
+    pub text: String,
+    pub duration_seconds: f64,
     pub pcm_44k: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
-    PlaybackStarted { utterance_id: String },
-    PlaybackFinished { utterance_id: String },
-    PlaybackInterrupted { utterance_id: Option<String> },
-    DeviceChanged { kind: &'static str, detail: String },
-    DeviceError { kind: &'static str, message: String },
+    PlaybackStarted {
+        utterance_id: String,
+    },
+    SegmentStarted {
+        utterance_id: String,
+        segment_id: usize,
+        text: String,
+        duration_seconds: f64,
+    },
+    PlaybackFinished {
+        utterance_id: String,
+    },
+    PlaybackInterrupted {
+        utterance_id: Option<String>,
+    },
+    DeviceChanged {
+        kind: &'static str,
+        detail: String,
+    },
+    DeviceError {
+        kind: &'static str,
+        message: String,
+    },
 }
 
 /// Cached voice DSP settings read lock-free / cheaply on each audio frame.
@@ -314,6 +335,145 @@ impl Default for VoiceDspSettings {
     }
 }
 
+/// Snapshot of what the user actually heard before an interruption occurred.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpokenSnapshot {
+    pub utterance_id: String,
+    pub spoken_text: String,
+    pub full_enqueued_text: String,
+    pub interrupted_mid_segment: bool,
+}
+
+/// Slices `text` at a clean word boundary matching `fraction` (`0.0..=1.0`).
+pub(crate) fn slice_spoken_prefix(text: &str, fraction: f64) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || fraction <= 0.05 {
+        return String::new();
+    }
+    if fraction >= 0.92 {
+        return trimmed.to_owned();
+    }
+    let total_chars = trimmed.chars().count();
+    let target_chars = (total_chars as f64 * fraction).ceil() as usize;
+    let mut result = String::new();
+    let mut acc_chars = 0usize;
+    for word in trimmed.split_whitespace() {
+        let w_len = word.chars().count();
+        if !result.is_empty() && acc_chars + w_len > target_chars {
+            break;
+        }
+        if !result.is_empty() {
+            result.push(' ');
+            acc_chars += 1;
+        }
+        result.push_str(word);
+        acc_chars += w_len;
+        if acc_chars >= target_chars {
+            break;
+        }
+    }
+    if result.is_empty() && fraction > 0.12 {
+        if let Some(first) = trimmed.split_whitespace().next() {
+            return first.to_owned();
+        }
+    }
+    result
+}
+
+#[derive(Debug, Default)]
+struct PlaybackProgress {
+    utterance_id: String,
+    enqueued_segments: Vec<String>,
+    completed_segments: Vec<String>,
+    active_segment: Option<(String, usize, usize)>,
+    output_rate: u32,
+}
+
+impl PlaybackProgress {
+    fn reset(&mut self) {
+        self.utterance_id.clear();
+        self.enqueued_segments.clear();
+        self.completed_segments.clear();
+        self.active_segment = None;
+    }
+
+    fn record_enqueued(&mut self, utterance_id: &str, text: &str) {
+        if self.utterance_id != utterance_id {
+            self.reset();
+            self.utterance_id = utterance_id.to_owned();
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.enqueued_segments.push(trimmed.to_owned());
+        }
+    }
+
+    fn start_segment(&mut self, utterance_id: &str, text: &str, total_samples: usize, rate: u32) {
+        if self.utterance_id != utterance_id {
+            self.reset();
+            self.utterance_id = utterance_id.to_owned();
+        } else if let Some((prev_text, _, _)) = self.active_segment.take() {
+            if !prev_text.is_empty() {
+                self.completed_segments.push(prev_text);
+            }
+        }
+        if rate > 0 {
+            self.output_rate = rate;
+        }
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.active_segment = Some((trimmed.to_owned(), total_samples.max(1), 0));
+        }
+    }
+
+    fn add_played(&mut self, count: usize) {
+        if let Some((_, total, ref mut rendered)) = self.active_segment {
+            *rendered = rendered.saturating_add(count).min(total);
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some((text, _, _)) = self.active_segment.take() {
+            if !text.is_empty() {
+                self.completed_segments.push(text);
+            }
+        }
+    }
+
+    fn take_snapshot(&mut self) -> Option<SpokenSnapshot> {
+        if self.utterance_id.is_empty()
+            || (self.enqueued_segments.is_empty() && self.active_segment.is_none())
+        {
+            self.reset();
+            return None;
+        }
+        let mut spoken_parts = self.completed_segments.clone();
+        let mut interrupted_mid = false;
+        if let Some((ref seg_text, total, rendered)) = self.active_segment {
+            // Account for ~80 ms of hardware render latency so words still in the
+            // audio driver buffer are not treated as already heard.
+            let latency_samples = (self.output_rate.max(16_000) as usize * 80) / 1000;
+            let heard_samples = rendered.saturating_sub(latency_samples);
+            let fraction = (heard_samples as f64 / total.max(1) as f64).clamp(0.0, 1.0);
+            if fraction < 0.92 {
+                interrupted_mid = true;
+            }
+            let prefix = slice_spoken_prefix(seg_text, fraction);
+            if !prefix.is_empty() {
+                spoken_parts.push(prefix);
+            }
+        }
+        let snapshot = SpokenSnapshot {
+            utterance_id: self.utterance_id.clone(),
+            spoken_text: spoken_parts.join(" "),
+            full_enqueued_text: self.enqueued_segments.join(" "),
+            interrupted_mid_segment: interrupted_mid,
+        };
+        self.reset();
+        Some(snapshot)
+    }
+}
+
 /// Shared lock-free / lightweight coordination state for native and virtual audio engines.
 pub struct AudioShared {
     pub playback_epoch: AtomicU64,
@@ -327,6 +487,7 @@ pub struct AudioShared {
     pub mic_profile: Mutex<String>,
     pub dsp_settings: Mutex<VoiceDspSettings>,
     pub playback_queue: Mutex<VecDeque<PlaybackChunk>>,
+    playback_progress: Mutex<PlaybackProgress>,
     pub echo_ref_16k: Mutex<PcmRing>,
     pub events: broadcast::Sender<AudioEvent>,
     playback_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -346,6 +507,7 @@ impl AudioShared {
             mic_profile: Mutex::new("balanced".to_owned()),
             dsp_settings: Mutex::new(VoiceDspSettings::default()),
             playback_queue: Mutex::new(VecDeque::with_capacity(32)),
+            playback_progress: Mutex::new(PlaybackProgress::default()),
             echo_ref_16k: Mutex::new(PcmRing::with_capacity(16_000 * 2)),
             events: broadcast::channel(64).0,
             playback_waker: Mutex::new(None),
@@ -402,15 +564,68 @@ impl AudioShared {
         self.playback_epoch.load(Ordering::Acquire)
     }
 
-    /// Immediately invalidates any queued or in-flight playback audio (barge-in stop).
-    pub fn interrupt_playback(&self, utterance_id: Option<String>) -> u64 {
+    pub fn has_pending_playback(&self) -> bool {
+        self.is_speaking()
+            || self
+                .playback_queue
+                .lock()
+                .ok()
+                .is_some_and(|q| !q.is_empty())
+    }
+
+    pub fn on_render_segment_started(
+        &self,
+        utterance_id: &str,
+        text: &str,
+        total_output_samples: usize,
+        output_rate: u32,
+    ) {
+        if let Ok(mut progress) = self.playback_progress.lock() {
+            progress.start_segment(utterance_id, text, total_output_samples, output_rate);
+        }
+    }
+
+    pub fn on_render_samples_played(&self, count: usize) {
+        if count > 0 {
+            if let Ok(mut progress) = self.playback_progress.lock() {
+                progress.add_played(count);
+            }
+        }
+    }
+
+    pub fn on_render_playback_finished(&self) {
+        if let Ok(mut progress) = self.playback_progress.lock() {
+            progress.finish();
+        }
+    }
+
+    /// Immediately invalidates any queued or in-flight playback audio (barge-in stop)
+    /// and returns a snapshot of what the user actually heard so Iris can adapt silently.
+    pub fn interrupt_playback_with_snapshot(
+        &self,
+        utterance_id: Option<String>,
+    ) -> Option<SpokenSnapshot> {
         let mut queue = self
             .playback_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let was_active = self.speaking.load(Ordering::Acquire) || !queue.is_empty();
         let next = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = next;
         queue.clear();
         drop(queue);
+        let snapshot = if was_active {
+            self.playback_progress
+                .lock()
+                .ok()
+                .and_then(|mut p| p.take_snapshot())
+        } else {
+            if let Ok(mut p) = self.playback_progress.lock() {
+                p.reset();
+            }
+            None
+        };
+        let event_utt = utterance_id.or_else(|| snapshot.as_ref().map(|s| s.utterance_id.clone()));
         self.speaking.store(false, Ordering::Release);
         self.speech_energy_bits
             .store(0.0f32.to_bits(), Ordering::Release);
@@ -419,11 +634,37 @@ impl AudioShared {
         }
         let _ = self
             .events
-            .send(AudioEvent::PlaybackInterrupted { utterance_id });
-        next
+            .send(AudioEvent::PlaybackInterrupted { utterance_id: event_utt });
+        snapshot
+    }
+
+    /// Immediately invalidates any queued or in-flight playback audio (barge-in stop).
+    pub fn interrupt_playback(&self, utterance_id: Option<String>) -> u64 {
+        let _ = self.interrupt_playback_with_snapshot(utterance_id);
+        self.current_epoch()
     }
 
     pub fn enqueue_playback(&self, utterance_id: String, pcm_44k: Arc<[u8]>, epoch: u64) -> bool {
+        let duration_seconds = pcm_44k.len() as f64 / (44_100.0 * 2.0);
+        self.enqueue_playback_segment(
+            utterance_id,
+            0,
+            String::new(),
+            duration_seconds,
+            pcm_44k,
+            epoch,
+        )
+    }
+
+    pub fn enqueue_playback_segment(
+        &self,
+        utterance_id: String,
+        segment_id: usize,
+        text: String,
+        duration_seconds: f64,
+        pcm_44k: Arc<[u8]>,
+        epoch: u64,
+    ) -> bool {
         if let Ok(mut queue) = self.playback_queue.lock() {
             // Check while holding the same lock used by interruption.
             if epoch != self.playback_epoch.load(Ordering::Acquire) {
@@ -435,10 +676,16 @@ impl AudioShared {
             }
             queue.push_back(PlaybackChunk {
                 epoch,
-                utterance_id,
+                utterance_id: utterance_id.clone(),
+                segment_id,
+                text: text.clone(),
+                duration_seconds,
                 pcm_44k,
             });
             drop(queue);
+            if let Ok(mut progress) = self.playback_progress.lock() {
+                progress.record_enqueued(&utterance_id, &text);
+            }
             self.wake_playback();
             return true;
         }
@@ -491,6 +738,14 @@ impl VirtualAudio {
             let _ = self.shared.events.send(AudioEvent::PlaybackStarted {
                 utterance_id: chunk.utterance_id.clone(),
             });
+            if !chunk.text.is_empty() {
+                let _ = self.shared.events.send(AudioEvent::SegmentStarted {
+                    utterance_id: chunk.utterance_id.clone(),
+                    segment_id: chunk.segment_id,
+                    text: chunk.text,
+                    duration_seconds: chunk.duration_seconds,
+                });
+            }
             tmp_f32.clear();
             tmp_16k.clear();
             for pair in chunk.pcm_44k.chunks_exact(2) {
@@ -1193,6 +1448,8 @@ mod wasapi_impl {
                     .map_err(|e| format!("WASAPI render Start failed: {e}"))?;
                 let mut resampler = LinearResampler::new(44_100, fmt.rate);
                 let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(fmt.rate as usize);
+                let mut segment_markers: VecDeque<(usize, String, usize, String, f64, usize)> =
+                    VecDeque::with_capacity(16);
                 let mut current_utterance: Option<String> = None;
                 let mut current_epoch = shared.current_epoch();
                 let mut echo_resampler = LinearResampler::new(fmt.rate, 16_000);
@@ -1254,8 +1511,9 @@ mod wasapi_impl {
 
                     let epoch = shared.current_epoch();
                     if epoch != current_epoch {
-                        // Instant barge-in flush: drop all buffered samples immediately.
+                        // Instant barge-in flush: drop buffered samples and reset hardware render queue.
                         pending_out.clear();
+                        segment_markers.clear();
                         current_utterance = None;
                         current_epoch = epoch;
                         silent_since = None;
@@ -1263,6 +1521,10 @@ mod wasapi_impl {
                         shared
                             .speech_energy_bits
                             .store(0.0f32.to_bits(), Ordering::Release);
+                        let _ = unsafe { client.Stop() };
+                        let _ = unsafe { client.Reset() };
+                        let _ = unsafe { client.Start() };
+                        continue;
                     }
 
                     let padding = match unsafe { client.GetCurrentPadding() } {
@@ -1295,15 +1557,26 @@ mod wasapi_impl {
                             current_utterance = Some(chunk.utterance_id.clone());
                             shared.speaking.store(true, Ordering::Release);
                             let _ = shared.events.send(AudioEvent::PlaybackStarted {
-                                utterance_id: chunk.utterance_id,
+                                utterance_id: chunk.utterance_id.clone(),
                             });
                         }
+                        let marker_offset = pending_out.len();
                         tmp_f32.clear();
                         tmp_out.clear();
                         for pair in chunk.pcm_44k.chunks_exact(2) {
                             tmp_f32.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
                         }
                         resampler.process_f32(&tmp_f32, &mut tmp_out);
+                        if !chunk.text.is_empty() {
+                            segment_markers.push_back((
+                                marker_offset,
+                                chunk.utterance_id.clone(),
+                                chunk.segment_id,
+                                chunk.text,
+                                chunk.duration_seconds,
+                                tmp_out.len(),
+                            ));
+                        }
                         pending_out.extend(tmp_out.iter().copied());
                     }
 
@@ -1314,11 +1587,38 @@ mod wasapi_impl {
                     let target_gain = shared.volume();
                     let mut energy_sq = 0.0f32;
                     let mut had_audio = false;
+                    let mut rendered_count = 0usize;
                     tmp_rendered.clear();
                     tmp_rendered.reserve(avail);
                     for f in 0..avail {
                         let sample = if let Some(s) = pending_out.pop_front() {
+                            while let Some((offset, _, _, _, _, _)) = segment_markers.front() {
+                                if *offset == 0 {
+                                    if let Some((_, utt_id, seg_id, text, dur, total_samples)) =
+                                        segment_markers.pop_front()
+                                    {
+                                        shared.on_render_segment_started(
+                                            &utt_id,
+                                            &text,
+                                            total_samples,
+                                            fmt.rate,
+                                        );
+                                        let _ = shared.events.send(AudioEvent::SegmentStarted {
+                                            utterance_id: utt_id,
+                                            segment_id: seg_id,
+                                            text,
+                                            duration_seconds: dur,
+                                        });
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            for marker in &mut segment_markers {
+                                marker.0 = marker.0.saturating_sub(1);
+                            }
                             had_audio = true;
+                            rendered_count += 1;
                             gain_smooth += (target_gain - gain_smooth) * 0.01;
                             let out = (s * gain_smooth).clamp(-1.0, 1.0);
                             energy_sq += out * out;
@@ -1340,6 +1640,7 @@ mod wasapi_impl {
                     };
                     if had_audio {
                         silent_since = None;
+                        shared.on_render_samples_played(rendered_count);
                         // Align echo reference strictly to the rendered buffer leaving the speakers.
                         tmp_16k.clear();
                         echo_resampler.process_f32_to_i16(&tmp_rendered, &mut tmp_16k);
@@ -1353,6 +1654,7 @@ mod wasapi_impl {
                         let queue_empty = shared.playback_queue.lock().ok().is_some_and(|q| q.is_empty());
                         if queue_empty && since.elapsed() >= Duration::from_millis(220) {
                             if let Some(utt) = current_utterance.take() {
+                                shared.on_render_playback_finished();
                                 shared.speaking.store(false, Ordering::Release);
                                 shared
                                     .speech_energy_bits
@@ -1497,5 +1799,93 @@ mod tests {
                 .iter()
                 .all(|chunk| chunk.epoch == epoch)
         );
+    }
+
+    #[test]
+    fn virtual_audio_emits_segment_started_with_metadata() {
+        let v = VirtualAudio::new();
+        let mut rx = v.shared.events.subscribe();
+        let epoch = v.shared.current_epoch();
+        let pcm: Arc<[u8]> = vec![5u8; 8820].into();
+        assert!(v.shared.enqueue_playback_segment(
+            "utt-seg".into(),
+            2,
+            "Привет, мир!".into(),
+            0.1,
+            pcm,
+            epoch,
+        ));
+        assert_eq!(v.drain_playback(), 4410);
+        let mut saw_segment = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let AudioEvent::SegmentStarted {
+                utterance_id,
+                segment_id,
+                text,
+                duration_seconds,
+            } = ev
+            {
+                assert_eq!(utterance_id, "utt-seg");
+                assert_eq!(segment_id, 2);
+                assert_eq!(text, "Привет, мир!");
+                assert!((duration_seconds - 0.1).abs() < 1e-6);
+                saw_segment = true;
+            }
+        }
+        assert!(saw_segment, "expected SegmentStarted event");
+    }
+
+    #[test]
+    fn slice_spoken_prefix_respects_word_boundaries() {
+        let s = "Привет, сейчас расскажу как это работает под капотом.";
+        assert_eq!(slice_spoken_prefix(s, 0.0), "");
+        assert_eq!(slice_spoken_prefix(s, 0.04), "");
+        assert_eq!(slice_spoken_prefix(s, 1.0), s);
+        let partial = slice_spoken_prefix(s, 0.35);
+        assert!(partial.starts_with("Привет, сейчас"));
+        assert!(s.starts_with(&partial));
+        assert!(partial.len() < s.len());
+    }
+
+    #[test]
+    fn interrupt_playback_with_snapshot_captures_partial_and_unheard() {
+        let shared = AudioShared::new();
+        let epoch = shared.current_epoch();
+        let pcm: Arc<[u8]> = vec![0u8; 4410].into();
+        assert!(shared.enqueue_playback_segment(
+            "utt-42".into(),
+            0,
+            "Первая часть ответа про систему.".into(),
+            1.0,
+            pcm.clone(),
+            epoch,
+        ));
+        assert!(shared.enqueue_playback_segment(
+            "utt-42".into(),
+            1,
+            "Вторая часть которую не услышали.".into(),
+            1.0,
+            pcm,
+            epoch,
+        ));
+        shared.speaking.store(true, Ordering::Release);
+        shared.on_render_segment_started(
+            "utt-42",
+            "Первая часть ответа про систему.",
+            48_000,
+            48_000,
+        );
+        // Simulate 580 ms rendered (minus ~80 ms latency -> ~500 ms heard -> ~50% of seg 0).
+        shared.on_render_samples_played(27_840);
+
+        let snap = shared
+            .interrupt_playback_with_snapshot(None)
+            .expect("expected snapshot");
+        assert_eq!(snap.utterance_id, "utt-42");
+        assert!(snap.interrupted_mid_segment);
+        assert!(!snap.spoken_text.is_empty());
+        assert!(snap.spoken_text.starts_with("Первая"));
+        assert!(snap.full_enqueued_text.contains("Вторая часть"));
+        assert!(!shared.has_pending_playback());
     }
 }

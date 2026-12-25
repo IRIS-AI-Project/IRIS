@@ -162,6 +162,7 @@ impl Default for PrepState {
 struct State {
     manual: bool,
     game: bool,
+    loaded: bool,
     cancel: CancellationToken,
     last_used: Option<Instant>,
     device: Option<String>,
@@ -307,6 +308,7 @@ impl Models {
                             if let Some(mut w) = guard.take() {
                                 let _ = w.child.kill().await;
                                 let mut s = slot.state.lock().unwrap();
+                                s.loaded = false;
                                 s.last_used = None;
                                 s.device = None;
                                 s.fallback_reason = None;
@@ -552,18 +554,22 @@ impl Models {
             } else {
                 format!("{}: {stderr_tail}", k.label())
             };
-            slot.state.lock().unwrap().last_error = Some(msg.clone());
+            let mut s = slot.state.lock().unwrap();
+            s.loaded = false;
+            s.last_error = Some(msg.clone());
             anyhow::bail!("{msg}");
         }
         *guard = Some(worker);
         let (response, audio) = result?;
         if let Some(err) = response["error"].as_str() {
             let msg = format!("{}: {err}", k.label());
-            slot.state.lock().unwrap().last_error = Some(msg.clone());
+            let mut s = slot.state.lock().unwrap();
+            s.last_error = Some(msg.clone());
             anyhow::bail!("{msg}");
         }
         {
             let mut s = slot.state.lock().unwrap();
+            s.loaded = true;
             s.last_used = Some(Instant::now());
             s.last_error = None;
             s.ttl_reaped = false;
@@ -598,6 +604,7 @@ impl Models {
         {
             let mut s = slot.state.lock().unwrap();
             s.cancel = CancellationToken::new();
+            s.loaded = false;
             s.last_used = None;
             s.device = None;
             s.fallback_reason = None;
@@ -725,6 +732,7 @@ impl Models {
         json!({
             "id": k.name(),
             "status": status,
+            "loaded": s.loaded,
             "game": s.game,
             "manual": s.manual,
             "device": s.device,
@@ -797,6 +805,7 @@ impl Models {
     pub fn readiness_slot(&self, k: Kind, settings: &Value) -> (&'static str, Option<String>) {
         let st = self.status(k);
         let raw = st["status"].as_str().unwrap_or("unloaded");
+        let loaded = st["loaded"] == true;
         let err = st["error"].as_str().map(str::to_owned);
         let game = st["game"] == true;
         let manual = st["manual"] == true;
@@ -821,7 +830,7 @@ impl Models {
             return ("failed", err);
         }
         if raw == "busy" {
-            return ("loading", None);
+            return (if loaded { "ready" } else { "loading" }, None);
         }
         if game || manual {
             return ("deferred", None);
@@ -938,12 +947,16 @@ impl Models {
             _ => anyhow::bail!("Unknown voice action"),
         }
     }
+    fn is_loaded_ready(&self, k: Kind) -> bool {
+        let st = self.status(k);
+        st["status"] == "ready" || (st["status"] == "busy" && st["loaded"] == true)
+    }
     pub fn on_settings_changed(self: &Arc<Self>, settings: &Value) {
         let should_start = {
             let mut p = self.prep.lock().unwrap();
             let tts_on = settings["voice_tts_enabled"] == true;
-            let tts_ready = self.status(Kind::Tts)["status"] == "ready";
-            let stt_ready = self.status(Kind::Stt)["status"] == "ready";
+            let tts_ready = self.is_loaded_ready(Kind::Tts);
+            let stt_ready = self.is_loaded_ready(Kind::Stt);
             let mode = settings["voice_preparation_mode"].as_str().unwrap_or("background");
             p.total = self.count_steps(settings);
             if !tts_on && p.phase == PrepPhase::Failed && stt_ready {
@@ -982,13 +995,11 @@ impl Models {
         }
     }
     fn all_wanted_ready(&self, settings: &Value) -> bool {
-        let stt_ok = self.status(Kind::Stt)["status"] == "ready";
-        let vad_ok = !self.wanted(Kind::Vad, settings)
-            || self.status(Kind::Vad)["status"] == "ready";
-        let turn_ok = self.status(Kind::Turn)["status"] == "ready";
+        let stt_ok = self.is_loaded_ready(Kind::Stt);
+        let vad_ok = !self.wanted(Kind::Vad, settings) || self.is_loaded_ready(Kind::Vad);
+        let turn_ok = self.is_loaded_ready(Kind::Turn);
         let tts_ok = settings["voice_tts_enabled"] != true
-            || (self.status(Kind::Tts)["status"] == "ready"
-                && self.status(Kind::Accent)["status"] == "ready");
+            || (self.is_loaded_ready(Kind::Tts) && self.is_loaded_ready(Kind::Accent));
         stt_ok && vad_ok && turn_ok && tts_ok
     }
     async fn run_preparation(self: Arc<Self>, run_id: u64, token: CancellationToken, settings: Value) {
@@ -1222,5 +1233,21 @@ mod tests {
         assert_eq!(models.preparation(&settings)["phase"], "suspended");
         models.game(None, &settings).await;
         assert_eq!(models.preparation(&settings)["phase"], "unloaded");
+    }
+
+    #[tokio::test]
+    async fn busy_loaded_model_stays_ready_while_unloaded_busy_is_loading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let models = Models::new(tmp.path());
+        let settings = json!({
+            "voice_tts_enabled": true,
+            "voice_preparation_mode": "background"
+        });
+        let slot = &models.slots[Kind::Vad as usize];
+        let _guard = slot.child.lock().await;
+        assert_eq!(models.readiness_slot(Kind::Vad, &settings).0, "loading");
+        slot.state.lock().unwrap().loaded = true;
+        assert_eq!(models.readiness_slot(Kind::Vad, &settings).0, "ready");
+        assert!(models.is_loaded_ready(Kind::Vad));
     }
 }

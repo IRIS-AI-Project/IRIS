@@ -155,25 +155,95 @@ impl Clone for LiveFrame {
 }
 
 pub(crate) fn sanitize_for_tts(clause: &str) -> Option<String> {
-    let mut cleaned = clause
-        .replace("**", " ")
-        .replace("__", " ")
-        .replace('`', " ");
-    // Strip markdown heading prefixes like "## "
-    let trimmed_start = cleaned.trim_start();
-    if trimmed_start.starts_with('#') {
-        cleaned = trimmed_start.trim_start_matches('#').to_owned();
+    let mut cleaned = String::with_capacity(clause.len());
+    let chars: Vec<char> = clause.chars().collect();
+    let mut i = 0;
+    // Convert markdown links `[label](url)` into `label`
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let cb = i + 1 + close_bracket;
+                if cb + 1 < chars.len() && chars[cb + 1] == '(' {
+                    if let Some(close_paren) = chars[cb + 2..].iter().position(|&c| c == ')') {
+                        cleaned.extend(&chars[i + 1..cb]);
+                        i = cb + 2 + close_paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        cleaned.push(chars[i]);
+        i += 1;
     }
-    // Replace bare '<' and '>' outside explicit <ru>...</ru> / <en>...</en> tags
-    if cleaned.contains('<') || cleaned.contains('>') {
-        let lower = cleaned.to_lowercase();
-        let has_valid_tag = (lower.contains("<ru>") && lower.contains("</ru>"))
-            || (lower.contains("<en>") && lower.contains("</en>"));
-        if !has_valid_tag {
-            cleaned = cleaned.replace(['<', '>'], " ");
+
+    // Strip markdown formatting markers and zero-width characters
+    let mut out = String::with_capacity(cleaned.len());
+    for line in cleaned.lines() {
+        let trimmed = line.trim_start();
+        let line_body = if trimmed.starts_with('#') {
+            trimmed.trim_start_matches('#')
+        } else {
+            line
+        };
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        for ch in line_body.chars() {
+            match ch {
+                '*' | '_' | '`' | '~' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' => {
+                    out.push(' ')
+                }
+                '„' | '“' | '”' => out.push('"'),
+                '‘' | '’' => out.push('\''),
+                _ => out.push(ch),
+            }
         }
     }
-    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // Validate <ru>...</ru> and <en>...</en> balance; keep only balanced tags
+    let lower = out.to_lowercase();
+    let ru_open = lower.matches("<ru>").count();
+    let ru_close = lower.matches("</ru>").count();
+    let en_open = lower.matches("<en>").count();
+    let en_close = lower.matches("</en>").count();
+    let has_angle = out.contains('<') || out.contains('>');
+    if has_angle {
+        let balanced = ru_open == ru_close && en_open == en_close && (ru_open > 0 || en_open > 0);
+        if !balanced {
+            out = out
+                .replace("<ru>", " ")
+                .replace("</ru>", " ")
+                .replace("<RU>", " ")
+                .replace("</RU>", " ")
+                .replace("<en>", " ")
+                .replace("</en>", " ")
+                .replace("<EN>", " ")
+                .replace("</EN>", " ")
+                .replace(['<', '>'], " ");
+        } else {
+            // Even when counts match, drop any other angle brackets not belonging to <ru>/<en> tags
+            let mut filtered = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(pos) = rest.find(['<', '>']) {
+                filtered.push_str(&rest[..pos]);
+                let tail = &rest[pos..];
+                let tag = ["<ru>", "</ru>", "<en>", "</en>", "<RU>", "</RU>", "<EN>", "</EN>"]
+                    .into_iter()
+                    .find(|t| tail.starts_with(t));
+                if let Some(t) = tag {
+                    filtered.push_str(t);
+                    rest = &tail[t.len()..];
+                } else {
+                    filtered.push(' ');
+                    rest = &tail[1..];
+                }
+            }
+            filtered.push_str(rest);
+            out = filtered;
+        }
+    }
+
+    let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if !normalized.chars().any(|c| c.is_alphanumeric()) {
         return None;
     }
@@ -190,6 +260,7 @@ pub struct Core {
     pub telemetry: Arc<crate::telemetry::LlmTelemetry>,
     pub usage: Arc<SyncMutex<crate::telemetry::UsageTracker>>,
     pub excluded_memories: SyncMutex<HashMap<String, std::collections::HashSet<String>>>,
+    pub(crate) pending_interruption: SyncMutex<HashMap<String, InterruptionContext>>,
     pub ui_state: SyncMutex<Value>,
     settings_cache: SyncMutex<Option<(u64, Value)>>,
     hardware: crate::hardware::HardwareInfo,
@@ -213,6 +284,72 @@ pub struct Core {
     pub(crate) reminder_wake: tokio::sync::Notify,
     start_time: Instant,
     generation: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InterruptionContext {
+    pub utterance_id: String,
+    pub heard_text: String,
+    pub full_enqueued_text: String,
+    pub captured_at: Instant,
+}
+
+pub(crate) fn build_interruption_prompt(heard_text: &str, full_text: &str) -> Option<String> {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let heard = norm(heard_text);
+    let full = norm(full_text);
+    if full.is_empty() {
+        return None;
+    }
+    let unheard_raw = if heard.is_empty() {
+        full.as_str()
+    } else if full.to_lowercase().starts_with(&heard.to_lowercase()) {
+        // Slice safely by char count to respect multi-byte Cyrillic UTF-8 boundaries.
+        let heard_chars = heard.chars().count();
+        let byte_idx = full
+            .char_indices()
+            .nth(heard_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(full.len());
+        full[byte_idx..].trim_start()
+    } else {
+        // Fallback: if spoken words diverged slightly (e.g. markdown/normalization),
+        // treat the tail beyond heard word count as unheard.
+        let heard_words = heard.split_whitespace().count();
+        let full_words: Vec<&str> = full.split_whitespace().collect();
+        if heard_words >= full_words.len() {
+            return None;
+        }
+        let skip_prefix = full_words[..heard_words].join(" ");
+        let skip_chars = skip_prefix.chars().count();
+        let byte_idx = full
+            .char_indices()
+            .nth(skip_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(full.len());
+        full[byte_idx..].trim_start()
+    };
+    if unheard_raw.is_empty() {
+        return None;
+    }
+    let unheard: String = unheard_raw.chars().take(500).collect();
+    if heard.is_empty() {
+        Some(format!(
+            "Контекст прерванного ответа (скрытый, не озвучивай его): пользователь не успел услышать твой предыдущий ответ («{unheard}»). Не ссылайся на него как на уже сказанное; отвечай естественно на новую реплику пользователя и не упоминай сам факт перебивания, если об этом не спросили."
+        ))
+    } else {
+        Some(format!(
+            "Контекст прерванного ответа (скрытый, не озвучивай его):\n\
+             — Пользователь успел услышать: «{heard}»\n\
+             — Пользователь НЕ услышал: «{unheard}»\n\
+             Правила:\n\
+             1) Не комментируй сам факт перебивания, не извиняйся и не говори «ты меня перебил», если пользователь сам об этом не спросил.\n\
+             2) Опирайся только на то, что пользователь реально услышал, и на его новую реплику.\n\
+             3) Если пользователь меняет тему или уточняет — сразу подстройся.\n\
+             4) Если просит продолжить — плавно продолжай с места остановки без повторения уже услышанного.\n\
+             5) Если важный факт остался в неуслышанной части и нужен для нового ответа — естественно вплети его."
+        ))
+    }
 }
 
 struct ActiveTurn {
@@ -290,6 +427,7 @@ impl Core {
             telemetry,
             usage: Arc::new(SyncMutex::new(usage_tracker)),
             excluded_memories: SyncMutex::new(HashMap::new()),
+            pending_interruption: SyncMutex::new(HashMap::new()),
             ui_state: SyncMutex::new(json!({})),
             settings_cache: SyncMutex::new(None),
             hardware,
@@ -804,6 +942,15 @@ impl Core {
                 )))
             };
         }
+        if live {
+            let prev_utt = active
+                .as_ref()
+                .and_then(|t| t.turn.assistant.utterance_id.clone());
+            let snap = self.voice.shared.interrupt_playback_with_snapshot(prev_utt);
+            if snap.is_some() {
+                self.record_interruption(&request.session_id, snap);
+            }
+        }
         Self::end_active(&mut active).await?;
         let request_copy = request.clone();
         let turn = self
@@ -857,10 +1004,34 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn record_interruption(
+        &self,
+        session_id: &str,
+        snapshot: Option<crate::audio::SpokenSnapshot>,
+    ) {
+        if let Some(s) = snapshot {
+            if !s.spoken_text.is_empty() || !s.full_enqueued_text.is_empty() {
+                if let Ok(mut map) = self.pending_interruption.lock() {
+                    map.insert(
+                        session_id.to_owned(),
+                        InterruptionContext {
+                            utterance_id: s.utterance_id,
+                            heard_text: s.spoken_text,
+                            full_enqueued_text: s.full_enqueued_text,
+                            captured_at: Instant::now(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     pub async fn cancel(&self, session: &str, utterance: Option<&str>) -> Result<bool> {
-        self.voice
+        let snap = self
+            .voice
             .shared
-            .interrupt_playback(utterance.map(str::to_owned));
+            .interrupt_playback_with_snapshot(utterance.map(str::to_owned));
+        self.record_interruption(session, snap);
         let mut active = self.active.lock().await;
         self.check_session(session).await?;
         if active
@@ -957,6 +1128,13 @@ impl Core {
             .unwrap()
             .remove(&session_id_key)
             .unwrap_or_default();
+        let pending_interrupt = self
+            .pending_interruption
+            .lock()
+            .unwrap()
+            .remove(&session_id_key)
+            .filter(|ic| ic.captured_at.elapsed().as_secs() <= 90);
+        let pending_interrupt_for_db = pending_interrupt.clone();
         let context = self
             .store
             .call(move |profile| {
@@ -984,16 +1162,27 @@ impl Core {
                     .query_map([&context_turn.user.session_id], |r| r.get(0))?
                     .flatten()
                     .collect();
+                let saved_interrupted_full = pending_interrupt_for_db.and_then(|ic| {
+                    profile
+                        .db
+                        .query_row(
+                            "SELECT content FROM conversation_messages WHERE utterance_id=?1 AND role='assistant' LIMIT 1",
+                            [&ic.utterance_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok()
+                        .filter(|s| s.chars().count() >= ic.full_enqueued_text.chars().count())
+                });
                 profile
                     .context(&context_turn, max_history, budget, document, &recall_cancel)
                     .map(|(messages, memory, ctx_mems)| {
-                        (messages, memory, settings, guide, eid, ep_style, recent_assistant, ctx_mems)
+                        (messages, memory, settings, guide, eid, ep_style, recent_assistant, ctx_mems, saved_interrupted_full)
                     })
             })
             .await;
         let mut pending_tts_task: Option<JoinHandle<()>> = None;
         let result = match context {
-            Ok((mut messages, memory, mut settings, guide, eid, ep_style, recent_assistant, ctx_mems)) => {
+            Ok((mut messages, memory, mut settings, guide, eid, ep_style, recent_assistant, ctx_mems, saved_interrupted_full)) => {
                 last_event_id = eid;
                 used_context_memories = ctx_mems
                     .into_iter()
@@ -1081,8 +1270,24 @@ impl Core {
                         }
                     }
                     sys_notes.push(format!("Текущая обстановка и время: {}", crate::environment::Environment::ambient_time_header()));
+                    if let Some(ref ic) = pending_interrupt {
+                        let best_full = saved_interrupted_full
+                            .as_deref()
+                            .unwrap_or(&ic.full_enqueued_text);
+                        if let Some(note) = build_interruption_prompt(&ic.heard_text, best_full) {
+                            sys_notes.push(note);
+                        }
+                    }
                     let insert_at = messages.len().saturating_sub(1);
                     for note in sys_notes.into_iter().rev() {
+                        messages.insert(insert_at, json!({"role": "system", "content": note}));
+                    }
+                } else if let Some(ref ic) = pending_interrupt {
+                    let best_full = saved_interrupted_full
+                        .as_deref()
+                        .unwrap_or(&ic.full_enqueued_text);
+                    if let Some(note) = build_interruption_prompt(&ic.heard_text, best_full) {
+                        let insert_at = messages.len().saturating_sub(1);
                         messages.insert(insert_at, json!({"role": "system", "content": note}));
                     }
                 }
@@ -1179,7 +1384,7 @@ impl Core {
                                         core_events.publish(
                                             "voice.tts_error",
                                             "warning",
-                                            "TTS segment failed",
+                                            &format!("TTS segment failed: {msg}"),
                                             json!({"message": msg}),
                                         );
                                         if tts_cancel.is_cancelled() || model_epoch.is_cancelled() {
@@ -1223,9 +1428,14 @@ impl Core {
                                 epoch: model_epoch.clone(),
                             });
                             if native_playback
-                                && core_voice
-                                    .shared
-                                    .enqueue_playback(utterance_name.clone(), arc, playback_epoch)
+                                && core_voice.shared.enqueue_playback_segment(
+                                    utterance_name.clone(),
+                                    emitted_seg_id,
+                                    segment.clone(),
+                                    duration_seconds,
+                                    arc,
+                                    playback_epoch,
+                                )
                             {
                                 core_voice.set_phase(iris_ipc::IrisBloomPhase::Speaking, true);
                             }
@@ -1607,6 +1817,16 @@ mod live_audio_tests {
             Some("<en>Hello</en>".into())
         );
         assert_eq!(sanitize_for_tts("a < b > c"), Some("a b c".into()));
+        assert_eq!(
+            sanitize_for_tts("Смотри [документацию](https://example.com) и *пример*"),
+            Some("Смотри документацию и пример".into())
+        );
+        assert_eq!(
+            sanitize_for_tts("Слово _курсив_ и ~зачёркнуто~"),
+            Some("Слово курсив и зачёркнуто".into())
+        );
+        assert_eq!(sanitize_for_tts("<en>unclosed"), Some("unclosed".into()));
+        assert_eq!(sanitize_for_tts("„цитата“"), Some("\"цитата\"".into()));
     }
 
     #[test]
@@ -1637,5 +1857,23 @@ mod live_audio_tests {
             _ => panic!("expected AudioSegment"),
         }
         assert!(matches!(rx.try_recv().unwrap(), LiveFrame::Json(v) if v["type"] == "voice.utterance.finished"));
+    }
+
+    #[test]
+    fn build_interruption_prompt_handles_mid_reply_pre_speech_and_completed() {
+        let mid = build_interruption_prompt(
+            "Сначала проверь конфиг",
+            "Сначала проверь конфиг и потом перезапусти сервис.",
+        )
+        .expect("expected mid-reply prompt");
+        assert!(mid.contains("Сначала проверь конфиг"));
+        assert!(mid.contains("и потом перезапусти сервис."));
+        assert!(mid.contains("не говори «ты меня перебил»"));
+
+        let pre = build_interruption_prompt("", "Привет, сейчас расскажу план.").expect("expected pre-speech prompt");
+        assert!(pre.contains("не успел услышать"));
+        assert!(pre.contains("Привет, сейчас расскажу план."));
+
+        assert!(build_interruption_prompt("Всё уже сказано.", "Всё уже сказано.").is_none());
     }
 }
