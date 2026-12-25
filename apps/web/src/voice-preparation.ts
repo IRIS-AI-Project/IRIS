@@ -112,7 +112,7 @@ export function useVoicePreparation(
   );
   const effectivePreparation = preparation && preparation.phase === "ready"
     && !allModelsReady && !(ttsPaused && readiness?.live_ready)
-    && (hasExplicitFailure || hasExplicitLoading)
+    && (hasExplicitFailure || (hasExplicitLoading && previousPhase.current !== "ready"))
     ? {
       ...preparation,
       phase: hasExplicitFailure ? "failed" as const : "loading" as const,

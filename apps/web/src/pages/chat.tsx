@@ -256,6 +256,8 @@ export function ChatPage({
   const handledCodingReviewEventIdsRef = useRef<Set<string>>(new Set());
   const handledCodingSpeechRequestIdsRef = useRef<Set<string>>(new Set());
   const processedNativeEventIdsRef = useRef<Set<string>>(new Set());
+  const interruptedUtteranceIdsRef = useRef<Set<string>>(new Set());
+  const activeNativeUtteranceIdRef = useRef<string | null>(null);
   const nativeVoiceActiveRef = useRef(false);
   const lastNativeVolumeRef = useRef(1.0);
   messagesRef.current = messages;
@@ -1765,10 +1767,53 @@ export function ChatPage({
         setVoiceState("idle");
         updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
       } else if (event.type === "voice.playback_started") {
+        const utteranceId = getStringMetadata(event, "utterance_id");
+        if (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId)) {
+          continue;
+        }
+        if (utteranceId) activeNativeUtteranceIdRef.current = utteranceId;
         clearLiveSttTranscript();
         setVoiceState("speaking");
         updateConversationStatus("Iris отвечает");
-      } else if (event.type === "voice.playback_finished" || event.type === "voice.playback_interrupted") {
+      } else if (event.type === "voice.playback_segment_started") {
+        const utteranceId = getStringMetadata(event, "utterance_id");
+        if (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId)) {
+          continue;
+        }
+        if (utteranceId) activeNativeUtteranceIdRef.current = utteranceId;
+        clearLiveSttTranscript();
+        setVoiceState("speaking");
+        updateConversationStatus("Iris отвечает");
+        const segText = getStringMetadata(event, "text");
+        const rawDur = event.metadata?.duration_seconds;
+        const rawSegId = event.metadata?.segment_id;
+        const durationSeconds = typeof rawDur === "number" && Number.isFinite(rawDur) ? rawDur : 0;
+        const segmentId = typeof rawSegId === "number" && Number.isFinite(rawSegId) ? rawSegId : undefined;
+        if (segText) {
+          applyPlaybackSubtitleSegment(segText, durationSeconds, segmentId);
+        }
+      } else if (event.type === "voice.playback_interrupted") {
+        const utteranceId = getStringMetadata(event, "utterance_id");
+        if (utteranceId) {
+          const set = interruptedUtteranceIdsRef.current;
+          set.add(utteranceId);
+          if (set.size > 32) {
+            const oldest = set.values().next().value;
+            if (oldest !== undefined) set.delete(oldest);
+          }
+        }
+        activeNativeUtteranceIdRef.current = null;
+        clearPlaybackSubtitleState();
+        setLoading(false);
+        setVoiceState((current) => current === "recording" ? "recording" : "idle");
+        updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
+      } else if (event.type === "voice.playback_finished") {
+        const utteranceId = getStringMetadata(event, "utterance_id");
+        if (utteranceId && activeNativeUtteranceIdRef.current && utteranceId !== activeNativeUtteranceIdRef.current) {
+          continue;
+        }
+        activeNativeUtteranceIdRef.current = null;
+        clearPlaybackSubtitleState();
         setLoading(false);
         setVoiceState("idle");
         updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
@@ -1777,7 +1822,7 @@ export function ChatPage({
         setVoiceState("idle");
       }
     }
-  }, [clearLiveSttTranscript, ensureLiveOutput, events, microphoneMuted, sessionId, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
+  }, [applyPlaybackSubtitleSegment, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLiveOutput, events, microphoneMuted, sessionId, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
 
   const toggleLive = async () => {
     if (!sessionId || liveConnectingRef.current || microphoneStarting || voicePausedRef.current) return;

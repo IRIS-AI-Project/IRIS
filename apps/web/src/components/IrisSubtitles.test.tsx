@@ -342,4 +342,65 @@ describe("IrisSubtitles Component", () => {
     expect(screen.getByText(/6 ноября/).closest("article")).toHaveClass("is-active-cue");
     vi.useRealTimers();
   });
+
+  it("does not reset intra-segment cue timers when streaming tokens append to the message", () => {
+    vi.useFakeTimers();
+    const segment = "Первое короткое предложение. Второе короткое предложение.";
+    const cues = splitIntoSubtitleCues(segment, 45);
+    expect(cues.length).toBeGreaterThanOrEqual(2);
+
+    const view = render(
+      <IrisSubtitles
+        messages={[{ id: "stream-1", role: "assistant", content: segment }]}
+        loading={true}
+        voiceState="speaking"
+        livePlaybackSegment={segment}
+        livePlaybackDurationSeconds={2}
+        livePlaybackRevision={1}
+      />
+    );
+    expect(screen.getByText(cues[0]).closest("article")).toHaveClass("is-active-cue");
+
+    act(() => { vi.advanceTimersByTime(600); });
+    view.rerender(
+      <IrisSubtitles
+        messages={[{ id: "stream-1", role: "assistant", content: `${segment} Ещё текст.` }]}
+        loading={true}
+        voiceState="speaking"
+        livePlaybackSegment={segment}
+        livePlaybackDurationSeconds={2}
+        livePlaybackRevision={1}
+      />
+    );
+
+    act(() => { vi.advanceTimersByTime(600); });
+    expect(screen.getByText(/Второе короткое предложение\./).closest("article")).toHaveClass("is-active-cue");
+    vi.useRealTimers();
+  });
+
+  it("keeps a short opening cue readable before advancing to the next cue", () => {
+    vi.useFakeTimers();
+    const segment = "Ну смотри, сейчас я подробно расскажу про весь механизм работы этой штуки.";
+    const cues = splitIntoSubtitleCues(segment, 45);
+    expect(cues.length).toBeGreaterThanOrEqual(2);
+
+    render(
+      <IrisSubtitles
+        messages={[{ id: "onset-1", role: "assistant", content: segment }]}
+        loading={false}
+        voiceState="speaking"
+        livePlaybackSegment={segment}
+        livePlaybackDurationSeconds={1.6}
+        livePlaybackElapsedSeconds={0}
+        livePlaybackRevision={1}
+      />
+    );
+
+    expect(screen.getByText(cues[0]).closest("article")).toHaveClass("is-active-cue");
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(screen.getByText(cues[0]).closest("article")).toHaveClass("is-active-cue");
+    act(() => { vi.advanceTimersByTime(300); });
+    expect(screen.getByText(cues[1]).closest("article")).toHaveClass("is-active-cue");
+    vi.useRealTimers();
+  });
 });

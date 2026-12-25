@@ -234,6 +234,11 @@ export function IrisSubtitles({
   const [speechCompleted, setSpeechCompleted] = useState(false);
   const lastMessageIdRef = useRef<string>(messageId);
   const wasSpeakingRef = useRef(false);
+  const segmentClockRef = useRef<{ key: string; startedAtMs: number; baseElapsed: number }>({
+    key: "",
+    startedAtMs: 0,
+    baseElapsed: 0,
+  });
   const cueCallback = useRef(onCueChange);
   cueCallback.current = onCueChange;
 
@@ -262,6 +267,7 @@ export function IrisSubtitles({
       setActiveCueIndex(0);
       setSpeechCompleted(false);
       wasSpeakingRef.current = false;
+      segmentClockRef.current = { key: "", startedAtMs: 0, baseElapsed: 0 };
     }
   }, [messageId, cues.length]);
 
@@ -288,6 +294,11 @@ export function IrisSubtitles({
   // first line until the next audio segment arrives.
   useEffect(() => {
     if (activeAudio) return; // HTML5 Audio controls exact index directly below
+
+    if (!livePlaybackSegment) {
+      segmentClockRef.current = { key: "", startedAtMs: 0, baseElapsed: 0 };
+      return;
+    }
 
     if (voiceState === "speaking" && livePlaybackSegment) {
       const fullText = cues.join(" ");
@@ -319,17 +330,44 @@ export function IrisSubtitles({
         const totalDuration = livePlaybackTotalDurationSeconds > 0
           ? livePlaybackTotalDurationSeconds
           : livePlaybackDurationSeconds;
-        const elapsedSeconds = Math.max(0, livePlaybackElapsedSeconds);
+        const segmentKey = `${messageId}:${livePlaybackRevision}:${segText}`;
+        if (segmentClockRef.current.key !== segmentKey) {
+          segmentClockRef.current = {
+            key: segmentKey,
+            startedAtMs: Date.now(),
+            baseElapsed: Math.max(0, livePlaybackElapsedSeconds),
+          };
+        }
+        const effectiveElapsedSeconds = segmentClockRef.current.baseElapsed
+          + Math.max(0, (Date.now() - segmentClockRef.current.startedAtMs) / 1000);
         const spanLength = Math.max(1, segmentEnd - startPos);
 
         if (totalDuration > 0 && spanLength > 0) {
+          const getCueWeight = (cue: string) => {
+            const trimmed = cue.trim();
+            const pause = /[.!?…]$/.test(trimmed) ? 10 : /[,;:—–]$/.test(trimmed) ? 5 : 0;
+            return Math.max(1, trimmed.length) + pause;
+          };
+          const coveredIndices: number[] = [];
+          for (let i = matchedStartIndex; i < cues.length; i++) {
+            if (i > matchedStartIndex && cueStarts[i] >= segmentEnd) break;
+            coveredIndices.push(i);
+          }
+          const coveredWeights = coveredIndices.map((idx) => getCueWeight(cues[idx]));
+          const totalWeight = coveredWeights.reduce((sum, w) => sum + w, 0) || 1;
+          const onsetSeconds = matchedStartIndex === 0 && segmentClockRef.current.baseElapsed === 0 ? 0.10 : 0;
+
           const timers: number[] = [];
           let caughtUpIndex = matchedStartIndex;
-          for (let i = matchedStartIndex + 1; i < cues.length; i++) {
-            const cueStart = cueStarts[i];
-            if (cueStart >= segmentEnd) break;
-            const progress = Math.min(0.96, Math.max(0, (cueStart - startPos) / spanLength));
-            const delayMs = (progress * totalDuration - elapsedSeconds) * 1000;
+          let cumulativeWeight = coveredWeights[0] ?? 0;
+          for (let k = 1; k < coveredIndices.length; k++) {
+            const i = coveredIndices[k];
+            const progress = Math.min(0.96, Math.max(0, cumulativeWeight / totalWeight));
+            cumulativeWeight += coveredWeights[k];
+            const rawDelayMs = (progress * totalDuration + onsetSeconds - effectiveElapsedSeconds) * 1000;
+            const delayMs = k === 1 && matchedStartIndex === 0 && effectiveElapsedSeconds < 0.05
+              ? Math.max(rawDelayMs, Math.min(totalDuration * 1000 * 0.42, 420))
+              : rawDelayMs;
             if (delayMs <= 0) {
               caughtUpIndex = Math.max(caughtUpIndex, i);
             } else {
@@ -345,7 +383,7 @@ export function IrisSubtitles({
         }
       }
     }
-  }, [livePlaybackSegment, livePlaybackDurationSeconds, livePlaybackElapsedSeconds, livePlaybackTotalDurationSeconds, livePlaybackRevision, voiceState, loading, hasVoicePending, cues, activeAudio]);
+  }, [messageId, livePlaybackSegment, livePlaybackDurationSeconds, livePlaybackElapsedSeconds, livePlaybackTotalDurationSeconds, livePlaybackRevision, voiceState, loading, hasVoicePending, cues, activeAudio]);
 
   // Once playback ends, keep only the final cue as the muted previous line.
   // A newly generated but not-yet-spoken message remains current.

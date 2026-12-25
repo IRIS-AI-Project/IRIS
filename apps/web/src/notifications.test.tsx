@@ -561,5 +561,39 @@ describe("Unified Notification System", () => {
       expect(screen.getByText("GigaAM (STT): missing weights")).toBeVisible();
       expect(screen.getByRole("button", { name: "Повторить загрузку" })).toBeVisible();
     });
+
+    it("does not re-show the ready toast on transient busy/loading slot jitter after ready", () => {
+      const refresh = vi.fn(async () => null);
+      function VoiceStatus({ vad }: { vad: ReadinessResponse["vad"] }) {
+        const readiness: ReadinessResponse = {
+          phase: vad === "ready" ? "ready" : "text_ready",
+          text_chat: "ready",
+          stt: "ready",
+          tts: "ready",
+          vad,
+          live_ready: vad === "ready",
+          errors: [],
+          voice_preparation: {
+            phase: "ready",
+            mode: "background",
+            current: null,
+            completed: 4,
+            total: 4,
+          },
+        };
+        useVoicePreparation(readiness, true, false, 1, refresh);
+        return <NotificationHost maxVisible={2} />;
+      }
+
+      const view = render(<VoiceStatus vad="ready" />);
+      expect(screen.getByText("Голосовые модели готовы.")).toBeVisible();
+      act(() => { vi.advanceTimersByTime(4500); });
+      act(() => { vi.advanceTimersByTime(250); });
+      expect(screen.queryByText("Голосовые модели готовы.")).toBeNull();
+
+      view.rerender(<VoiceStatus vad="loading" />);
+      view.rerender(<VoiceStatus vad="ready" />);
+      expect(screen.queryByText("Голосовые модели готовы.")).toBeNull();
+    });
   });
 });
