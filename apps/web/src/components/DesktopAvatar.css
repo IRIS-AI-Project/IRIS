@@ -53,8 +53,9 @@ html.desktop-avatar-root, .desktop-avatar-root body, .desktop-avatar-root #root 
 .desktop-document-current { display: flex; align-items: center; gap: 8px; padding: 4px 12px 8px; }
 .desktop-document-current span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .desktop-document-current button { min-height: 44px; padding: 4px 8px; font-size: 12px; }
-.desktop-avatar-captions { position: absolute; box-sizing: border-box; padding: 14px 20px; pointer-events: none; }
-.desktop-avatar-captions p { margin: 0; font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif); font-size: 18px; font-weight: 700; line-height: 24px; text-shadow: 0 1px 3px rgb(0 0 0 / .35); overflow-wrap: anywhere; white-space: normal; max-height: 48px; overflow: hidden; }
+.desktop-avatar-captions.desktop-avatar-glass { position: absolute; box-sizing: border-box; display: flex; align-items: center; padding: 7px 14px; pointer-events: none; border: 1px solid rgb(226 224 219 / .14); border-radius: 20px; background: #252525; color: #e2e0db; box-shadow: 0 4px 12px rgb(0 0 0 / .2); }
+.desktop-avatar-captions.desktop-avatar-glass::before { display: none; }
+.desktop-avatar-captions p { margin: 0; font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif); font-size: 18px; font-weight: 700; line-height: 24px; overflow-wrap: anywhere; white-space: normal; max-height: 48px; overflow: hidden; }
 .desktop-pose-debug { margin-top: 6px; padding-top: 6px; border-top: 1px solid rgb(225 221 239 / .1); }
 .desktop-pose-debug .iris-disclosure-trigger { min-height: 36px; padding: 6px 10px; font-size: 12px; }
 .desktop-pose-debug-body { display: grid; gap: 8px; padding: 6px 4px 2px; }

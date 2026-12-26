@@ -278,28 +278,38 @@ async fn models(State(core): State<Arc<Core>>) -> Json<Value> {
 }
 
 async fn unload_voice(State(core): State<Arc<Core>>) -> HttpResult {
-    if core.voice.active.load(std::sync::atomic::Ordering::Acquire) {
-        core.stop_native_voice();
-    }
     let settings = core.settings().await?;
-    Ok(Json(core.models.unload_voice(&settings).await))
+    // Dropping an HTTP request must not leave the preparation in "unloading"
+    // with only a subset of workers stopped.
+    let task = tokio::spawn(async move {
+        if core.voice.active.load(std::sync::atomic::Ordering::Acquire) {
+            core.stop_native_voice();
+        }
+        let snapshot = core.models.unload_voice(&settings).await;
+        core.events.publish("voice.preparation_changed", "info", "Voice models unloaded", snapshot.clone());
+        snapshot
+    });
+    task.await.map(Json).map_err(|_| HttpError::unavailable("Could not unload voice models"))
 }
+
 async fn game_mode(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> HttpResult {
     let profile = match body.get("profile") {
         Some(Value::Null) => None,
-        Some(Value::String(s)) if matches!(s.as_str(), "voice" | "all" | "tts") => Some(s.as_str()),
+        Some(Value::String(s)) if matches!(s.as_str(), "voice" | "all" | "tts") => Some(s.clone()),
         _ => return Err(HttpError::invalid("Invalid profile")),
     };
-    if matches!(profile, Some("voice" | "all"))
-        && core.voice.active.load(std::sync::atomic::Ordering::Acquire)
-    {
-        core.stop_native_voice();
-    }
     let settings = core.settings().await?;
-    core.models.game(profile, &settings).await;
-    if profile.is_none() {
-        core.models.maybe_resume_after_game(&settings);
-    }
+    // Finish the serialized transition even if the shell disconnects or
+    // retries while an inference process is still shutting down.
+    tokio::spawn(async move {
+        if matches!(profile.as_deref(), Some("voice" | "all"))
+            && core.voice.active.load(std::sync::atomic::Ordering::Acquire)
+        {
+            core.stop_native_voice();
+        }
+        core.models.game(profile.as_deref(), &settings).await;
+        core.events.publish("game_mode.changed", "info", "Applied model profile", body);
+    }).await.map_err(|_| HttpError::unavailable("Could not apply game profile"))?;
     Ok(Json(json!({"settled":true,"error":null})))
 }
 async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>) -> HttpResult {
@@ -308,6 +318,7 @@ async fn prepare_voice(State(core): State<Arc<Core>>, Path(action): Path<String>
         .models
         .prepare_action(&action, &settings)
         .map_err(|_| HttpError::invalid("Unknown voice action"))?;
+    core.events.publish("voice.preparation_changed", "info", "Voice preparation updated", snapshot.clone());
     Ok(Json(snapshot))
 }
 async fn settings(State(core): State<Arc<Core>>) -> HttpResult {
@@ -844,6 +855,14 @@ async fn dispatch_feed_events(
                 )
                 .await
                 {
+                    return false;
+                }
+            }
+            FeedEvent::EmptyTranscript => {
+                if !send(
+                    socket,
+                    json!({"type":"conversation.phase", "phase":"listening", "generation":generation}),
+                ).await {
                     return false;
                 }
             }

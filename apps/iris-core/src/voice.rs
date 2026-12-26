@@ -559,6 +559,236 @@ impl VoiceRuntime {
     }
 }
 
+/// Collects a short onset before allowing microphone audio into VAD during
+/// playback. Durations are measured in samples because capture block sizes vary.
+#[derive(Default)]
+struct BargeInGate {
+    evidence: usize,
+    onset: Vec<i16>,
+    released: bool,
+    confirmed: bool,
+    window: std::collections::VecDeque<(usize, bool)>,
+    window_samples: usize,
+    released_samples: usize,
+    quiet_samples: usize,
+}
+
+impl BargeInGate {
+    fn reset(&mut self) {
+        self.evidence = 0;
+        self.onset.clear();
+        self.released = false;
+        self.confirmed = false;
+        self.window.clear();
+        self.window_samples = 0;
+        self.released_samples = 0;
+        self.quiet_samples = 0;
+    }
+
+    fn push<'a>(&mut self, samples: &'a [i16], user: bool, rms: f32, sensitivity: &str) -> Option<std::borrow::Cow<'a, [i16]>> {
+        if self.confirmed {
+            return Some(std::borrow::Cow::Borrowed(samples));
+        }
+        let (required, threshold) = match sensitivity {
+            "high" => (2_880, 0.009),
+            "low" => (6_400, 0.018),
+            _ => (3_200, 0.012),
+        };
+        let voiced = user && rms > threshold;
+        if self.released {
+            self.released_samples += samples.len();
+            self.quiet_samples = if voiced { 0 } else { self.quiet_samples + samples.len() };
+            // A VAD that has not confirmed speech must not leave the gate open.
+            if self.released_samples >= 8_000 || self.quiet_samples >= 2_400 {
+                self.reset();
+                return None;
+            }
+            return Some(std::borrow::Cow::Borrowed(samples));
+        }
+        // Count voiced samples only inside a bounded window. Isolated peaks
+        // expire even when capture block sizes change.
+        self.window.push_back((samples.len(), voiced));
+        self.window_samples += samples.len();
+        if voiced { self.evidence += samples.len(); }
+        while self.window_samples > 8_000 {
+            let excess = self.window_samples - 8_000;
+            let Some((count, was_voiced)) = self.window.pop_front() else { break };
+            let removed = count.min(excess);
+            self.window_samples -= removed;
+            if was_voiced { self.evidence -= removed; }
+            if count > removed { self.window.push_front((count - removed, was_voiced)); }
+        }
+        self.onset.extend_from_slice(samples);
+        // Keep enough onset for VAD and transcription, including short consonant dips.
+        let max = 8_000;
+        if self.onset.len() > max {
+            self.onset.drain(..self.onset.len() - max);
+        }
+        if self.evidence >= required && self.evidence * 5 >= self.window_samples * 2 {
+            self.released = true;
+            self.released_samples = 0;
+            self.quiet_samples = 0;
+            Some(std::borrow::Cow::Owned(std::mem::take(&mut self.onset)))
+        } else {
+            None
+        }
+    }
+
+    fn speech_started(&mut self, energy_fallback: bool) -> bool {
+        self.confirmed = true;
+        !energy_fallback
+    }
+
+    fn playback_ended<'a>(&mut self, samples: &'a [i16]) -> std::borrow::Cow<'a, [i16]> {
+        if self.confirmed {
+            return std::borrow::Cow::Borrowed(samples);
+        }
+        // Only retain a pending onset when recent frames were accepted as
+        // possible speech. Rejected playback echo never enters the next turn.
+        let mut trailing = 0usize;
+        let mut first_voiced = None;
+        let mut position = self.window_samples;
+        if !self.released {
+            for &(count, voiced) in self.window.iter().rev() {
+                position -= count;
+                if voiced {
+                    if first_voiced.is_none() && trailing > 2_400 { break; }
+                    first_voiced = Some(position);
+                } else if first_voiced.is_none() {
+                    trailing += count;
+                }
+            }
+        }
+        let pending = if let Some(position) = first_voiced {
+            let start = position.saturating_sub(1_280).min(self.onset.len());
+            let mut onset = self.onset[start..].to_vec();
+            onset.extend_from_slice(samples);
+            std::borrow::Cow::Owned(onset)
+        } else {
+            std::borrow::Cow::Borrowed(samples)
+        };
+        self.reset();
+        pending
+    }
+}
+
+#[cfg(test)]
+mod barge_in_tests {
+    use super::BargeInGate;
+    use crate::audio_dsp::{AudioDsp, MicProfile};
+
+    #[test]
+    fn quiet_fixture_barge_in_requires_speech_over_echo() {
+        fn pcm(bytes: &[u8]) -> Vec<i16> {
+            let start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            bytes[start..].chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]])).collect()
+        }
+        let playback = pcm(include_bytes!("../../../tests/fixtures/live_audio/assistant_echo_ru.wav"));
+        let speech = pcm(include_bytes!("../../../tests/fixtures/live_audio/quiet_ending_ru.wav"));
+        for (overlap, reflection) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut dsp = AudioDsp::new(16_000);
+            let mut gate = BargeInGate::default();
+            let mut released = false;
+            for start in (0..speech.len()).step_by(512) {
+                let end = (start + 512).min(speech.len());
+                let reference = &playback[start..end];
+                let mut mic: Vec<i16> = (start..end).map(|i| {
+                    (playback[i] as f32 * 0.28
+                        + if reflection && i >= 80 { playback[i - 80] as f32 * 0.06 } else { 0.0 }
+                        + if overlap { speech[i] as f32 * 0.35 } else { 0.0 })
+                        .clamp(-32768.0, 32767.0) as i16
+                }).collect();
+                let (user, rms) = dsp.process_pcm16(&mut mic, Some(reference), MicProfile::Speakers, "auto", "balanced");
+                released |= gate.push(&mic, user, rms, "balanced").is_some();
+            }
+            assert_eq!(released, overlap, "quiet speech overlap={overlap}, reflection={reflection}");
+        }
+    }
+
+    #[test]
+    fn transient_and_echo_do_not_release_playback() {
+        let mut gate = BargeInGate::default();
+        let block = [1000; 320];
+        for _ in 0..10 {
+            assert!(gate.push(&block, false, 0.2, "high").is_none());
+            assert!(gate.push(&block, true, 0.08, "high").is_none());
+            assert!(gate.push(&block, true, 0.001, "high").is_none());
+        }
+    }
+
+    #[test]
+    fn sustained_voice_preserves_onset_across_variable_blocks() {
+        let mut gate = BargeInGate::default();
+        assert!(gate.push(&[1; 1000], true, 0.08, "balanced").is_none());
+        assert!(gate.push(&[2; 2000], true, 0.08, "balanced").is_none());
+        let onset = gate.push(&[3; 1160], true, 0.08, "balanced").unwrap();
+        assert_eq!(onset.len(), 4160);
+        assert_eq!(onset[0], 1);
+        assert!(gate.push(&[4; 320], false, 0.0, "balanced").is_some());
+        gate.reset();
+        assert!(gate.push(&[4; 320], true, 0.08, "balanced").is_none());
+    }
+
+    #[test]
+    fn unconfirmed_release_expires_and_sparse_peaks_do_not_accumulate() {
+        let mut gate = BargeInGate::default();
+        assert!(gate.push(&[1; 3200], true, 0.04, "balanced").is_some());
+        for _ in 0..7 {
+            assert!(gate.push(&[0; 320], false, 0.001, "balanced").is_some());
+        }
+        assert!(gate.push(&[0; 320], false, 0.001, "balanced").is_none());
+        assert!(gate.push(&[1; 320], true, 0.08, "balanced").is_none());
+        gate.reset();
+        for _ in 0..100 {
+            assert!(gate.push(&[1; 320], true, 0.08, "balanced").is_none());
+            assert!(gate.push(&[0; 1600], false, 0.001, "balanced").is_none());
+        }
+    }
+
+    #[test]
+    fn speech_starting_before_playback_ends_is_preserved_once() {
+        let mut gate = BargeInGate::default();
+        assert!(gate.push(&[1; 2400], true, 0.04, "balanced").is_none());
+        let audio = gate.playback_ended(&[2; 320]);
+        assert_eq!(&audio[..2400], &[1; 2400]);
+        assert_eq!(&audio[2400..], &[2; 320]);
+        assert_eq!(&*gate.playback_ended(&[3; 320]), &[3; 320]);
+
+        assert!(gate.push(&[1; 3200], true, 0.04, "balanced").is_some());
+        assert_eq!(&*gate.playback_ended(&[2; 320]), &[2; 320]);
+    }
+
+    #[test]
+    fn rejected_echo_is_not_replayed_when_playback_ends() {
+        let mut gate = BargeInGate::default();
+        for _ in 0..20 {
+            assert!(gate.push(&[7; 320], false, 0.1, "balanced").is_none());
+        }
+        assert_eq!(&*gate.playback_ended(&[9; 320]), &[9; 320]);
+
+        assert!(gate.push(&[7; 3200], false, 0.1, "balanced").is_none());
+        assert!(gate.push(&[8; 1000], true, 0.04, "balanced").is_none());
+        let audio = gate.playback_ended(&[9; 320]);
+        assert_eq!(&audio[..1280], &[7; 1280]);
+        assert_eq!(&audio[1280..2280], &[8; 1000]);
+    }
+
+    #[test]
+    fn energy_fallback_keeps_the_entire_turn_without_interrupting_at_onset() {
+        let mut gate = BargeInGate::default();
+        assert!(gate.push(&[1; 3200], true, 0.04, "balanced").is_some());
+        assert!(!gate.speech_started(true));
+        for _ in 0..200 {
+            assert!(gate.push(&[2; 320], false, 0.0, "balanced").is_some());
+        }
+        assert_eq!(&*gate.playback_ended(&[3; 320]), &[3; 320]);
+        gate.reset();
+        assert!(gate.push(&[1; 3200], true, 0.04, "balanced").is_some());
+        assert!(gate.speech_started(false));
+    }
+}
+
 /// Stops playback immediately, records what the user actually heard for silent
 /// prompt adaptation, aborts any in-flight generation task, and cancels only the
 /// interrupted utterance so a newer turn is never accidentally cancelled.
@@ -567,7 +797,7 @@ fn trigger_barge_in(
     session_id: &str,
     active_turn_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
-    let snapshot = core.voice.shared.interrupt_playback_with_snapshot(None);
+    let (epoch, snapshot) = core.voice.shared.interrupt_and_capture(None);
     let interrupted_utterance = snapshot.as_ref().map(|s| s.utterance_id.clone());
     core.record_interruption(session_id, snapshot);
     if let Some(prev) = active_turn_task.take() {
@@ -576,8 +806,8 @@ fn trigger_barge_in(
     let cancel_core = core.clone();
     let cancel_session = session_id.to_owned();
     tokio::spawn(async move {
-        let _ = cancel_core
-            .cancel(&cancel_session, interrupted_utterance.as_deref())
+        cancel_core
+            .cancel_interrupted_generation(&cancel_session, interrupted_utterance.as_deref(), epoch)
             .await;
     });
     core.voice.set_phase(IrisBloomPhase::Listening, false);
@@ -669,7 +899,17 @@ pub enum FeedEvent {
     TurnPending,
     TurnCompleted { forced: bool, provider: &'static str },
     Finalizing,
+    EmptyTranscript,
     Transcript { raw: String, stt_ms: u64, audio_ms: u64 },
+}
+
+impl FeedEvent {
+    fn recognized(response: &Value, stt_ms: u64, audio_ms: u64) -> Self {
+        match response["text"].as_str().filter(|s| !s.trim().is_empty()) {
+            Some(text) => Self::Transcript { raw: text.to_owned(), stt_ms, audio_ms },
+            None => Self::EmptyTranscript,
+        }
+    }
 }
 
 impl Models {
@@ -789,13 +1029,7 @@ impl VoiceInput {
             self.valid()?;
             let stt_ms = stt_started.elapsed().as_millis() as u64;
             let audio_ms = (tail / 32) as u64;
-            if let Some(text) = m["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                events.push(FeedEvent::Transcript {
-                    raw: text.to_owned(),
-                    stt_ms,
-                    audio_ms,
-                });
-            }
+            events.push(FeedEvent::recognized(&m, stt_ms, audio_ms));
         }
         self.audio.clear();
         self.pending.clear();
@@ -977,13 +1211,7 @@ impl VoiceInput {
                     self.valid()?;
                     let stt_ms = stt_started.elapsed().as_millis() as u64;
                     let audio_ms = (tail / 32) as u64;
-                    if let Some(text) = m["text"].as_str().filter(|s| !s.trim().is_empty()) {
-                        results.push(FeedEvent::Transcript {
-                            raw: text.to_string(),
-                            stt_ms,
-                            audio_ms,
-                        });
-                    }
+                    results.push(FeedEvent::recognized(&m, stt_ms, audio_ms));
                 }
                 self.audio.clear();
                 self.speech = false;
@@ -1347,7 +1575,8 @@ impl Core {
                             }
                             core.events.publish("voice.device_error", "warning", &message, json!({"kind": kind}));
                         }
-                        Err(_) => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -1362,7 +1591,7 @@ impl Core {
                 let mut dsp = AudioDsp::new(16_000);
                 let mut ref_buf = vec![0i16; 2048];
                 let mut pcm_bytes = Vec::with_capacity(4096);
-                let mut barge_in_frames = 0u32;
+                let mut barge_gate = BargeInGate::default();
                 let mut active_turn_task: Option<tokio::task::JoinHandle<()>> = None;
                 let mut pending_frames = 0u64;
                 let mut pending_bytes = 0u64;
@@ -1374,7 +1603,7 @@ impl Core {
                         _ = core.voice.shared.capture_changed.notified() => {
                             input.discard_capture();
                             dsp = AudioDsp::new(16_000);
-                            barge_in_frames = 0;
+                            barge_gate.reset();
                             core.voice.user_speech_ended();
                             continue;
                         }
@@ -1432,28 +1661,20 @@ impl Core {
                         });
                     }
 
-                    // Fast, reliable natural barge-in with leaky integrator so consonant dips
-                    // do not reset detection while Iris is speaking.
-                    let (required_frames, rms_threshold) = match dsp_cfg.interruption_sensitivity.as_str() {
-                        "high" => (3u32, 0.022f32),
-                        "low" => (8u32, 0.042f32),
-                        _ => (5u32, 0.028f32),
-                    };
-                    if core.voice.shared.is_speaking() && is_user && rms > rms_threshold {
-                        barge_in_frames += 1;
-                        if barge_in_frames >= required_frames {
-                            barge_in_frames = 0;
-                            trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
-                        }
-                    } else if core.voice.shared.is_speaking() {
-                        barge_in_frames = barge_in_frames.saturating_sub(1);
-                    } else {
-                        barge_in_frames = 0;
-                    }
-
                     pcm_bytes.clear();
                     pcm_bytes.reserve(samples.len() * 2);
-                    for s in &samples {
+                    let feed_samples = if core.voice.shared.is_speaking() {
+                        match barge_gate.push(&samples, is_user, rms, &dsp_cfg.interruption_sensitivity) {
+                            Some(buffered) => buffered,
+                            None => {
+                                input.discard_capture();
+                                continue;
+                            }
+                        }
+                    } else {
+                        barge_gate.playback_ended(&samples)
+                    };
+                    for s in feed_samples.iter() {
                         pcm_bytes.extend_from_slice(&s.to_le_bytes());
                     }
                     let was_speaking = input.speaking();
@@ -1465,12 +1686,21 @@ impl Core {
                         Ok(events) => {
                             let ended = !input.speaking() && (was_speaking || !events.is_empty());
                             for ev in events {
+                                if matches!(ev, FeedEvent::SpeechStarted)
+                                    && barge_gate.speech_started(input.energy_fallback())
+                                    && core.voice.shared.is_speaking()
+                                {
+                                    trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
+                                }
+                                // Unconfirmed energy must not switch Bloom or the
+                                // subtitles from speaking to listening mid-answer.
+                                if input.energy_fallback() && core.voice.shared.is_speaking()
+                                    && !matches!(ev, FeedEvent::Transcript { .. } | FeedEvent::VadFallback { .. })
+                                {
+                                    continue;
+                                }
                                 match ev {
                                     FeedEvent::SpeechStarted => {
-                                        if core.voice.shared.is_speaking() {
-                                            barge_in_frames = 0;
-                                            trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
-                                        }
                                         core.voice.update_diagnostics(|d| {
                                             d.speech_starts += 1;
                                             d.last_stage = Some("speech_started".into());
@@ -1542,6 +1772,14 @@ impl Core {
                                             json!({"session_id": session_for_loop}),
                                         );
                                     }
+                                    FeedEvent::EmptyTranscript => {
+                                        core.events.publish(
+                                            "voice.empty_transcript",
+                                            "info",
+                                            "No speech recognized",
+                                            json!({"session_id": session_for_loop}),
+                                        );
+                                    }
                                     FeedEvent::Transcript { raw, stt_ms, audio_ms } => {
                                         if core.voice.shared.capture_session() != Some(capture_session) {
                                             continue;
@@ -1558,7 +1796,7 @@ impl Core {
                                         });
                                         // Guarantee any remaining old playback is flushed before starting the new turn.
                                         if core.voice.shared.has_pending_playback() {
-                                            barge_in_frames = 0;
+                                            barge_gate.reset();
                                             trigger_barge_in(&core, &session_for_loop, &mut active_turn_task);
                                         }
                                         core.voice.set_phase(IrisBloomPhase::Processing, false);
@@ -1615,6 +1853,7 @@ impl Core {
                                 }
                             }
                             if ended {
+                                barge_gate.reset();
                                 core.voice.user_speech_ended();
                             }
                         }
@@ -1760,6 +1999,17 @@ fn mute_survives_unrelated_settings_and_voice_restart() {
     voice.apply_settings(&json!({"voice_muted": false}), true);
     assert!(!voice.phase_rx.borrow().muted);
     assert!(!voice.shared.is_muted());
+}
+
+#[test]
+fn recognition_finishes_even_when_stt_returns_no_text() {
+    for value in [json!({"text":"   "}), json!({})] {
+        assert!(matches!(FeedEvent::recognized(&value, 42, 500), FeedEvent::EmptyTranscript));
+    }
+    assert!(matches!(
+        FeedEvent::recognized(&json!({"text":"привет"}), 42, 500),
+        FeedEvent::Transcript { stt_ms: 42, audio_ms: 500, .. }
+    ));
 }
 
 #[test]

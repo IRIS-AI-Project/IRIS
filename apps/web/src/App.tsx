@@ -741,11 +741,25 @@ function MainApp() {
     if (!servicesReady) return;
     let disposed = false;
     let overviewTimer: number;
-    let readinessTimer: number;
     const pollOverview = async () => {
       if (!document.hidden) await refreshOverview();
       if (!disposed) overviewTimer = window.setTimeout(pollOverview, 10_000);
     };
+    void pollOverview();
+    return () => {
+      disposed = true;
+      overviewRevision.current += 1;
+      window.clearTimeout(overviewTimer);
+    };
+  }, [refreshOverview, servicesReady]);
+
+  // A tray or manual action can start preparation right after an idle poll.
+  // Refresh immediately and switch to the short interval for that transition.
+  const preparingVoice = ["loading", "stopping", "unloading", "suspending"].includes(preparation?.phase ?? "");
+  useEffect(() => {
+    if (!servicesReady) return;
+    let disposed = false;
+    let readinessTimer: number;
     const pollReadiness = async () => {
       const result = await refreshReadiness();
       if (!disposed) {
@@ -755,16 +769,13 @@ function MainApp() {
         readinessTimer = window.setTimeout(pollReadiness, busy ? 700 : 10_000);
       }
     };
-    void pollOverview();
     void pollReadiness();
     return () => {
       disposed = true;
-      overviewRevision.current += 1;
       readinessEpoch.current += 1;
-      window.clearTimeout(overviewTimer);
       window.clearTimeout(readinessTimer);
     };
-  }, [refreshOverview, refreshReadiness, servicesReady]);
+  }, [refreshReadiness, servicesReady, preparingVoice, gameMode.phase, gameMode.profile]);
 
   useEffect(() => {
     try {

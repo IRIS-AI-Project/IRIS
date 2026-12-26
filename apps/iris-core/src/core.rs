@@ -402,6 +402,11 @@ impl Core {
             let public = initial.public();
             models.apply_device_settings(&public);
             voice.apply_settings(&public, true);
+            models.initialize(
+                &public,
+                std::env::var("NEUROASIST_INITIAL_GAME_PROFILE").ok().as_deref(),
+                std::env::var("NEUROASIST_SAFE_MODE").as_deref() == Ok("1"),
+            );
         }
         let key = credentials.deepseek_api_key.take();
         let files = crate::files::DeepSeekFiles::new(&config.provider_url, key.clone())
@@ -1037,21 +1042,38 @@ impl Core {
     }
 
     pub async fn cancel(&self, session: &str, utterance: Option<&str>) -> Result<bool> {
+        let mut active = self.active.lock().await;
+        self.check_session(session).await?;
+        // A delayed socket or HTTP cancellation must not clear a newer
+        // reply. Generation may have finished while its audio is playing.
+        if utterance.is_some() && !active.as_ref().is_some_and(|t| t.matches(session, utterance)) {
+            return Ok(false);
+        }
         let snap = self
             .voice
             .shared
             .interrupt_playback_with_snapshot(utterance.map(str::to_owned));
+        let interrupted = snap.is_some();
         self.record_interruption(session, snap);
-        let mut active = self.active.lock().await;
-        self.check_session(session).await?;
-        if active
-            .as_ref()
-            .is_some_and(|turn| !turn.task.is_finished() && turn.matches(session, utterance))
-        {
+        if active.as_ref().is_some_and(|t| !t.task.is_finished() && t.matches(session, utterance)) {
             Self::end_active(&mut active).await?;
             return Ok(true);
         }
-        Ok(false)
+        Ok(interrupted)
+    }
+
+    pub(crate) async fn cancel_interrupted_generation(
+        &self,
+        session: &str,
+        utterance: Option<&str>,
+        epoch: u64,
+    ) {
+        let mut active = self.active.lock().await;
+        if self.voice.shared.current_epoch() == epoch
+            && active.as_ref().is_some_and(|t| !t.task.is_finished() && t.matches(session, utterance))
+        {
+            let _ = Self::end_active(&mut active).await;
+        }
     }
 
     pub(crate) async fn live_disconnected(&self, session: &str) {

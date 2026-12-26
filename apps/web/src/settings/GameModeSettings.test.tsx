@@ -90,6 +90,38 @@ describe("game mode settings", () => {
     await waitFor(() => expect(desktop.invoke).toHaveBeenCalledWith("set_manual_model_unload", { profile: null }));
   });
 
+  it.each([
+    ["waiting", "Загрузить модели"],
+    ["paused", "Загрузить модели"],
+    ["unloaded", "Восстановить модели"],
+    ["failed", "Повторить восстановление"],
+  ] as const)("allows a manual load after leaving the game in %s", async (phase, label) => {
+    desktop.invoke.mockResolvedValue({ phase: "waiting", profile: null, application: null, manual_profile: null, error: null });
+    const restore = vi.fn(async () => {});
+    render(<Harness initial={{ enabled: true, profile: "voice", always: [], exceptions: [] }}
+      readiness={{
+        phase: "text_ready", text_chat: "ready", stt: "deferred", tts: "deferred", vad: "deferred",
+        live_ready: false, errors: [],
+        voice_preparation: { phase, mode: "ask", current: null, completed: 0, total: 4 },
+      }} onVoicePreparationAction={restore} />);
+    const button = await screen.findByRole("button", { name: label });
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    await waitFor(() => expect(restore).toHaveBeenCalledWith("restore"));
+  });
+
+  it("can clear an orphaned game suspension without an active application", async () => {
+    desktop.invoke.mockResolvedValue({ phase: "waiting", profile: null, application: null, manual_profile: null, error: null });
+    render(<Harness initial={{ enabled: true, profile: "voice", always: [], exceptions: [] }}
+      readiness={{
+        phase: "text_ready", text_chat: "ready", stt: "deferred", tts: "deferred", vad: "deferred",
+        live_ready: false, errors: [], game_mode_voice_paused: true,
+        voice_preparation: { phase: "suspended", mode: "background", current: null, completed: 0, total: 4, suspended: true },
+      }} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Восстановить модели" }));
+    await waitFor(() => expect(desktop.invoke).toHaveBeenCalledWith("set_manual_model_unload", { profile: null }));
+  });
+
   it("moves applications between inclusion and exclusion lists without duplicates", async () => {
     render(<Harness initial={{ enabled: true, profile: "voice", always: ["game.exe"], exceptions: [] }} />);
     expect(desktop.invoke).not.toHaveBeenCalledWith("list_game_mode_apps");

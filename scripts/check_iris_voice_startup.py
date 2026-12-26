@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify all 7 packaged voice startup & model preparation scenarios in isolated profiles.
+"""Verify packaged voice startup & model preparation scenarios in isolated profiles.
 
 Never touches real microphone, speakers, paid APIs, user profile, or original model weights.
 """
@@ -41,13 +41,14 @@ def free_port() -> int:
 
 def child_model_pids(core_pid: int) -> list[int]:
     cmd = (
-        f"Get-CimInstance Win32_Process -Filter \"Name='iris-model.exe' AND ParentProcessId={core_pid}\" "
+        f"Get-CimInstance Win32_Process -ErrorAction Stop -Filter \"Name='iris-model.exe' AND ParentProcessId={core_pid}\" "
         "| Select-Object -ExpandProperty ProcessId"
     )
     res = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", cmd],
         capture_output=True,
         text=True,
+        check=True,
         timeout=15,
     )
     return [int(line.strip()) for line in res.stdout.splitlines() if line.strip().isdigit()]
@@ -167,7 +168,7 @@ async def ws_voice_input_ready(port: int, session_id: str) -> dict:
 
 
 def check_desktop_cold_start(models_dir: Path) -> dict:
-    print("[1/7] Cold start via Iris.exe (isolated profile) + background auto-prep...")
+    print("[1/8] Cold start via Iris.exe (isolated profile) + background auto-prep...")
     before_iris = set(list_named_pids("Iris"))
     before_core = set(list_named_pids("iris-core"))
     with tempfile.TemporaryDirectory(prefix="iris-vs-desktop-") as tmp:
@@ -237,7 +238,7 @@ def check_desktop_cold_start(models_dir: Path) -> dict:
 
 
 def check_first_mic_boundary(models_dir: Path) -> dict:
-    print("[2/7] First mic enable up to real device boundary (with TTS on & TTS off)...")
+    print("[2/8] First mic enable up to real device boundary (with TTS on & TTS off)...")
     # Subcase A: default voice_tts_enabled=true, mode=ask
     with tempfile.TemporaryDirectory(prefix="iris-vs-mic-on-") as tmp:
         c = CoreClient(free_port(), Path(tmp), models_dir, {"voice_preparation_mode": "ask"})
@@ -278,7 +279,7 @@ def check_first_mic_boundary(models_dir: Path) -> dict:
 
 
 def check_unload_restore(models_dir: Path) -> dict:
-    print("[3/7] Manual unload and restore...")
+    print("[3/8] Manual unload and restore...")
     with tempfile.TemporaryDirectory(prefix="iris-vs-unload-") as tmp:
         c = CoreClient(free_port(), Path(tmp), models_dir, {"voice_preparation_mode": "ask"})
         try:
@@ -299,7 +300,7 @@ def check_unload_restore(models_dir: Path) -> dict:
 
 
 def check_reenable_and_single_flight(models_dir: Path) -> dict:
-    print("[4/7] Concurrent request deduplication & re-enabling voice mode...")
+    print("[4/8] Concurrent request deduplication & re-enabling voice mode...")
     with tempfile.TemporaryDirectory(prefix="iris-vs-dedupe-") as tmp:
         c = CoreClient(free_port(), Path(tmp), models_dir, {"voice_preparation_mode": "ask"})
         try:
@@ -310,7 +311,7 @@ def check_reenable_and_single_flight(models_dir: Path) -> dict:
             rd, _ = c.poll_until(lambda d: d["voice_preparation"]["phase"] == "ready", timeout=60.0)
             assert rd["live_ready"] is True, rd
             worker_count = len(child_model_pids(c.proc.pid))
-            assert worker_count <= 5, f"Unexpected duplicate workers: {worker_count}"
+            assert 1 <= worker_count <= 5, f"Unexpected worker count: {worker_count}"
             st, sess = c.req("POST", "/conversation/session")
             for _ in range(2):
                 msg = asyncio.run(ws_voice_input_ready(c.port, sess["session_id"]))
@@ -321,7 +322,7 @@ def check_reenable_and_single_flight(models_dir: Path) -> dict:
 
 
 def check_cancel_and_retry(models_dir: Path) -> dict:
-    print("[5/7] Cancel during preparation and retry...")
+    print("[5/8] Cancel during preparation and retry...")
     with tempfile.TemporaryDirectory(prefix="iris-vs-cancel-") as tmp:
         c = CoreClient(free_port(), Path(tmp), models_dir, {"voice_preparation_mode": "ask"})
         try:
@@ -344,7 +345,7 @@ def check_cancel_and_retry(models_dir: Path) -> dict:
 
 
 def check_single_worker_failure(models_dir: Path) -> dict:
-    print("[6/7] Single worker failure (required STT missing + optional TTS missing)...")
+    print("[6/8] Single worker failure (required STT missing + optional TTS missing)...")
     # Subcase A: missing required STT weights
     with tempfile.TemporaryDirectory(prefix="iris-vs-fail-stt-") as tmp:
         empty_models = Path(tmp) / "empty-models"
@@ -398,7 +399,7 @@ def check_single_worker_failure(models_dir: Path) -> dict:
 
 
 def check_missing_gpu_runtime(models_dir: Path) -> dict:
-    print("[7/7] Missing optional GPU runtime fallback (DirectML -> CPU)...")
+    print("[7/8] Missing optional GPU runtime fallback (DirectML -> CPU)...")
     assert not (models_dir / "runtime" / "directml" / "onnxruntime.dll").exists()
     with tempfile.TemporaryDirectory(prefix="iris-vs-nogpu-") as tmp:
         c = CoreClient(
@@ -419,6 +420,43 @@ def check_missing_gpu_runtime(models_dir: Path) -> dict:
             c.close()
 
 
+def check_game_restore(models_dir: Path) -> dict:
+    print("[8/8] Automatic startup, game mode, release and manual restore...")
+    with tempfile.TemporaryDirectory(prefix="iris-vs-game-") as tmp:
+        c = CoreClient(free_port(), Path(tmp), models_dir, {"voice_preparation_mode": "startup"})
+        try:
+            def ready():
+                rd, _ = c.poll_until(lambda d: d["voice_preparation"]["phase"] in {"ready", "failed"})
+                assert rd["voice_preparation"]["phase"] == "ready", rd["voice_preparation"]
+                assert rd["live_ready"] and rd["tts"] == "ready"
+                assert all(m["loaded"] and not m["game"] and not m["manual"]
+                           for m in rd["models_runtime"] if m["id"] != "e5"), rd["models_runtime"]
+
+            def profile(name):
+                st, result = c.req("PUT", "/internal/game-mode", {"profile": name})
+                assert st == 200 and result["settled"] and not result["error"], result
+                rd = c.req("GET", "/readiness?include_models=false")[1]
+                assert rd["game_mode_profile"] == name, rd
+                return rd["voice_preparation"]["phase"]
+
+            ready()  # No POST from the WebView, even with fast startup enabled.
+            assert profile("all") == "suspended"
+            assert profile("voice") == "suspended"
+            profile(None)
+            ready()
+            profile("tts")
+            profile(None)
+            ready()
+            assert c.req("POST", "/voice/unload")[1]["phase"] == "unloaded"
+            assert profile("voice") == "suspended"
+            assert profile(None) == "unloaded"
+            assert c.req("POST", "/voice/preparation/start")[1]["phase"] == "loading"
+            ready()
+            return {"status": "passed"}
+        finally:
+            c.close()
+
+
 def main() -> int:
     assert CORE_EXE.is_file(), f"Missing {CORE_EXE}"
     assert IRIS_EXE.is_file(), f"Missing {IRIS_EXE}"
@@ -431,6 +469,7 @@ def main() -> int:
     results["5_cancel_retry"] = check_cancel_and_retry(MODELS_DIR)
     results["6_single_worker_failure"] = check_single_worker_failure(MODELS_DIR)
     results["7_missing_gpu_runtime"] = check_missing_gpu_runtime(MODELS_DIR)
+    results["8_game_restore"] = check_game_restore(MODELS_DIR)
     print(json.dumps({"ok": True, "app_dir": str(APP_DIR), "checks": results}, indent=2, ensure_ascii=False))
     return 0
 

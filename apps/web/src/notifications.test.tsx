@@ -27,6 +27,37 @@ describe("Unified Notification System", () => {
   });
 
   describe("notificationStore / notify helper", () => {
+    it.each([
+      ["startup", "waiting", false, "interface"],
+      ["background", "waiting", false, "interface"],
+      ["background", "suspended", false, "interface"],
+      ["dialog", "suspended", true, "dialog"],
+      ["dialog", "waiting", false, null],
+      ["ask", "waiting", true, null],
+      ["startup", "paused", true, null],
+    ] as const)("signals %s preparation when %s and dialog=%s without animation frames", async (mode, phase, inDialog, command) => {
+      const refresh = vi.fn(async () => null);
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("{}"));
+      function VoiceStatus() {
+        useVoicePreparation({
+          phase: "text_ready", text_chat: "ready", stt: "deferred", tts: "deferred", vad: "deferred",
+          live_ready: false, errors: [], voice_preparation: { mode, phase, current: null, completed: 0, total: 4 },
+        }, true, inDialog, 1, refresh);
+        return null;
+      }
+      try {
+        render(<VoiceStatus />);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        if (command) {
+          expect(fetch).toHaveBeenCalledWith(expect.stringContaining(`/voice/preparation/${command}`), expect.objectContaining({ method: "POST" }));
+        } else {
+          expect(fetch).not.toHaveBeenCalled();
+        }
+      } finally {
+        fetch.mockRestore();
+      }
+    });
+
     it("keeps the voice status pinned across actions and dismisses it after success", async () => {
       const base = { mode: "ask", current: null, completed: 0, total: 4 } as const;
       const refresh = vi.fn(async () => null);

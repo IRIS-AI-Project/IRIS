@@ -115,6 +115,8 @@ struct Process {
     birth: u64,
     name: String,
     key: String,
+    // Only automatic detection is tied to a particular game window.
+    window: Option<usize>,
 }
 
 impl Process {
@@ -124,12 +126,41 @@ impl Process {
             birth,
             key: process_key(&name),
             name,
+            window: None,
         }
     }
 
     fn same_instance(&self, other: &Self) -> bool {
-        (self.pid, self.birth) == (other.pid, other.birth)
+        (self.pid, self.birth, self.window) == (other.pid, other.birth, other.window)
     }
+}
+
+// Size alone cannot distinguish a game from a video, a slide show or F11.
+// Prefer positive engine / install layout evidence. Unknown games can still
+// be opted in explicitly, even when they never enter fullscreen.
+fn looks_like_game(image: &str, window_class: &str) -> bool {
+    let path = image.replace('/', "\\").to_lowercase();
+    let name = path.rsplit('\\').next().unwrap_or_default();
+    if matches!(
+        name,
+        "steam.exe"
+            | "steamwebhelper.exe"
+            | "epicgameslauncher.exe"
+            | "epicwebhelper.exe"
+            | "unrealeditor.exe"
+            | "ue4editor.exe"
+            | "unity.exe"
+            | "gamebar.exe"
+    ) {
+        return false;
+    }
+    matches!(
+        window_class,
+        "UnityWndClass" | "UnrealWindow" | "Godot" | "Valve001"
+    ) || path.contains("\\steamapps\\common\\")
+        || path.contains("\\gog games\\")
+        || (path.contains("\\xboxgames\\") && path.contains("\\content\\"))
+        || (path.contains("\\binaries\\win64\\") && name.ends_with("-shipping.exe"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -236,9 +267,15 @@ pub(crate) struct GameModeStatus {
 }
 
 #[derive(Default)]
+struct ManualRequest {
+    profile: Option<Profile>,
+    restore: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct GameMode {
     target: Mutex<Option<Profile>>,
-    manual_profile: Mutex<Option<Profile>>,
+    manual: Mutex<ManualRequest>,
     status: Mutex<GameModeStatus>,
     worker: OnceLock<thread::Thread>,
 }
@@ -277,9 +314,12 @@ pub(crate) fn set_manual_model_unload(
     }
     let game = app.state::<GameMode>();
     *game
-        .manual_profile
+        .manual
         .lock()
-        .map_err(|_| "game mode manual profile mutex poisoned")? = profile;
+        .map_err(|_| "game mode manual profile mutex poisoned")? = ManualRequest {
+        profile,
+        restore: profile.is_none(),
+    };
     if let Some(worker) = game.worker.get() {
         worker.unpark();
     }
@@ -337,7 +377,7 @@ fn apply_profile(runtime: &DesktopRuntime, profile: Option<Profile>) -> Result<C
         .trim_start_matches("http://")
         .parse::<SocketAddr>()
         .map_err(|error| error.to_string())?;
-    let timeout = Some(Duration::from_secs(1));
+    let timeout = Some(Duration::from_secs(10));
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(1))
         .map_err(|error| error.to_string())?;
     stream
@@ -399,6 +439,7 @@ fn run(
         let mut current_request: Option<(u64, Option<Profile>)> = None;
         let mut acknowledged = false;
         let mut restoring = false;
+        let mut start_requested = false;
         let mut avatar_suspended = false;
         if let Some((_, process)) = &initial_window {
             detector.previous_fullscreen = Some(process.clone());
@@ -420,24 +461,36 @@ fn run(
                     preferences,
                     fullscreen,
                     &forced,
-                    platform::is_alive,
+                    |process| platform::still_playing(process, &ignored),
                     Instant::now(),
                 )
             } else {
                 detector = Detector::default();
                 None
             };
-            let manual_profile = if safe_mode {
-                None
-            } else {
-                *game
-                    .manual_profile
+            let manual_profile = {
+                let mut manual = game
+                    .manual
                     .lock()
-                    .expect("game mode manual profile mutex poisoned")
+                    .expect("game mode manual profile mutex poisoned");
+                if safe_mode {
+                    *manual = ManualRequest::default();
+                }
+                if std::mem::take(&mut manual.restore) && target.is_none() {
+                    // Reconcile even if the last PUT was acknowledged. A manual
+                    // unload from Settings is a separate hold inside Core.
+                    start_requested = true;
+                    acknowledged = false;
+                    restoring = true;
+                }
+                manual.profile
             };
             let automatic_profile = target.as_ref().map(|target| target.profile);
             let profile = automatic_profile.max(manual_profile);
             let application = target.map(|target| target.application);
+            if profile.is_some() || safe_mode {
+                start_requested = false;
+            }
             *game.target.lock().expect("game mode target mutex poisoned") = profile;
 
             let suspend_avatar = profile == Some(Profile::All);
@@ -456,7 +509,7 @@ fn run(
             let runtime = state.runtime();
             let generation = state.game_mode_core_generation();
             if current_request != Some((generation, profile))
-                && (enabled || current_request.is_some() || profile.is_some())
+                && (enabled || current_request.is_some() || profile.is_some() || start_requested)
             {
                 restoring = profile.is_none()
                     && (restoring
@@ -503,7 +556,13 @@ fn run(
                         Err(message) => error = error.or(Some(message)),
                     }
                 } else if matches!(runtime.core_status.as_str(), "failed" | "crashed") {
-                    error = error.or(runtime.core_error);
+                    error = error.or(runtime.core_error.clone());
+                }
+            }
+            if acknowledged && start_requested {
+                match crate::core_request_json(&runtime, "POST", "/voice/preparation/start") {
+                    Ok(_) => start_requested = false,
+                    Err(message) => error = error.or(Some(message)),
                 }
             }
             game.publish(
@@ -549,7 +608,7 @@ mod platform {
             },
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW,
+            EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongPtrW,
             GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, GWL_STYLE,
             WS_CAPTION, WS_EX_TOOLWINDOW,
         },
@@ -612,12 +671,21 @@ mod platform {
         Some((u64::from(birth.dwHighDateTime) << 32) | u64::from(birth.dwLowDateTime))
     }
 
-    pub(super) fn is_alive(process: &Process) -> bool {
-        process_handle(process.pid).and_then(|handle| live_process_birth(&handle))
-            == Some(process.birth)
+    pub(super) fn still_playing(process: &Process, managed: &[u32]) -> bool {
+        let Some(raw) = process.window else {
+            return false;
+        };
+        let window = HWND(raw as _);
+        // An exclusive game may minimize itself during Alt+Tab. Keep that
+        // specific window, but release hidden, destroyed or reused handles.
+        if unsafe { IsIconic(window).as_bool() } {
+            return app_window(window)
+                && window_process(window, managed, true).is_some_and(|p| p.same_instance(process));
+        }
+        fullscreen(raw, managed).is_some_and(|p| p.same_instance(process))
     }
 
-    fn window_process(window: HWND, managed: &[u32]) -> Option<Process> {
+    fn window_process(window: HWND, managed: &[u32], game_only: bool) -> Option<Process> {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
         if pid == 0 || managed.contains(&pid) {
@@ -636,12 +704,17 @@ mod platform {
             )
             .ok()?
         };
-        let name = String::from_utf16_lossy(
-            path[..length as usize]
-                .rsplit(|character| *character == b'\\' as u16)
-                .next()?,
-        );
-        let process = Process::new(pid, birth, name);
+        let image = String::from_utf16_lossy(&path[..length as usize]);
+        let name = image.rsplit('\\').next()?.to_owned();
+        let mut process = Process::new(pid, birth, name);
+        if game_only {
+            let mut class = [0u16; 256];
+            let len = unsafe { GetClassNameW(window, &mut class) };
+            if !looks_like_game(&image, &String::from_utf16_lossy(&class[..len as usize])) {
+                return None;
+            }
+            process.window = Some(window.0 as usize);
+        }
         (!ignore(pid, &process.key, managed)).then_some(process)
     }
 
@@ -694,7 +767,7 @@ mod platform {
         .iter()
         .all(|(edge, monitor_edge)| edge.abs_diff(*monitor_edge) <= 2)
         {
-            window_process(window, managed)
+            window_process(window, managed, true)
         } else {
             None
         }
@@ -738,12 +811,7 @@ mod platform {
                 if let Some(birth) =
                     process_handle(pid).and_then(|handle| live_process_birth(&handle))
                 {
-                    matching.push(Process {
-                        pid,
-                        birth,
-                        name,
-                        key,
-                    });
+                    matching.push(Process::new(pid, birth, name));
                 }
             }
             result = unsafe { Process32NextW(snapshot.0, &mut entry) };
@@ -761,7 +829,7 @@ mod platform {
         unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
             let scan = unsafe { &mut *(data.0 as *mut Scan<'_>) };
             if app_window(window) {
-                if let Some(process) = window_process(window, scan.managed) {
+                if let Some(process) = window_process(window, scan.managed, false) {
                     scan.names.insert(process.key, process.name);
                 }
             }
@@ -785,7 +853,7 @@ mod platform {
     pub(super) fn fullscreen(_: usize, _: &[u32]) -> Option<Process> {
         None
     }
-    pub(super) fn is_alive(_: &Process) -> bool {
+    pub(super) fn still_playing(_: &Process, _: &[u32]) -> bool {
         false
     }
     pub(super) fn forced_processes(_: &Preferences, _: &[u32]) -> Vec<Process> {
@@ -799,6 +867,114 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_requires_game_evidence() {
+        for image in [
+            r"C:\Browser\chrome.exe",
+            r"C:\Apps\vlc.exe",
+            r"D:\Games\presentation.exe",
+            r"C:\Windows\System32\mstsc.exe",
+            r"D:\Steam\steamapps\common\UE\UnrealEditor.exe",
+        ] {
+            assert!(!looks_like_game(image, "Chrome_WidgetWin_1"));
+        }
+        assert!(looks_like_game(
+            r"D:\SteamApps\Common\Racing\drive.exe",
+            "SDL_app"
+        ));
+        assert!(looks_like_game(r"C:\MyGame\client.exe", "UnityWndClass"));
+        assert!(looks_like_game(
+            r"D:\Foo\Binaries\Win64\Foo-Win64-Shipping.exe",
+            ""
+        ));
+        assert!(looks_like_game(r"E:\XboxGames\Foo\Content\Foo.exe", ""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a Windows desktop with DWM"]
+    fn native_fullscreen_tracks_game_window_only_until_resize_or_close() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+
+        unsafe extern "system" fn window_proc(
+            window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM,
+        ) -> LRESULT {
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+
+        // Completely transparent, non-activating windows exercise actual
+        // Win32 class, monitor geometry and lifetime checks in one process.
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: w!("UnityWndClass"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let width = GetSystemMetrics(SM_CXSCREEN);
+            let height = GetSystemMetrics(SM_CYSCREEN);
+            let create = |name| {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    name, w!(""), WS_POPUP, 0, 0, width, height,
+                    None, None, None, None,
+                ).unwrap();
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                hwnd
+            };
+            let ordinary = create(w!("STATIC"));
+            assert!(platform::fullscreen(ordinary.0 as usize, &[]).is_none());
+            DestroyWindow(ordinary).unwrap();
+
+            let game = create(class.lpszClassName);
+            let playing = platform::fullscreen(game.0 as usize, &[]).expect("fullscreen game");
+            assert!(platform::still_playing(&playing, &[]));
+            let resize = |w, h| SetWindowPos(
+                game, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE,
+            ).unwrap();
+            resize(width / 2, height / 2);
+            assert!(!platform::still_playing(&playing, &[]));
+            resize(width, height);
+            assert!(platform::still_playing(&playing, &[]));
+            DestroyWindow(game).unwrap();
+            assert!(!platform::still_playing(&playing, &[]));
+            UnregisterClassW(class.lpszClassName, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn closing_or_leaving_fullscreen_releases_a_still_running_process() {
+        let now = Instant::now();
+        let settings = Preferences {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut detector = Detector::default();
+        let mut process = Process::new(1, 1, "Game.exe".into());
+        process.window = Some(22);
+        let mut second = process.clone();
+        second.window = Some(33);
+        let alive = |_: &Process| true;
+        detector.sample(&settings, Some(second), &[], alive, now);
+        assert!(detector
+            .sample(&settings, Some(process.clone()), &[], alive, now)
+            .is_none());
+        assert!(detector
+            .sample(&settings, Some(process), &[], alive, now)
+            .is_some());
+        // The PID is still alive, but its original game window is gone.
+        let remaining = |p: &Process| p.window == Some(33);
+        assert!(detector
+            .sample(&settings, None, &[], remaining, now)
+            .is_some());
+        assert!(detector
+            .sample(&settings, None, &[], remaining, now + EXIT_GRACE)
+            .is_none());
+    }
 
     #[test]
     fn reads_the_profile_from_the_persisted_settings_envelope() {

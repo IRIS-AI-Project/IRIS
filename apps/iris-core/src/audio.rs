@@ -632,43 +632,43 @@ impl AudioShared {
         &self,
         utterance_id: Option<String>,
     ) -> Option<SpokenSnapshot> {
-        let mut queue = self
-            .playback_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let was_active = self.speaking.load(Ordering::Acquire) || !queue.is_empty();
-        let next = self.playback_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = next;
+        self.interrupt_and_capture(utterance_id).1
+    }
+
+    /// The epoch and snapshot must describe the same interruption. A new
+    /// turn may already be queued when the async cancellation task runs.
+    pub(crate) fn interrupt_and_capture(
+        &self,
+        utterance_id: Option<String>,
+    ) -> (u64, Option<SpokenSnapshot>) {
+        let mut queue = self.playback_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let was_active = self.speaking.swap(false, Ordering::AcqRel) || !queue.is_empty();
+        let next = self.playback_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let queued_id = queue.front().map(|chunk| chunk.utterance_id.clone());
         queue.clear();
-        drop(queue);
-        let snapshot = if was_active {
-            self.playback_progress
-                .lock()
-                .ok()
-                .and_then(|mut p| p.take_snapshot())
-        } else {
-            if let Ok(mut p) = self.playback_progress.lock() {
-                p.reset();
+        let snapshot = self.playback_progress.lock().ok().and_then(|mut progress| {
+            if was_active {
+                progress.take_snapshot()
+            } else {
+                progress.reset();
+                None
             }
-            None
-        };
-        let event_utt = utterance_id.or_else(|| snapshot.as_ref().map(|s| s.utterance_id.clone()));
-        self.speaking.store(false, Ordering::Release);
-        self.speech_energy_bits
-            .store(0.0f32.to_bits(), Ordering::Release);
+        });
+        self.speech_energy_bits.store(0.0f32.to_bits(), Ordering::Release);
         if let Ok(mut echo) = self.echo_ref_16k.lock() {
             echo.clear();
         }
-        let _ = self
-            .events
-            .send(AudioEvent::PlaybackInterrupted { utterance_id: event_utt });
-        snapshot
+        if was_active {
+            let utterance_id = snapshot.as_ref().map(|s| s.utterance_id.clone())
+                .or(queued_id).or(utterance_id);
+            let _ = self.events.send(AudioEvent::PlaybackInterrupted { utterance_id });
+        }
+        (next, snapshot)
     }
 
     /// Immediately invalidates any queued or in-flight playback audio (barge-in stop).
     pub fn interrupt_playback(&self, utterance_id: Option<String>) -> u64 {
-        let _ = self.interrupt_playback_with_snapshot(utterance_id);
-        self.current_epoch()
+        self.interrupt_and_capture(utterance_id).0
     }
 
     pub fn enqueue_playback(&self, utterance_id: String, pcm_44k: Arc<[u8]>, epoch: u64) -> bool {
@@ -709,10 +709,10 @@ impl AudioShared {
                 duration_seconds,
                 pcm_44k,
             });
-            drop(queue);
             if let Ok(mut progress) = self.playback_progress.lock() {
                 progress.record_enqueued(&utterance_id, &text);
             }
+            drop(queue);
             self.wake_playback();
             return true;
         }
@@ -1813,6 +1813,21 @@ mod tests {
         assert!(v.shared.enqueue_playback("utt-2".into(), pcm, e2));
         let drained = v.drain_playback();
         assert_eq!(drained, 1024);
+    }
+
+    #[test]
+    fn only_a_real_interruption_notifies_the_playing_utterance_once() {
+        let shared = AudioShared::new();
+        let mut events = shared.events.subscribe();
+        let epoch = shared.interrupt_playback(None);
+        assert!(events.try_recv().is_err());
+        assert!(shared.enqueue_playback("current".into(), vec![0, 0].into(), epoch));
+        let (stopped, _) = shared.interrupt_and_capture(Some("older".into()));
+        assert!(matches!(events.try_recv(), Ok(AudioEvent::PlaybackInterrupted {
+            utterance_id: Some(id)
+        }) if id == "current"));
+        assert_ne!(shared.interrupt_playback(None), stopped);
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

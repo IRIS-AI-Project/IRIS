@@ -1614,19 +1614,26 @@ fn configure_rust_core_env(command: &mut Command, rust_exe: &std::path::Path, ro
     let assets = root.join("artifacts/iris-model-runtime");
     let dev = cfg!(debug_assertions) && root.join("apps/iris-model/Cargo.toml").is_file();
     let profile = if parent.ends_with("debug") { "debug" } else { "release" };
-    let worker = root.join("apps/iris-model/target").join(profile).join("iris-model.exe");
-    for (key, file, fallback) in [
-        ("IRIS_MODEL_WORKER", "iris-model.exe", worker),
-        ("ORT_DYLIB_PATH", "onnxruntime.dll", assets.join("onnxruntime.dll")),
-        ("IRIS_GIGA_FRONTEND", "gigaam_v3.onnx", assets.join("gigaam_v3.onnx")),
-        ("IRIS_SILERO", "silero-vad/6.2.1/silero_vad.onnx", assets.join("silero-vad/6.2.1/silero_vad.onnx")),
+    let worker_dir = root.join("apps/iris-model/target").join(profile);
+    let packages = root.join(".venv/Lib/site-packages");
+    for (key, file, package_file) in [
+        ("IRIS_MODEL_WORKER", "iris-model.exe", None),
+        ("ORT_DYLIB_PATH", "onnxruntime.dll", Some("onnxruntime/capi/onnxruntime.dll")),
+        ("IRIS_GIGA_FRONTEND", "gigaam_v3.onnx", Some("onnx_asr/preprocessors/data/gigaam_v3.onnx")),
+        ("IRIS_SILERO", "silero-vad/6.2.1/silero_vad.onnx", Some("silero_vad/data/silero_vad.onnx")),
     ] {
         if env::var_os(key).is_some() { continue; }
         let bundled = parent.join(file);
         if bundled.is_file() {
             command.env(key, bundled);
-        } else if dev && fallback.is_file() {
-            command.env(key, fallback);
+        } else if dev {
+            // A source checkout may have the CPU runtime and frontends
+            // installed locally without any release staging directory.
+            let fallback = [Some(worker_dir.join(file)), Some(assets.join(file)), package_file.map(|f| packages.join(f))]
+                .into_iter().flatten().find(|path| path.is_file());
+            if let Some(path) = fallback {
+                command.env(key, path);
+            }
         }
     }
 }

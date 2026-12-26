@@ -36,7 +36,7 @@ import type { BackendEvent, AvatarStatusResponse, ChatMessage, PublicSettings, R
 import type { VoiceServerEvent } from "../types";
 import { PlaybackCoordinator, TTSStreamPlayer, VoiceSocketClient } from "../voice-live";
 import { canSelectAudioOutput, setAudioElementOutput } from "../audio-devices";
-import { BrowserVadRecorder, PcmInputClient } from "../vad";
+import { BrowserVadRecorder, PcmInputClient, type VadEvent, type VadState } from "../vad";
 import { useShortcutCommands, useShortcutBindings, formatBinding } from "../shortcuts";
 import { DocumentAttachment } from "../components/DocumentAttachment";
 import { isDesktopApp, takeUiDraft, type AvatarHostStatus } from "../desktop";
@@ -179,6 +179,8 @@ export function ChatPage({
   const [microphoneStarting, setMicrophoneStarting] = useState(false);
   const [activeAudioElement, setActiveAudioElement] = useState<HTMLAudioElement | null>(null);
   const [completedSubtitleUtterance, setCompletedSubtitleUtterance] = useState<string | null>(null);
+  const [subtitleUtteranceId, setSubtitleUtteranceId] = useState<string | null>(null);
+  const [subtitleInterrupted, setSubtitleInterrupted] = useState(false);
   const [livePlaybackSegment, setLivePlaybackSegment] = useState("");
   const [livePlaybackDurationSeconds, setLivePlaybackDurationSeconds] = useState(0);
   const [livePlaybackElapsedSeconds, setLivePlaybackElapsedSeconds] = useState(0);
@@ -254,6 +256,7 @@ export function ChatPage({
   const activeVoiceGenerationRef = useRef<number | undefined>(undefined);
   const conversationStatusTimerRef = useRef<number | null>(null);
   const bargeInTimerRef = useRef<number | null>(null);
+  const browserVadRef = useRef<((state: VadState, event: VadEvent) => void) | null>(null);
   const sttClearTimerRef = useRef<number | null>(null);
   const pendingTextDeltasRef = useRef(new Map<string, string>());
   const pendingTextDeltaTimerRef = useRef<number | null>(null);
@@ -270,6 +273,7 @@ export function ChatPage({
   const processedNativeEventIdsRef = useRef<Set<string>>(new Set());
   const interruptedUtteranceIdsRef = useRef<Set<string>>(new Set());
   const activeNativeUtteranceIdRef = useRef<string | null>(null);
+  const nativePlaybackGenerationRef = useRef<string | null>(null);
   const nativeVoiceActiveRef = useRef(false);
   const nativeVoiceStateRevisionRef = useRef(0);
   const nativeVoiceLocalChangeAtRef = useRef(0);
@@ -529,6 +533,7 @@ export function ChatPage({
   }, [onOpenMemory]);
 
   const flushPendingTextDeltas = useCallback(() => {
+    if (pendingTextDeltaTimerRef.current !== null) window.clearTimeout(pendingTextDeltaTimerRef.current);
     pendingTextDeltaTimerRef.current = null;
     const pending = pendingTextDeltasRef.current;
     if (pending.size === 0) return;
@@ -548,12 +553,12 @@ export function ChatPage({
           }];
           continue;
         }
+        const existing = next[index];
+        // A coding notification is already stored before its single spoken delta.
+        // Ordinary streamed deltas may legitimately repeat the entire prior text.
+        if (existing.voiceRequestId && existing.content === delta) continue;
         next = next.map((message, messageIndex) => messageIndex === index
-          // Coding Agent notifications are already present as durable chat
-          // messages when their live reply starts. Their single live delta is
-          // intentionally the complete text, so do not render it twice.
-          ? { ...message, content: message.content === delta ? message.content : message.content + delta }
-          : message);
+          ? { ...message, content: message.content + delta } : message);
       }
       return next;
     });
@@ -795,6 +800,7 @@ export function ChatPage({
       const input = pcmInputRef.current;
       if (!oldRecorder || !input) return;
       oldRecorder.stop();
+      cancelPendingBargeIn();
       const nextRecorder = new BrowserVadRecorder();
       vadRecorderRef.current = nextRecorder;
       try {
@@ -802,13 +808,7 @@ export function ChatPage({
           (pcm16) => { if (!cancelled && !voicePausedRef.current) pcmInputRef.current?.sendPcm(pcm16); },
           (nextState, event) => {
             if (cancelled || voicePausedRef.current) return;
-            if (nextState !== "speech") cancelPendingBargeIn();
-            if (event === "speech_started") {
-              setVoiceState("recording");
-              updateConversationStatus("Слышу вас");
-            } else if (event === "speech_ended") {
-              setVoiceState("transcribing");
-            }
+            browserVadRef.current?.(nextState, event);
           },
           "live",
           selectedInputDeviceId,
@@ -846,6 +846,26 @@ export function ChatPage({
     setActiveAudioElement(except ?? null);
   }, []);
 
+  const rememberInterrupted = useCallback((id: string) => {
+    const ids = interruptedUtteranceIdsRef.current;
+    ids.add(id);
+    if (ids.size > 32) {
+      const oldest = ids.values().next().value;
+      if (oldest !== undefined) ids.delete(oldest);
+    }
+  }, []);
+
+  useEffect(() => {
+    setDesktopDocumentBusy(false);
+    setDesktopSubtitleCue("");
+    activeNativeUtteranceIdRef.current = null;
+    nativePlaybackGenerationRef.current = null;
+    latestStartedUtteranceRef.current = null;
+    clearPlaybackSubtitleState();
+    setSubtitleUtteranceId(null);
+    setSubtitleInterrupted(false);
+  }, [sessionId, clearPlaybackSubtitleState]);
+
   useEffect(() => {
     if (!voicePaused) return;
     voicePauseRevision.current++;
@@ -870,34 +890,72 @@ export function ChatPage({
 
   useEffect(() => {
     if (!ttsPaused) return;
+    if (activeNativeUtteranceIdRef.current) rememberInterrupted(activeNativeUtteranceIdRef.current);
+    activeNativeUtteranceIdRef.current = null;
     liveSpeechEnabledRef.current = false;
     livePlayerRef.current?.stop();
     stopVoicePlayback();
     playbackCoordinatorRef.current.cancel();
     clearAvatarSubtitleTimer();
     clearPlaybackSubtitleState();
+    setSubtitleInterrupted(true);
     setVoiceState(current => current === "thinking" ? current : "idle");
-  }, [ttsPaused, stopVoicePlayback, clearAvatarSubtitleTimer, clearPlaybackSubtitleState]);
+  }, [ttsPaused, stopVoicePlayback, clearAvatarSubtitleTimer, clearPlaybackSubtitleState, rememberInterrupted]);
 
   const interruptAssistantSpeech = useCallback(() => {
+    cancelPendingBargeIn();
     const socket = liveSocketRef.current;
-    const utteranceId = socket?.activeUtteranceId ?? undefined;
+    const utteranceId = activeNativeUtteranceIdRef.current ?? socket?.activeUtteranceId ?? undefined;
+    if (utteranceId) rememberInterrupted(utteranceId);
+    activeNativeUtteranceIdRef.current = null;
+    setSubtitleInterrupted(true);
+    clearAvatarSubtitleTimer();
+    clearPlaybackSubtitleState();
     // Local audio must stop before waiting for either WebSocket or REST I/O.
     stopVoicePlayback();
     livePlayerRef.current?.stop();
-    const sentOverLiveSocket = socket?.cancel() ?? false;
+    // Native audio can outlive the socket’s active generation. A cancel
+    // without an ID could land after the next message and stop its audio.
+    const sentOverLiveSocket = Boolean(utteranceId && socket?.activeUtteranceId === utteranceId && socket.cancel());
     socket?.clearActive();
     playbackCoordinatorRef.current.cancel();
     setLoading(false);
     setVoiceState("idle");
     // A live socket normally carries the cancellation.  REST covers a batch
     // fallback (or a temporarily disconnected socket), including Unity audio.
-    if (useNativeVoiceRef.current && sessionId) {
-      void interruptVoiceSession(sessionId, utteranceId).catch(() => undefined);
-    } else if (!sentOverLiveSocket && sessionId) {
+    if (!sentOverLiveSocket && sessionId) {
       void interruptVoiceSession(sessionId, utteranceId).catch(() => undefined);
     }
-  }, [sessionId, stopVoicePlayback]);
+  }, [sessionId, stopVoicePlayback, clearAvatarSubtitleTimer, clearPlaybackSubtitleState, cancelPendingBargeIn, rememberInterrupted]);
+
+  // Both the initial microphone and a replacement device use the same
+  // confirmation delay. A short noise must leave playback and its cue intact.
+  browserVadRef.current = (state, event) => {
+    if (state !== "speech") cancelPendingBargeIn();
+    const utteranceId = liveSocketRef.current?.activeUtteranceId;
+    if (event === "speech_started") {
+      const recording = () => {
+        setVoiceState("recording");
+        updateConversationStatus("Слышу вас");
+      };
+      if (!utteranceId) {
+        recording();
+        return;
+      }
+      const confirmationMs = { low: 650, balanced: 450, high: 300 }[
+        settings?.live_conversation_interruption_sensitivity ?? "balanced"
+      ];
+      cancelPendingBargeIn();
+      bargeInTimerRef.current = window.setTimeout(() => {
+        bargeInTimerRef.current = null;
+        if (liveSocketRef.current?.activeUtteranceId !== utteranceId) return;
+        interruptAssistantSpeech();
+        recording();
+      }, confirmationMs);
+    } else if (event === "speech_ended" && !utteranceId) {
+      setVoiceState("transcribing");
+    }
+  };
 
   const playMuteTone = useCallback((muted: boolean) => {
     try {
@@ -1111,11 +1169,19 @@ export function ChatPage({
     if (!liveSocketRef.current) {
       const onEvent = (event: VoiceServerEvent) => {
         if (event.type === "voice.utterance.started") {
+          if (interruptedUtteranceIdsRef.current.has(event.utterance_id)) {
+            liveSocketRef.current?.clearActive();
+            return;
+          }
+          if (!activeNativeUtteranceIdRef.current) {
+            clearPlaybackSubtitleState();
+            setSubtitleUtteranceId(event.utterance_id);
+            setSubtitleInterrupted(false);
+          }
           latestStartedUtteranceRef.current = event.utterance_id;
           setCompletedSubtitleUtterance(null);
           clearLiveSttTranscript();
           clearAvatarSubtitleTimer();
-          resetPlaybackSegmentRefs();
           avatarSubtitleUsesBoundariesRef.current = false;
           activeVoiceGenerationRef.current = event.generation;
           liveSpeechEnabledRef.current = event.audio_enabled !== false && !ttsPausedRef.current;
@@ -1134,7 +1200,7 @@ export function ChatPage({
             });
             player.begin(event.utterance_id);
           }
-          setVoiceState("thinking");
+          setVoiceState(activeNativeUtteranceIdRef.current ? "speaking" : "thinking");
         } else if (event.type === "voice.metadata") {
           clearLiveSttTranscript();
           const nextEmotion = event.emotion ?? "neutral";
@@ -1207,6 +1273,7 @@ export function ChatPage({
           setVoiceState("speaking");
           startAvatarSubtitleFallback();
         } else if (event.type === "avatar.playback.segment.started") {
+          flushPendingTextDeltas();
           clearLiveSttTranscript();
           avatarSubtitleUsesBoundariesRef.current = true;
           clearAvatarSubtitleTimer();
@@ -1223,11 +1290,16 @@ export function ChatPage({
           if (!liveSpeechEnabledRef.current) {
             liveSocketRef.current?.clearActive();
             setLoading(false);
-            setVoiceState("idle");
+            if (!activeNativeUtteranceIdRef.current) setVoiceState("idle");
           } else if (!avatarOwnsAudioRef.current) {
             livePlayerRef.current?.finish(event.utterance_id);
           }
         } else if (event.type === "avatar.playback.finished") {
+          if (activeNativeUtteranceIdRef.current && activeNativeUtteranceIdRef.current !== event.utterance_id) {
+            liveSocketRef.current?.clearActive();
+            setLoading(false);
+            return;
+          }
           clearLiveSttTranscript();
           clearAvatarSubtitleTimer();
           clearPlaybackSubtitleState();
@@ -1236,6 +1308,12 @@ export function ChatPage({
           setLoading(false);
           setVoiceState("idle");
         } else if (event.type === "avatar.playback.failed") {
+          if (activeNativeUtteranceIdRef.current && activeNativeUtteranceIdRef.current !== event.utterance_id) {
+            liveSocketRef.current?.clearActive();
+            setLoading(false);
+            setError(event.message ?? "Не удалось воспроизвести голос Ирис");
+            return;
+          }
           clearLiveSttTranscript();
           clearAvatarSubtitleTimer();
           clearPlaybackSubtitleState();
@@ -1245,6 +1323,12 @@ export function ChatPage({
           setLoading(false);
           setVoiceState("error");
         } else if (event.type === "voice.utterance.cancelled") {
+          if (activeNativeUtteranceIdRef.current && activeNativeUtteranceIdRef.current !== event.utterance_id) {
+            liveSocketRef.current?.clearActive();
+            setLoading(false);
+            return;
+          }
+          setSubtitleInterrupted(true);
           clearLiveSttTranscript();
           clearAvatarSubtitleTimer();
           clearPlaybackSubtitleState();
@@ -1258,6 +1342,12 @@ export function ChatPage({
         } else if (event.type === "voice.error") {
           clearLiveSttTranscript();
           flushPendingTextDeltas();
+          if (activeNativeUtteranceIdRef.current && activeNativeUtteranceIdRef.current !== event.utterance_id) {
+            liveSocketRef.current?.clearActive();
+            setLoading(false);
+            setError(event.message ?? event.code ?? "Не удалось выполнить голосовой запрос");
+            return;
+          }
           livePlayerRef.current?.stop();
           playbackCoordinatorRef.current.cancel();
           liveSocketRef.current?.clearActive();
@@ -1291,6 +1381,11 @@ export function ChatPage({
           if (state === "disconnected") {
             outputDisconnectRevisionRef.current++;
             flushPendingTextDeltas();
+            // The native renderer continues while the text socket reconnects.
+            if (activeNativeUtteranceIdRef.current) {
+              setLoading(false);
+              return;
+            }
             clearAvatarSubtitleTimer();
             clearPlaybackSubtitleState();
             livePlayerRef.current?.stop();
@@ -1308,7 +1403,7 @@ export function ChatPage({
     }
     await player?.unlock();
     await liveSocketRef.current.connect();
-  }, [applyPlaybackSubtitleSegment, clearAvatarSubtitleTimer, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLivePlayer, flushPendingTextDeltas, queueTextDelta, refreshTimelineMessages, resetPlaybackSegmentRefs, sessionId, showMemoryUpdates, speakTextInBrowser, startAvatarSubtitleFallback, stopVoicePlayback]);
+  }, [applyPlaybackSubtitleSegment, clearAvatarSubtitleTimer, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLivePlayer, flushPendingTextDeltas, queueTextDelta, refreshTimelineMessages, sessionId, showMemoryUpdates, speakTextInBrowser, startAvatarSubtitleFallback, stopVoicePlayback]);
 
   const ensureLiveOutputRef = useRef(ensureLiveOutput);
   ensureLiveOutputRef.current = ensureLiveOutput;
@@ -1551,8 +1646,14 @@ export function ChatPage({
     }
     flushPendingTextDeltas();
     if (replyRecoveryTimerRef.current !== null) clearTimeout(replyRecoveryTimerRef.current);
-    stopVoicePlayback();
-    livePlayerRef.current?.stop();
+    if (activeNativeUtteranceIdRef.current || liveSocketRef.current?.activeUtteranceId) {
+      interruptAssistantSpeech();
+    } else {
+      stopVoicePlayback();
+      livePlayerRef.current?.stop();
+      setSubtitleInterrupted(true);
+      clearPlaybackSubtitleState();
+    }
 
     const previousSubmission = submissionRef.current;
     const clientId = previousSubmission?.sessionId === sessionId && previousSubmission.text === text
@@ -1609,6 +1710,8 @@ export function ChatPage({
           return;
         }
         if (response.replayed && response.reply) {
+          setSubtitleUtteranceId(response.utterance_id);
+          setSubtitleInterrupted(false);
           setMessages(current => [...current.filter(message => message.id !== response.assistant_message_id && message.utteranceId !== response.utterance_id), {
             id: response.assistant_message_id ?? response.utterance_id, role: "assistant", content: response.reply!, utteranceId: response.utterance_id,
           }]);
@@ -1652,7 +1755,7 @@ export function ChatPage({
           };
           void check();
         }
-        setVoiceState("thinking");
+        setVoiceState(current => current === "speaking" ? current : "thinking");
         return;
       } catch (liveError) {
         if (!isLiveVoiceTransportError(liveError)) {
@@ -1664,6 +1767,8 @@ export function ChatPage({
       }
       const response = await sendChatMessage(sessionId, text, clientId);
       if (revision !== chatRevisionRef.current || currentSessionRef.current !== sessionId) return;
+      setSubtitleUtteranceId(null);
+      setSubtitleInterrupted(false);
       submissionRef.current = null;
       if (await handleEditor(response)) return;
       showMemoryUpdates(response.memory_updates);
@@ -1700,7 +1805,7 @@ export function ChatPage({
     } finally {
       if (revision === chatRevisionRef.current && currentSessionRef.current === sessionId && !liveSocketRef.current?.activeUtteranceId) {
         setLoading(false);
-        setVoiceState("idle");
+        if (!activeNativeUtteranceIdRef.current) setVoiceState("idle");
       }
     }
   };
@@ -1757,7 +1862,13 @@ export function ChatPage({
     for (const event of events) {
       if (processedNativeEventIdsRef.current.has(event.id)) continue;
       if (!event.type.startsWith("voice.")) continue;
-      processedNativeEventIdsRef.current.add(event.id);
+      const processed = processedNativeEventIdsRef.current;
+      processed.add(event.id);
+      // The app retains the most recent 300 events for reconnection.
+      if (processed.size > 600) {
+        const oldest = processed.values().next().value;
+        if (oldest !== undefined) processed.delete(oldest);
+      }
       const eventSession = getStringMetadata(event, "session_id");
       if (eventSession && eventSession !== sessionId && event.type !== "voice.state") {
         continue;
@@ -1790,6 +1901,12 @@ export function ChatPage({
           void ensureLiveOutput(false).catch(() => undefined);
           updateConversationStatus(muted ? "Микрофон выключен" : "Микрофон включён");
         } else {
+          if (activeNativeUtteranceIdRef.current) {
+            rememberInterrupted(activeNativeUtteranceIdRef.current);
+            activeNativeUtteranceIdRef.current = null;
+            clearPlaybackSubtitleState();
+            setSubtitleInterrupted(true);
+          }
           setVoiceState("idle");
           updateConversationStatus("Live выключен");
         }
@@ -1819,26 +1936,37 @@ export function ChatPage({
             { id: event.id, role: "user", content: text, speakerLabel: pendingSpeakerLabelRef.current },
           ];
         });
-        setVoiceState("thinking");
+        setVoiceState(current => activeNativeUtteranceIdRef.current ? current : "thinking");
         updateConversationStatus("Iris отвечает");
       } else if (event.type === "voice.empty_transcript") {
+        if (activeNativeUtteranceIdRef.current) continue;
         setVoiceState("idle");
         updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
       } else if (event.type === "voice.playback_started") {
         const utteranceId = getStringMetadata(event, "utterance_id");
-        if (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId)) {
+        if (ttsPausedRef.current || (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId))) {
           continue;
         }
+        nativeVoiceStateRevisionRef.current++;
+        setIsStarted(true);
+        if (utteranceId !== activeNativeUtteranceIdRef.current) nativePlaybackGenerationRef.current = latestStartedUtteranceRef.current;
         if (utteranceId) activeNativeUtteranceIdRef.current = utteranceId;
+        if (utteranceId) setSubtitleUtteranceId(utteranceId);
+        setSubtitleInterrupted(false);
         clearLiveSttTranscript();
         setVoiceState("speaking");
         updateConversationStatus("Iris отвечает");
       } else if (event.type === "voice.playback_segment_started") {
         const utteranceId = getStringMetadata(event, "utterance_id");
-        if (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId)) {
+        if (ttsPausedRef.current || (utteranceId && interruptedUtteranceIdsRef.current.has(utteranceId))) {
           continue;
         }
+        nativeVoiceStateRevisionRef.current++;
+        setIsStarted(true);
+        if (utteranceId !== activeNativeUtteranceIdRef.current) nativePlaybackGenerationRef.current = latestStartedUtteranceRef.current;
         if (utteranceId) activeNativeUtteranceIdRef.current = utteranceId;
+        if (utteranceId) setSubtitleUtteranceId(utteranceId);
+        setSubtitleInterrupted(false);
         clearLiveSttTranscript();
         setVoiceState("speaking");
         updateConversationStatus("Iris отвечает");
@@ -1852,35 +1980,40 @@ export function ChatPage({
         }
       } else if (event.type === "voice.playback_interrupted") {
         const utteranceId = getStringMetadata(event, "utterance_id");
-        if (utteranceId) {
-          const set = interruptedUtteranceIdsRef.current;
-          set.add(utteranceId);
-          if (set.size > 32) {
-            const oldest = set.values().next().value;
-            if (oldest !== undefined) set.delete(oldest);
-          }
-        }
+        if (utteranceId) rememberInterrupted(utteranceId);
+        // A terminal event for an earlier playback must never clear a newer
+        // segment or change its speaking state.
+        if (utteranceId && utteranceId !== activeNativeUtteranceIdRef.current) continue;
+        nativeVoiceStateRevisionRef.current++;
+        setSubtitleInterrupted(true);
         activeNativeUtteranceIdRef.current = null;
         clearPlaybackSubtitleState();
-        setLoading(false);
-        setVoiceState((current) => current === "recording" ? "recording" : "idle");
+        const newerGeneration = Boolean(latestStartedUtteranceRef.current
+          && latestStartedUtteranceRef.current !== nativePlaybackGenerationRef.current
+          && latestStartedUtteranceRef.current !== utteranceId);
+        if (!newerGeneration) setLoading(false);
+        setVoiceState((current) => current === "recording" ? current : newerGeneration ? "thinking" : "idle");
         updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
       } else if (event.type === "voice.playback_finished") {
         const utteranceId = getStringMetadata(event, "utterance_id");
-        if (utteranceId && activeNativeUtteranceIdRef.current && utteranceId !== activeNativeUtteranceIdRef.current) {
+        if (utteranceId && utteranceId !== activeNativeUtteranceIdRef.current) {
           continue;
         }
+        nativeVoiceStateRevisionRef.current++;
         activeNativeUtteranceIdRef.current = null;
         clearPlaybackSubtitleState();
-        setLoading(false);
-        setVoiceState("idle");
+        const newerGeneration = Boolean(latestStartedUtteranceRef.current
+          && latestStartedUtteranceRef.current !== nativePlaybackGenerationRef.current
+          && latestStartedUtteranceRef.current !== utteranceId);
+        if (!newerGeneration) setLoading(false);
+        setVoiceState(newerGeneration ? "thinking" : "idle");
         updateConversationStatus(microphoneMuted ? "Микрофон выключен" : "Микрофон включён");
       } else if (event.type === "voice.device_error" || event.type === "voice.error") {
         setError(getStringMetadata(event, "message") ?? event.message ?? "Ошибка голосового тракта");
         setVoiceState("idle");
       }
     }
-  }, [applyPlaybackSubtitleSegment, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLiveOutput, events, microphoneMuted, sessionId, setSoundMutedFromNative, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
+  }, [applyPlaybackSubtitleSegment, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLiveOutput, events, microphoneMuted, rememberInterrupted, sessionId, setSoundMutedFromNative, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
 
   const toggleLive = async () => {
     if (!sessionId || liveConnectingRef.current || microphoneStarting || voicePausedRef.current) return;
@@ -2057,6 +2190,9 @@ export function ChatPage({
         } else if (event.type === "conversation.turn_completed") {
           updateConversationStatus("Распознаю");
         } else if (event.type === "conversation.phase" && event.phase) {
+          if (event.phase === "listening") {
+            setVoiceState(current => current === "transcribing" ? "idle" : current);
+          }
           if (event.phase === "speaking" || event.phase === "generating" || event.phase === "listening") {
             clearLiveSttTranscript();
           }
@@ -2114,32 +2250,7 @@ export function ChatPage({
         (pcm16) => { if (!captureWasPaused()) pcmInputRef.current?.sendPcm(pcm16); },
         (nextState, event) => {
           if (captureWasPaused()) return;
-          // A transient sound must not interrupt the answer.  Cancel the
-          // pending barge-in as soon as VAD drops out of confirmed speech.
-          if (nextState !== "speech") cancelPendingBargeIn();
-          if (event === "speech_started") {
-            setVoiceState("recording");
-            updateConversationStatus("Слышу вас");
-            const utteranceId = liveSocketRef.current?.activeUtteranceId;
-            if (utteranceId) {
-              const confirmationMs = {
-                // A short, loud cough can pass VAD. Require sustained audio
-                // before interrupting a response, even at high sensitivity.
-                low: 650,
-                balanced: 450,
-                high: 300,
-              }[settings?.live_conversation_interruption_sensitivity ?? "balanced"];
-              bargeInTimerRef.current = window.setTimeout(() => {
-                bargeInTimerRef.current = null;
-                // Do not let a delayed signal cancel a newer response.
-                if (liveSocketRef.current?.activeUtteranceId === utteranceId) {
-                  interruptAssistantSpeech();
-                }
-              }, confirmationMs);
-            }
-          } else if (event === "speech_ended") {
-            setVoiceState("transcribing");
-          }
+          browserVadRef.current?.(nextState, event);
         },
         "live",
         selectedInputDeviceId,
@@ -2273,8 +2384,6 @@ export function ChatPage({
     }
     if (command.type === "send") { setIsStarted(true); await submitText(command.text ?? ""); }
   });
-
-  useEffect(() => { setDesktopDocumentBusy(false); setDesktopSubtitleCue(""); }, [sessionId]);
 
   const handleFinish = async () => {
     chatRevisionRef.current++;
@@ -2507,6 +2616,8 @@ export function ChatPage({
             />
           )}
           <IrisSubtitles
+            playbackUtteranceId={subtitleUtteranceId}
+            interrupted={subtitleInterrupted}
             cueMaxChars={settings?.avatar_placement === "desktop_overlay" && isDesktopApp() ? 28 : 45}
             silentPlayback={soundMuted || ttsPaused || readiness?.tts !== "ready"}
             completedUtteranceId={completedSubtitleUtterance}

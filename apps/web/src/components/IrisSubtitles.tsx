@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, VoiceState } from "../types";
 import { animateSubtitleCue, animateThinkingWave } from "../animations/transitions";
+import "./IrisSubtitles.css";
 
 const intlWithSegmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
   ? (Intl as unknown as { Segmenter: new (locale: string, options?: { granularity: "sentence" | "word" | "grapheme" }) => { segment: (input: string) => Iterable<{ segment: string }> } })
@@ -36,7 +37,7 @@ export function splitIntoSubtitleCues(text: string, maxChars = 45): string[] {
         .map((s) => s.segment.trim())
         .filter(Boolean);
     } else {
-      sentences = (p.match(/[^.!?…]+(?:[.!?…]+(?:\s+|$)|$)/g) || [p])
+      sentences = p.split(/(?<=[.!?…])\s+/)
         .map((s) => s.trim())
         .filter(Boolean);
     }
@@ -61,7 +62,9 @@ export function splitIntoSubtitleCues(text: string, maxChars = 45): string[] {
         currentChunk = "";
       }
 
-      const clauses = (sentence.match(/[^,;:—–]+(?:[,;:—–]+(?:\s+|$)|$)/g) || [sentence])
+      // Split only at a punctuation mark followed by whitespace. A colon
+      // inside a time or a URL must remain part of the word.
+      const clauses = sentence.split(/(?<=[,;:—–])\s+/)
         .map((c) => c.trim())
         .filter(Boolean);
 
@@ -120,17 +123,30 @@ export interface IrisSubtitlesProps {
   cueMaxChars?: number;
   silentPlayback?: boolean;
   completedUtteranceId?: string | null;
+  playbackUtteranceId?: string | null;
+  interrupted?: boolean;
   onCueChange?: (text: string) => void;
 }
 
 const SUBTITLE_NORM_STRIP_RE = /[*_`~#«»"'()[\]]/;
 
+/** Match the spoken text while keeping the subtitle readable as plain text. */
+export function subtitlePlainText(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^\n)]*\)/g, "$1")
+    .replace(/(?:\*\*|__)(.+?)(?:\*\*|__)/g, "$1")
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s*[-*+]\s+/gm, "")
+    .trim();
+}
+
 function findSegmentRangeInText(
   fullText: string,
   segText: string,
+  searchFrom = 0,
 ): { startPos: number; endPos: number } | null {
-  const snippet = segText.substring(0, Math.min(30, segText.length));
-  const directStart = fullText.indexOf(snippet);
+  const directStart = fullText.indexOf(segText, searchFrom);
   if (directStart >= 0) {
     return { startPos: directStart, endPos: directStart + segText.length };
   }
@@ -172,8 +188,8 @@ function findSegmentRangeInText(
   normSeg = normSeg.trim();
   if (!normSeg) return null;
 
-  const normSnippet = normSeg.substring(0, Math.min(28, normSeg.length));
-  const normStart = normFull.indexOf(normSnippet);
+  const normalizedFrom = normToRaw.findIndex((rawIndex) => rawIndex >= searchFrom);
+  const normStart = normFull.indexOf(normSeg, Math.max(0, normalizedFrom));
   if (normStart < 0) return null;
 
   const startPos = normToRaw[normStart] ?? 0;
@@ -197,22 +213,46 @@ export function IrisSubtitles({
   cueMaxChars = 45,
   silentPlayback = false,
   completedUtteranceId,
+  playbackUtteranceId,
+  interrupted = false,
   onCueChange,
 }: IrisSubtitlesProps) {
   const thinkingRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const lastSpokenSegmentRef = useRef({ utteranceId: null as string | null, text: "" });
 
   // Find the latest assistant message
   const assistantMessages = useMemo(
     () => messages.filter((m) => m.role === "assistant"),
     [messages],
   );
-  const latestAssistantMessage = assistantMessages[assistantMessages.length - 1];
-  const messageContent = latestAssistantMessage?.content || "";
-  const messageId = latestAssistantMessage?.utteranceId ?? latestAssistantMessage?.id ?? "";
+  const latestAssistantMessage = playbackUtteranceId
+    ? assistantMessages.find(message => message.utteranceId === playbackUtteranceId)
+    : assistantMessages[assistantMessages.length - 1];
+  const plainMessage = useMemo(() => subtitlePlainText(latestAssistantMessage?.content || ""), [latestAssistantMessage?.content]);
+  const spokenSegment = useMemo(() => subtitlePlainText(livePlaybackSegment || ""), [livePlaybackSegment]);
+  useEffect(() => {
+    if (interrupted || voiceState === "stopping") {
+      lastSpokenSegmentRef.current = { utteranceId: null, text: "" };
+    } else if (voiceState === "speaking" && spokenSegment) {
+      lastSpokenSegmentRef.current = { utteranceId: playbackUtteranceId ?? null, text: spokenSegment };
+    }
+  }, [interrupted, voiceState, spokenSegment, playbackUtteranceId]);
+  const lastSegment = lastSpokenSegmentRef.current;
+  const displaySegment = spokenSegment || (voiceState === "idle" && lastSegment.utteranceId === (playbackUtteranceId ?? null)
+    ? lastSegment.text : "");
+  // Audio can start before its text delta reaches the UI. Show the actual
+  // spoken segment until the corresponding message catches up.
+  const useSegment = Boolean(displaySegment) && (voiceState === "speaking" || voiceState === "idle")
+    && !findSegmentRangeInText(plainMessage, displaySegment);
+  const messageContent = useSegment ? displaySegment : plainMessage;
+  const messageId = useSegment
+    ? `playback:${playbackUtteranceId ?? ""}:${displaySegment}`
+    : latestAssistantMessage?.utteranceId ?? latestAssistantMessage?.id ?? "";
   const ttsStatus = latestAssistantMessage?.ttsStatus;
-  const latestIsAssistant = messages.at(-1)?.role === "assistant";
-  const waitingForText = loading && !(latestIsAssistant && completedUtteranceId != null && messageId === completedUtteranceId);
+  const latestIsAssistant = useSegment || messages.at(-1)?.id === latestAssistantMessage?.id;
+  const waitingForText = loading && voiceState !== "speaking"
+    && !(latestIsAssistant && completedUtteranceId != null && messageId === completedUtteranceId);
   const hasVoicePending = !latestAssistantMessage?.utteranceId
     && latestAssistantMessage?.voiceRequestId
     && (ttsStatus === "queued" || ttsStatus === undefined);
@@ -232,6 +272,7 @@ export function IrisSubtitles({
     voiceState === "speaking" || silentPlayback ? 0 : (cues.length > 0 ? cues.length - 1 : 0)
   ));
   const [speechCompleted, setSpeechCompleted] = useState(false);
+  const [expiredMessageId, setExpiredMessageId] = useState<string | null>(null);
   const lastMessageIdRef = useRef<string>(messageId);
   const wasSpeakingRef = useRef(false);
   const segmentClockRef = useRef<{ key: string; startedAtMs: number; baseElapsed: number }>({
@@ -239,6 +280,7 @@ export function IrisSubtitles({
     startedAtMs: 0,
     baseElapsed: 0,
   });
+  const segmentMatchRef = useRef({ messageId: "", text: "", start: 0, end: 0, revision: 0 });
   const cueCallback = useRef(onCueChange);
   cueCallback.current = onCueChange;
 
@@ -266,13 +308,15 @@ export function IrisSubtitles({
       lastMessageIdRef.current = messageId;
       setActiveCueIndex(0);
       setSpeechCompleted(false);
+      setExpiredMessageId(null);
       wasSpeakingRef.current = false;
       segmentClockRef.current = { key: "", startedAtMs: 0, baseElapsed: 0 };
+      segmentMatchRef.current = { messageId, text: "", start: 0, end: 0, revision: 0 };
     }
   }, [messageId, cues.length]);
 
   const hasAudioClock = Boolean(activeAudio || (voiceState === "speaking" && livePlaybackSegment));
-  const allowReading = !waitingForText && latestIsAssistant && voiceState !== "stopping";
+  const allowReading = !interrupted && !waitingForText && latestIsAssistant && voiceState !== "stopping";
   const cueToRead = cues[activeCueIndex];
   const nextCueExists = activeCueIndex + 1 < cues.length;
   const audioExpected = !silentPlayback && voiceState !== "error"
@@ -302,12 +346,19 @@ export function IrisSubtitles({
 
     if (voiceState === "speaking" && livePlaybackSegment) {
       const fullText = cues.join(" ");
-      const segText = livePlaybackSegment.trim();
+      const segText = subtitlePlainText(livePlaybackSegment);
       if (!segText) return;
 
-      const matched = findSegmentRangeInText(fullText, segText);
+      const previousMatch = segmentMatchRef.current;
+      const repeatedSegment = previousMatch.text === segText
+        && livePlaybackRevision !== previousMatch.revision && livePlaybackElapsedSeconds === 0;
+      const searchFrom = previousMatch.messageId !== messageId ? 0
+        : previousMatch.text === segText && !repeatedSegment ? previousMatch.start : previousMatch.end;
+      const matched = findSegmentRangeInText(fullText, segText, searchFrom)
+        ?? findSegmentRangeInText(fullText, segText);
       if (matched) {
         const { startPos, endPos: segmentEnd } = matched;
+        segmentMatchRef.current = { messageId, text: segText, start: startPos, end: segmentEnd, revision: livePlaybackRevision };
         const cueStarts: number[] = [];
         let charsSoFar = 0;
         let matchedStartIndex = 0;
@@ -388,9 +439,17 @@ export function IrisSubtitles({
   // Once playback ends, keep only the final cue as the muted previous line.
   // A newly generated but not-yet-spoken message remains current.
   useEffect(() => {
+    if (voiceState === "stopping") {
+      wasSpeakingRef.current = false;
+      setExpiredMessageId(messageId);
+      setSpeechCompleted(false);
+      return;
+    }
+    if (voiceState === "speaking") setExpiredMessageId(null);
     if (hasAudioClock) {
       wasSpeakingRef.current = true;
       setSpeechCompleted(false);
+      setExpiredMessageId(null);
       return;
     }
     if (silentPlayback || voiceState === "error") {
@@ -402,7 +461,14 @@ export function IrisSubtitles({
       setActiveCueIndex(cues.length > 0 ? cues.length - 1 : 0);
       setSpeechCompleted(true);
     }
-  }, [voiceState, hasAudioClock, loading, hasVoicePending, cues.length, silentPlayback]);
+  }, [voiceState, hasAudioClock, loading, hasVoicePending, cues.length, silentPlayback, messageId]);
+
+  // Bloom keeps the final spoken cue visible briefly, then dismisses it.
+  useEffect(() => {
+    if (!speechCompleted || !messageId) return;
+    const timer = window.setTimeout(() => setExpiredMessageId(messageId), 1800);
+    return () => window.clearTimeout(timer);
+  }, [speechCompleted, messageId]);
 
   // HTML5 Audio Sync (REST Mode)
   useEffect(() => {
@@ -456,7 +522,8 @@ export function IrisSubtitles({
       speechCompleted ? '[data-completed-cue="true"]' : '[data-active-cue="true"]',
     );
     if (!cue) return;
-    const animation = animateSubtitleCue(cue, speechCompleted);
+    if (speechCompleted) return;
+    const animation = animateSubtitleCue(cue);
     return () => {
       animation?.cancel();
     };
@@ -467,7 +534,9 @@ export function IrisSubtitles({
   const effectiveIndex = messageId === lastMessageIdRef.current
     ? Math.min(Math.max(0, activeCueIndex), Math.max(0, cues.length - 1))
     : 0;
-  const currentCue = cues[effectiveIndex] ?? "";
+  const dismissed = interrupted || expiredMessageId === messageId || voiceState === "stopping"
+    || (!latestIsAssistant && voiceState !== "speaking" && !useSegment);
+  const currentCue = dismissed ? "" : cues[effectiveIndex] ?? "";
   useEffect(() => {
     cueCallback.current?.(currentCue);
   }, [messageId, currentCue]);
@@ -526,7 +595,7 @@ export function IrisSubtitles({
   return (
     <div className="message-list subtitles-mode" ref={containerRef} role="region" aria-label="Субтитры Iris">
       <div className="subtitles-viewport" ref={viewportRef}>
-        {visibleCues.filter((cue) => !compact || (cue.age === (speechCompleted ? 1 : 0) && cue.text.trim())).map((cue) => {
+        {visibleCues.filter((cue) => !dismissed && (!compact || (cue.age === (speechCompleted ? 1 : 0) && cue.text.trim()))).map((cue) => {
           const isActive = cue.age === 0;
           const ageClass = isActive
             ? "is-latest is-active-cue"

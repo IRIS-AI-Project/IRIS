@@ -208,10 +208,42 @@ impl AudioDsp {
             "low" => 2.0,
             _ => 1.45,
         };
-        let barge_in_ratio = if aggressive { base_ratio * 1.25 } else { base_ratio };
-        let double_talk = !echo_window
+        let barge_in_ratio = if aggressive {
+            base_ratio * 1.25
+        } else {
+            base_ratio
+        };
+        let mut double_talk = !echo_window
             || self.mic_rms_smooth > self.ref_rms_smooth * barge_in_ratio + 0.02
             || raw_mic_rms > ref_rms * barge_in_ratio + 0.03;
+
+        // An aligned playback reference can be much louder than a quiet
+        // speaker. Estimate its acoustic gain before deciding whether the
+        // remaining signal contains a second voice.
+        let aligned_gain = reference
+            .filter(|r| use_ec && echo_window && r.len() == n && ref_rms > 0.008)
+            .and_then(|r| {
+                let mut dot = 0.0f32;
+                let mut power = 1e-8f32;
+                for (&m, &v) in mic_pcm.iter().zip(r) {
+                    let m = m as f32 / 32768.0;
+                    let v = v as f32 / 32768.0;
+                    dot += m * v;
+                    power += v * v;
+                }
+                let gain = dot / power;
+                let residual = (mic_sq - dot * gain).max(0.0);
+                let correlation = dot.abs() / (mic_sq * power).max(1e-12).sqrt();
+                let residual_rms = (residual / n as f32).sqrt();
+                (correlation > 0.75
+                    && (0.02..=1.5).contains(&gain)
+                    && residual_rms > 0.006
+                    && residual > mic_sq * 0.025)
+                    .then_some(gain)
+            });
+        if use_ec && echo_window && aligned_gain.is_some() {
+            double_talk = true;
+        }
 
         // Push reference into circular history and refresh coarse delay estimate periodically.
         let ref_slice = reference.unwrap_or(&[]);
@@ -226,11 +258,20 @@ impl AudioDsp {
 
         // Per-sample high-pass + delay-aligned NLMS echo cancellation.
         let mut clean_sq = 0.0f32;
-        let adapt_rate = if echo_window && !double_talk { 0.16 } else { 0.015 };
+        let adapt_rate = if echo_window && !double_talk {
+            0.16
+        } else {
+            0.015
+        };
         let lag = self.est_lag;
 
         for (i, sample) in mic_pcm.iter_mut().enumerate() {
             let mut x = *sample as f32 / 32768.0;
+            if use_ec && echo_window {
+                if let Some(gain) = aligned_gain {
+                    x -= gain * ref_slice[i] as f32 / 32768.0;
+                }
+            }
             // DC block / 80 Hz high-pass (unless headset raw mode).
             if !profile.is_raw() {
                 let y = self.hp_coeff * (self.hp_prev_out + x - self.hp_prev_in);
@@ -246,25 +287,30 @@ impl AudioDsp {
                     0.0
                 };
                 self.ref_hist[self.ref_pos] = r;
-                let base_idx = self.ref_pos + REF_RING_LEN - lag;
-                let mut est = 0.0f32;
-                let mut norm = 1e-4f32;
-                for k in 0..NLMS_TAPS {
-                    let idx = (base_idx - k) % REF_RING_LEN;
-                    let rk = self.ref_hist[idx];
-                    est += self.weights[k] * rk;
-                    norm += rk * rk;
-                }
-                let err = x - est;
-                if echo_window && !double_talk {
-                    let step = adapt_rate * err / norm;
+                if echo_window && aligned_gain.is_some() {
+                    self.ref_pos = (self.ref_pos + 1) % REF_RING_LEN;
+                } else {
+                    let base_idx = self.ref_pos + REF_RING_LEN - lag;
+                    let mut est = 0.0f32;
+                    let mut norm = 1e-4f32;
                     for k in 0..NLMS_TAPS {
                         let idx = (base_idx - k) % REF_RING_LEN;
-                        self.weights[k] = (self.weights[k] + step * self.ref_hist[idx]).clamp(-2.0, 2.0);
+                        let rk = self.ref_hist[idx];
+                        est += self.weights[k] * rk;
+                        norm += rk * rk;
                     }
+                    let err = x - est;
+                    if echo_window && !double_talk {
+                        let step = adapt_rate * err / norm;
+                        for k in 0..NLMS_TAPS {
+                            let idx = (base_idx - k) % REF_RING_LEN;
+                            self.weights[k] =
+                                (self.weights[k] + step * self.ref_hist[idx]).clamp(-2.0, 2.0);
+                        }
+                    }
+                    self.ref_pos = (self.ref_pos + 1) % REF_RING_LEN;
+                    x = err;
                 }
-                self.ref_pos = (self.ref_pos + 1) % REF_RING_LEN;
-                x = err;
             }
 
             clean_sq += x * x;
@@ -316,6 +362,56 @@ impl AudioDsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_pcm(bytes: &[u8]) -> Vec<i16> {
+        let start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        bytes[start..]
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn quiet_speech_over_playback_survives_echo_guard() {
+        let playback = fixture_pcm(include_bytes!(
+            "../../../tests/fixtures/live_audio/assistant_echo_ru.wav"
+        ));
+        let speech = fixture_pcm(include_bytes!(
+            "../../../tests/fixtures/live_audio/quiet_ending_ru.wav"
+        ));
+        let mut dsp = AudioDsp::new(16_000);
+        let mut accepted = 0;
+        let mut retained_energy = 0.0f32;
+        let mut above_gate = 0usize;
+        for start in (0..speech.len()).step_by(512) {
+            let end = (start + 512).min(speech.len());
+            let reference = &playback[start..end];
+            let mut mic: Vec<i16> = (start..end)
+                .map(|i| {
+                    (playback[i] as f32 * 0.28 + speech[i] as f32 * 0.35).clamp(-32768.0, 32767.0)
+                        as i16
+                })
+                .collect();
+            let (user, rms) = dsp.process_pcm16(
+                &mut mic,
+                Some(reference),
+                MicProfile::Speakers,
+                "auto",
+                "balanced",
+            );
+            if user {
+                accepted += 1;
+                retained_energy += rms * rms;
+                if rms > 0.028 {
+                    above_gate += 1;
+                }
+            }
+        }
+        assert!(
+            accepted >= 3 && above_gate >= 3 && retained_energy > 0.0001,
+            "quiet speech lost: {accepted} blocks, energy {retained_energy}"
+        );
+    }
 
     fn sine_pcm(freq: f32, amp: f32, len: usize) -> Vec<i16> {
         (0..len)
@@ -430,12 +526,24 @@ mod tests {
         let moderate = sine_pcm(260.0, 0.30, 512);
         let mut dsp_high = AudioDsp::new(16_000);
         let mut m_high = moderate.clone();
-        let (ok_high, _) = dsp_high.process_pcm16(&mut m_high, Some(&playback), MicProfile::Speakers, "auto", "high");
+        let (ok_high, _) = dsp_high.process_pcm16(
+            &mut m_high,
+            Some(&playback),
+            MicProfile::Speakers,
+            "auto",
+            "high",
+        );
         assert!(ok_high, "high sensitivity should allow moderate barge-in");
 
         let mut dsp_low = AudioDsp::new(16_000);
         let mut m_low = moderate;
-        let (ok_low, _) = dsp_low.process_pcm16(&mut m_low, Some(&playback), MicProfile::Speakers, "auto", "low");
+        let (ok_low, _) = dsp_low.process_pcm16(
+            &mut m_low,
+            Some(&playback),
+            MicProfile::Speakers,
+            "auto",
+            "low",
+        );
         assert!(!ok_low, "low sensitivity should hold back moderate overlap");
     }
 }

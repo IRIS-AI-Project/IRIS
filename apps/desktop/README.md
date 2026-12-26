@@ -30,6 +30,8 @@ npm --prefix apps/desktop run dev
 
 The shell starts Vite and the selected backend. Rust is the default. Set `NEUROASIST_RUST_CORE_EXECUTABLE` or `IRIS_TINY_EXECUTABLE` to an absolute path to test a specific build.
 
+In a debug shell, the native worker and its ONNX files can come from the matching `apps/iris-model/target` build or `artifacts/iris-model-runtime`. If the runtime or frontends are missing, the shell also checks the checkout’s `.venv/Lib/site-packages` for the CPU runtime, GigaAM frontend and Silero VAD. Explicit environment paths take priority. Release builds use the packaged runtime.
+
 Unity 3D is archived. See the [restore guide](../../archive/unity/RESTORE.md) for historical material.
 
 ## Keyboard shortcuts

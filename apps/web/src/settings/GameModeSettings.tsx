@@ -2,6 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { isDesktopApp } from "../desktop";
 import { chooseGameModeApp, listGameModeApps, setManualModelUnload, useGameModeStatus } from "../game-mode";
 import type { GameModePreferences, InterfaceLocale, ModelUnloadProfile, ReadinessResponse } from "../types";
+import {
+  IconInterfaceFolder, IconInterfaceRefresh, IconInterfacePlus, IconInterfaceMinus,
+  IconInterfaceUploadBox1, IconInterfaceDownloadBox1,
+} from "../CustomIcons";
 import { AppSwitch } from "../components/AppSwitch";
 import { CustomSelect } from "../components/CustomSelect";
 import { Disclosure } from "../components/Disclosure";
@@ -40,7 +44,6 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
   const status = useGameModeStatus();
   const preparation = readiness?.voice_preparation;
   const ready = voiceModelsReady(readiness);
-  const [restorationPending, setRestorationPending] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [applications, setApplications] = useState<string[]>([]);
   const [pickedApplication, setPickedApplication] = useState("");
@@ -57,71 +60,47 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
     : applications;
   const selected = choices.includes(selectedApplication) ? selectedApplication : choices[0] ?? "";
   const transition = Boolean(readiness?.game_mode_transitioning)
-    || status.phase === "unloading"
-    || status.phase === "restoring";
-  const requestedProfile = readiness?.game_mode_profile ?? status.profile;
-  const gameModeVoicePaused = Boolean(readiness?.game_mode_voice_paused || preparation?.suspended
-    || (status.application && (status.profile === "voice" || status.profile === "all")));
-  const gameModeTtsPaused = Boolean(readiness?.tts_paused || (status.application && status.profile));
-  const gameModeOwnsResources = Boolean(status.application)
-    || Boolean(readiness?.game_mode_voice_paused || readiness?.tts_paused)
-    && !(status.manual_profile && !status.application);
-  const restoreOnlyManualHold = Boolean(status.manual_profile && !status.application);
-  const failed = status.phase === "error"
-    || preparation?.phase === "failed"
-    || readiness?.stt === "failed"
-    || readiness?.tts === "failed"
-    || readiness?.vad === "failed";
+    || status.phase === "unloading" || status.phase === "restoring";
   const isRestoring = status.phase === "restoring"
-    || (Boolean(readiness?.game_mode_transitioning) && readiness?.game_mode_profile === null);
-  const voiceStatusLabel = isRestoring
-    ? (english ? "Restoring models" : "Восстанавливает модели")
-    : transition
-      ? requestedProfile === null ? (english ? "Restoring models" : "Восстанавливает модели") : (english ? "Freeing model resources" : "Выгружает модели")
-    : restorationPending && !ready
-      ? failed ? (english ? "Model restoration failed" : "Не удалось восстановить модели") : (english ? "Restoring models" : "Восстанавливает модели")
-      : gameModeVoicePaused
-        ? (english ? "Speech models are paused by game mode" : "Игровой режим приостановил голосовые модели")
-        : gameModeTtsPaused
-          ? (english ? "Speech output is paused" : "Озвучивание приостановлено")
-          : preparation?.phase === "unloaded"
-            ? (english ? "Speech models are unloaded" : "Голосовые модели выгружены")
-            : failed
-              ? (english ? "Voice is unavailable" : "Голос недоступен")
-              : ready
-                ? (english ? "Voice is ready" : "Голос готов")
-                : (english ? "Voice models are loading" : "Голосовые модели загружаются");
-  const statusLabel = isRestoring
-    ? (english ? "Restoring models" : "Восстанавливает модели")
-    : transition
-      ? requestedProfile === null ? (english ? "Restoring models" : "Восстанавливает модели") : (english ? "Freeing memory" : "Освобождает память")
-    : restorationPending && !ready
-      ? failed ? (english ? "Restore failed" : "Ошибка восстановления") : (english ? "Restoring models" : "Восстанавливает модели")
-      : status.phase === "active" && status.profile
-        ? `${english ? "Active" : "Активен"} · ${profileLabel(status.profile, english)} ${english ? "unloaded" : "выгружены"}`
-        : status.phase === "waiting"
-          ? (english ? "Waiting for a game" : "Ожидает игру")
-          : status.phase === "error"
-            ? (english ? "Error" : "Ошибка")
-            : status.phase === "disabled"
-              ? (english ? "Off" : "Выключен")
-              : status.phase === "restoring"
-                ? (english ? "Restoring models" : "Восстанавливает модели")
-                : (english ? "Freeing memory" : "Освобождает память");
+    || (readiness?.game_mode_transitioning && readiness.game_mode_profile === null);
+  const voicePaused = Boolean(readiness?.game_mode_voice_paused || preparation?.suspended
+    || status.profile === "voice" || status.profile === "all");
+  const ttsPaused = Boolean(readiness?.tts_paused || status.profile === "tts");
+  const releaseProfile = !status.application && Boolean(status.manual_profile || voicePaused || ttsPaused);
+  const failed = preparation?.phase === "failed" || readiness?.stt === "failed"
+    || readiness?.tts === "failed" || readiness?.vad === "failed";
   const phaseBusy = ["loading", "stopping", "unloading", "suspending"].includes(preparation?.phase ?? "");
-  const manualControlsBlocked = !desktop
-    || manualActionPending
-    || phaseBusy
-    || transition
-    || gameModeOwnsResources;
-  const restoreAvailable = restoreOnlyManualHold || preparation?.phase === "unloaded" || restorationPending || failed;
+  const manualControlsBlocked = !desktop || manualActionPending || phaseBusy || transition
+    || Boolean(status.application) || preparation?.phase === "disabled";
+  const restoreAvailable = releaseProfile || (!status.application && Boolean(readiness)
+    && (failed || !ready || preparation?.phase === "paused" || preparation?.phase === "unloaded"));
+  const canLoad = preparation?.phase === "waiting" || preparation?.phase === "paused";
 
-  useEffect(() => {
-    if (status.phase === "unloading") setRestorationPending(false);
-    if (status.phase === "restoring" || (readiness?.game_mode_transitioning && requestedProfile === null)) setRestorationPending(true);
-    if (preparation?.phase === "unloaded" && status.phase !== "restoring" && !readiness?.game_mode_transitioning) setRestorationPending(false);
-    if (ready && status.phase !== "restoring" && !readiness?.game_mode_transitioning) setRestorationPending(false);
-  }, [preparation?.phase, ready, readiness?.game_mode_transitioning, requestedProfile, status.phase]);
+  function gameLabel() {
+    if (status.phase === "error") return english ? "Error" : "Ошибка";
+    if (isRestoring) return english ? "Restoring models" : "Восстанавливаю модели";
+    if (transition) return english ? "Freeing memory" : "Освобождаю память";
+    if (status.phase === "active" && status.profile && status.application) {
+      return `${english ? "Active" : "Активен"} · ${profileLabel(status.profile, english)} ${english ? "unloaded" : "выгружены"}`;
+    }
+    return settings.enabled && desktop ? (english ? "Waiting for a game" : "Ожидает игру") : (english ? "Off" : "Выключен");
+  }
+
+  function voiceLabel() {
+    if (isRestoring) return english ? "Restoring models" : "Восстанавливаю модели";
+    if (transition || preparation?.phase === "unloading") return english ? "Unloading models" : "Выгружаю модели";
+    if (voicePaused && status.application) return english ? "Paused during the game" : "Голос приостановлен на время игры";
+    if (voicePaused || preparation?.phase === "unloaded") return english ? "Speech models unloaded" : "Голосовые модели выгружены";
+    if (ttsPaused) return english ? "Speech output paused" : "Озвучивание приостановлено";
+    if (failed) return english ? "Voice is unavailable" : "Голос недоступен";
+    if (preparation?.phase === "disabled") return english ? "Voice disabled" : "Голос отключён";
+    if (preparation?.phase === "stopping") return english ? "Stopping…" : "Останавливаю загрузку…";
+    if (preparation?.phase === "loading") return english ? "Loading voice models" : "Загружаю голосовые модели";
+    if (ready) return english ? "Voice is ready" : "Голос готов";
+    if (preparation?.phase === "paused") return english ? "Loading paused" : "Загрузка приостановлена";
+    if (readiness) return english ? "Ready to load" : "Можно загрузить модели";
+    return english ? "Checking voice…" : "Проверяю состояние голоса…";
+  }
 
   const refreshApplications = async () => {
     setLoadingApplications(true);
@@ -148,8 +127,7 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
     setManualActionPending(true);
     setManualActionError("");
     try {
-      if (restoreAvailable) setRestorationPending(true);
-      if (restoreOnlyManualHold) {
+      if (releaseProfile) {
         await setManualModelUnload(null);
         await onRefreshReadiness();
       } else {
@@ -167,7 +145,7 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
     const name = executableBasename(value);
     if (!name) return;
     const otherList = list === "always" ? "exceptions" : "always";
-    const values = settings[list].includes(name) ? settings[list] : [...settings[list], name];
+    const values = settings[list].some(item => item.toLowerCase() === name) ? settings[list] : [...settings[list], name];
     updatePreference({ [list]: values, [otherList]: settings[otherList].filter(item => item.toLowerCase() !== name) });
   };
 
@@ -206,10 +184,10 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
         {names.map(name => <li key={name}>
           <code>{name}</code>
           <div className="game-mode-app-actions">
-            <MaterialButton type="button" materialKey={`game-mode.remove.${list}.${name}`} appearance="quiet" className="secondary" onClick={() => removeApplication(list, name)}>
+            <MaterialButton type="button" materialKey={`game-mode.remove.${list}.${name}`} className="secondary" disabled={!desktop} onClick={() => removeApplication(list, name)}>
               {english ? "Remove" : "Убрать"}
             </MaterialButton>
-            <MaterialButton type="button" materialKey={`game-mode.move.${list}.${name}`} appearance="quiet" className="secondary" onClick={() => addApplication(list === "always" ? "exceptions" : "always", name)}>
+            <MaterialButton type="button" materialKey={`game-mode.move.${list}.${name}`} className="secondary" disabled={!desktop} onClick={() => addApplication(list === "always" ? "exceptions" : "always", name)}>
               {list === "always" ? english ? "Exclude" : "Исключить" : english ? "Always activate" : "Всегда включать"}
             </MaterialButton>
           </div>
@@ -224,60 +202,63 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
       disabled={!desktop}
       label={english ? "Automatic game mode" : "Автоматический игровой режим"}
       description={english
-        ? "Iris frees resources when a game is detected and restores its services after the game closes."
-        : "Ирис освобождает ресурсы при запуске игры и восстанавливает работу после её закрытия."}
+        ? "Iris frees memory for recognized fullscreen games and restores models when you exit."
+        : "Iris освобождает память для распознанных полноэкранных игр и возвращает модели после выхода."}
       onChange={enabled => updatePreference({ enabled })}
     />
     {!desktop && <p className="settings-saved-note">{english ? "Automatic detection is available in the Windows desktop app." : "Автоматическое обнаружение работает в настольном приложении для Windows."}</p>}
 
     <div className="game-mode-status" role="status" aria-live="polite">
       <span>{english ? "Game mode" : "Игровой режим"}</span>
-      <strong>{statusLabel}</strong>
+      <strong>{gameLabel()}</strong>
       {status.application && <small>{english ? "Application ·" : "Приложение ·"} <code>{status.application}</code></small>}
       {status.manual_profile && <small>{english ? "Manual unload ·" : "Ручная выгрузка ·"} {profileLabel(status.manual_profile, english)}</small>}
       {status.error && <small role="alert">{status.error}</small>}
     </div>
 
     <label>
-      {english ? "During a game" : "Во время игры"}
+      {english ? "Unload during a game" : "Во время игры выгружать"}
       <CustomSelect value={settings.profile} disabled={!desktop} onChange={event => updatePreference({ profile: event.target.value as GameModePreferences["profile"] })}>
-        <option value="voice">{english ? "Voice only" : "Только голос"}</option>
+        <option value="voice">{english ? "Speech models" : "Голосовые модели"}</option>
         <option value="all">{english ? "All local models" : "Все локальные модели"}</option>
       </CustomSelect>
       <small>{english
-        ? "Both profiles unload speech models. The full profile also pauses semantic memory search and hides the desktop avatar."
-        : "Оба профиля выгружают голосовые модели. Полный профиль также приостанавливает смысловой поиск по памяти и скрывает аватар с рабочего стола."}</small>
+        ? "Unloading all models also pauses semantic memory search and hides the desktop avatar."
+        : "При выгрузке всех моделей Iris также приостановит смысловой поиск по памяти и скроет аватар с рабочего стола."}</small>
     </label>
 
     <div className="game-mode-manual">
-      <div className="settings-card-header">
-        <div className="settings-card-title-group">
-          <h3 className="settings-card-title">{english ? "Manual voice model unload" : "Ручная выгрузка голосовых моделей"}</h3>
-          <p className="settings-card-subtitle">{english
-            ? "Model files stay on disk. Restore voice models here without restarting Iris."
-            : "Файлы моделей останутся на диске. Здесь можно вернуть голос без перезапуска Iris."}</p>
-        </div>
-      </div>
-      <div className="game-mode-status game-mode-voice-status" role="status" aria-live="polite">
-        <span>{english ? "Voice" : "Голос"}</span>
-        <strong>{voiceStatusLabel}</strong>
-        {preparation?.current && !ready && <small>{preparation.current.toUpperCase()}</small>}
-        {preparation?.error && <small role="alert">{preparation.error}</small>}
-        {failed && !preparation?.error && !status.error && <small role="alert">{readiness?.errors.join("\n") || (english ? "Voice services failed to load." : "Не удалось загрузить голосовые сервисы.")}</small>}
+      <div className="settings-card-title-group">
+        <h3 className="settings-card-title">{english ? "Voice models" : "Голосовые модели"}</h3>
+        <p className="settings-card-subtitle">{status.application
+          ? (english ? "Manual controls will be available after the game closes." : "Ручное управление станет доступно после выхода из игры.")
+          : (english ? "Unloading frees memory and keeps the model files on disk." : "Выгрузка освобождает память. Файлы моделей остаются на диске.")}</p>
       </div>
       <div className="game-mode-manual-actions">
+        <div className="game-mode-status" role="status" aria-live="polite">
+          <strong>{voiceLabel()}</strong>
+          {preparation?.phase === "loading" && preparation.total > 0 &&
+            <span>{preparation.completed} / {preparation.total}</span>}
+        </div>
         <MaterialButton type="button" materialKey={restoreAvailable ? "game-mode.manual-restore" : "game-mode.manual-unload"}
-          className={restoreAvailable ? "secondary" : undefined}
+          className={restoreAvailable && !manualControlsBlocked ? "primary-button" : "secondary"}
           disabled={manualControlsBlocked || (!restoreAvailable && !ready)}
           onClick={() => void runManualAction()}>
+          {restoreAvailable
+            ? <IconInterfaceUploadBox1 size={18} aria-hidden="true" />
+            : <IconInterfaceDownloadBox1 size={18} aria-hidden="true" />}
           {manualActionPending
-            ? (english ? "Applying…" : "Выполняем…")
+            ? (english ? "Applying…" : "Выполняю…")
             : restoreAvailable
-              ? (failed ? (english ? "Retry restore" : "Повторить восстановление") : (english ? "Restore models" : "Восстановить модели"))
+              ? failed ? (english ? "Retry restore" : "Повторить восстановление")
+                : canLoad && !releaseProfile ? (english ? "Load models" : "Загрузить модели")
+                  : (english ? "Restore models" : "Восстановить модели")
               : (english ? "Unload voice models" : "Выгрузить голосовые модели")}
         </MaterialButton>
-        {manualActionError && <p className="settings-saved-note" role="alert">{manualActionError}</p>}
       </div>
+      {failed && <p className="settings-saved-note" role="alert">{preparation?.error || readiness?.errors.join("\n")
+        || (english ? "Voice services failed to load." : "Не удалось загрузить голосовые сервисы.")}</p>}
+      {manualActionError && <p className="settings-saved-note" role="alert">{manualActionError}</p>}
       {!desktop && <p className="settings-saved-note">{english ? "Manual voice model controls are available in the Windows desktop app." : "Ручное управление голосовыми моделями доступно в приложении для Windows."}</p>}
     </div>
 
@@ -289,8 +270,8 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
       contentClassName="game-mode-rules-content"
     >
       <p className="settings-card-subtitle">{english
-        ? "Always listed applications trigger game mode. Exceptions take priority."
-        : "Приложения в первом списке всегда включают режим. Исключения имеют приоритет."}</p>
+        ? "Add windowed or unrecognized games to Always activate for. Exceptions take priority."
+        : "Добавьте оконные и нераспознанные игры в «Включать всегда». Исключения имеют приоритет."}</p>
       <div className="game-mode-app-picker">
         <label>
           {english ? "Applications" : "Приложение"}
@@ -300,17 +281,29 @@ export function GameModeSettings({ settings, locale, readiness, onChange, onVoic
               : choices.map(name => <option key={name} value={name}>{name}</option>)}
           </CustomSelect>
         </label>
-        <MaterialButton type="button" materialKey="game-mode.refresh" className="secondary" disabled={!desktop || loadingApplications} onClick={() => void refreshApplications()}>
-          {loadingApplications ? (english ? "Refreshing…" : "Обновляем…") : (english ? "Refresh" : "Обновить")}
+        <MaterialButton type="button" materialKey="game-mode.refresh" className="secondary game-mode-refresh"
+          aria-label={english ? "Refresh" : "Обновить"} title={english ? "Refresh" : "Обновить"}
+          disabled={!desktop || loadingApplications} onClick={() => void refreshApplications()}>
+          <IconInterfaceRefresh size={18} aria-hidden="true" />
         </MaterialButton>
-        <MaterialButton type="button" materialKey="game-mode.add-always" className="secondary" disabled={!desktop || !selected} onClick={() => addApplication("always", selected)}>
+        <MaterialButton type="button" materialKey="game-mode.choose-exe" className="secondary game-mode-choose"
+          disabled={!desktop || choosingApplication} onClick={() => void chooseApplication()}>
+          <IconInterfaceFolder size={18} aria-hidden="true" />
+          {choosingApplication ? (english ? "Selecting…" : "Выбираю…") : (english ? "Choose .exe…" : "Выбрать .exe…")}
+        </MaterialButton>
+      </div>
+      <div className="game-mode-rule-actions">
+        <MaterialButton type="button" materialKey="game-mode.add-always" className="secondary"
+          disabled={!desktop || !selected || settings.always.some(item => item.toLowerCase() === selected)}
+          onClick={() => addApplication("always", selected)}>
+          <IconInterfacePlus size={16} aria-hidden="true" />
           {english ? "Always activate" : "Включать всегда"}
         </MaterialButton>
-        <MaterialButton type="button" materialKey="game-mode.add-exception" className="secondary" disabled={!desktop || !selected} onClick={() => addApplication("exceptions", selected)}>
+        <MaterialButton type="button" materialKey="game-mode.add-exception" className="secondary"
+          disabled={!desktop || !selected || settings.exceptions.some(item => item.toLowerCase() === selected)}
+          onClick={() => addApplication("exceptions", selected)}>
+          <IconInterfaceMinus size={16} aria-hidden="true" />
           {english ? "Add exception" : "Добавить исключение"}
-        </MaterialButton>
-        <MaterialButton type="button" materialKey="game-mode.choose-exe" className="secondary" disabled={!desktop || choosingApplication} onClick={() => void chooseApplication()}>
-          {choosingApplication ? (english ? "Selecting…" : "Выбираем…") : (english ? "Choose .exe…" : "Выбрать .exe…")}
         </MaterialButton>
       </div>
       {applicationError && <p className="settings-saved-note" role="alert">{applicationError}</p>}

@@ -1,0 +1,58 @@
+/* The full conversation surface uses Bloom's warm, rounded speech bubble. */
+.conversation-surface:not(.is-background) .subtitles-mode .subtitles-viewport {
+  min-height: 0;
+  overflow: visible;
+  align-items: flex-start;
+  gap: 0;
+  padding-bottom: 8px;
+}
+
+.conversation-surface:not(.is-background) .message.subtitle-cue {
+  position: relative;
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 0;
+  padding: calc(10px * var(--dock-scale, 1)) calc(16px * var(--dock-scale, 1));
+  border: 1px solid rgb(226 224 219 / 14%);
+  border-radius: calc(20px * var(--dock-scale, 1));
+  background: #252525;
+  color: #e2e0db;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 20%);
+  mask-image: none;
+  -webkit-mask-image: none;
+  text-shadow: none;
+  overflow-wrap: anywhere;
+}
+
+.conversation-surface:not(.is-background) .subtitle-cue[data-active-cue="true"],
+.conversation-surface:not(.is-background) .subtitle-cue[data-completed-cue="true"] {
+  opacity: 1;
+}
+
+.conversation-surface:not(.is-background) .subtitle-cue[data-active-cue="true"]::after,
+.conversation-surface:not(.is-background) .subtitle-cue[data-completed-cue="true"]::after {
+  content: "";
+  position: absolute;
+  left: calc(22px * var(--dock-scale, 1));
+  bottom: -7px;
+  width: 12px;
+  height: 8px;
+  background: #252525;
+  clip-path: polygon(0 0, 100% 0, 20% 100%);
+  pointer-events: none;
+}
+
+.conversation-surface:not(.is-background) .subtitle-cue:not([data-active-cue="true"]):not([data-completed-cue="true"]) {
+  display: none;
+}
+
+.conversation-surface:not(.is-background) .subtitle-cue p {
+  white-space: pre-wrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conversation-surface:not(.is-background) .message.subtitle-cue {
+    transition: none;
+  }
+}

@@ -4,12 +4,18 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import React from "react";
-import { IrisSubtitles, splitIntoSubtitleCues } from "./IrisSubtitles";
+import { IrisSubtitles, splitIntoSubtitleCues, subtitlePlainText } from "./IrisSubtitles";
 import type { ChatMessage } from "../types";
 
 afterEach(cleanup);
 
 describe("splitIntoSubtitleCues", () => {
+  it("preserves times and punctuation inside long sentences", () => {
+    const text = "Встреча назначена на 12:45 возле вокзала, затем мы отправимся домой.";
+    const cues = splitIntoSubtitleCues(text, 28);
+    expect(cues.join(" ")).toBe(text);
+    expect(cues.some(cue => cue.includes("12:45"))).toBe(true);
+  });
   it("возвращает пустой массив для пустых строк", () => {
     expect(splitIntoSubtitleCues("")).toEqual([]);
     expect(splitIntoSubtitleCues("   ")).toEqual([]);
@@ -63,6 +69,68 @@ describe("splitIntoSubtitleCues", () => {
 });
 
 describe("IrisSubtitles Component", () => {
+  it("never overlays the thinking status on audio that is still playing", () => {
+    render(<IrisSubtitles messages={[]} loading voiceState="speaking"
+      playbackUtteranceId="pending" livePlaybackSegment="Речь уже идёт." />);
+    expect(screen.getByText("Речь уже идёт.")).toBeInTheDocument();
+    expect(screen.queryByText("Думаю . . .")).not.toBeInTheDocument();
+  });
+
+  it("shows the playing segment before its message arrives and clears interrupted speech", () => {
+    const old: ChatMessage = { id: "old", utteranceId: "old-turn", role: "assistant", content: "Старый ответ." };
+    const reply: ChatMessage = { id: "new", utteranceId: "new-turn", role: "assistant", content: "Новый ответ." };
+    const onCueChange = vi.fn();
+    const { rerender } = render(<IrisSubtitles messages={[old]} loading={false} voiceState="speaking"
+      playbackUtteranceId="new-turn" livePlaybackSegment="Новый ответ." onCueChange={onCueChange} />);
+    expect(screen.getByText("Новый ответ.")).toBeInTheDocument();
+    expect(screen.queryByText("Старый ответ.")).not.toBeInTheDocument();
+    rerender(<IrisSubtitles messages={[old, reply]} loading={false} voiceState="speaking"
+      playbackUtteranceId="new-turn" livePlaybackSegment="Новый ответ." onCueChange={onCueChange} />);
+    expect(screen.getByText("Новый ответ.")).toBeInTheDocument();
+    rerender(<IrisSubtitles messages={[old, reply]} loading={false} voiceState="idle"
+      playbackUtteranceId="new-turn" interrupted onCueChange={onCueChange} />);
+    expect(screen.queryByText("Новый ответ.")).not.toBeInTheDocument();
+    expect(onCueChange).toHaveBeenLastCalledWith("");
+  });
+
+  it("renders spoken markdown as readable text", () => {
+    expect(subtitlePlainText("## Итог\n**Привет**, [мир](https://example.com) и `API`."))
+      .toBe("Итог\nПривет, мир и API.");
+    render(<IrisSubtitles messages={[{ id: "md", role: "assistant", content: "**Привет**, [мир](https://example.com)." }]}
+      loading={false} voiceState="speaking" livePlaybackSegment="Привет, мир." />);
+    expect(screen.getByText("Привет, мир.").closest("article")).toHaveClass("is-active-cue");
+  });
+
+  it("advances through repeated spoken segments without jumping back", () => {
+    const messages: ChatMessage[] = [{ id: "repeat", role: "assistant", content: "Да.\nДа.\nДальше." }];
+    const onCueChange = vi.fn();
+    const { rerender } = render(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+      livePlaybackSegment="Да." livePlaybackRevision={1} onCueChange={onCueChange} />);
+    rerender(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+      livePlaybackSegment="Да." livePlaybackRevision={2} onCueChange={onCueChange} />);
+    const active = document.querySelector("[data-active-cue]");
+    expect(active?.previousElementSibling?.textContent).toBe("Да.");
+  });
+
+  it("dismisses a completed cue after the linger and hides interrupted speech immediately", () => {
+    vi.useFakeTimers();
+    try {
+      const onCueChange = vi.fn();
+      const messages: ChatMessage[] = [{ id: "linger", role: "assistant", content: "Готово." }];
+      const { rerender } = render(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+        livePlaybackSegment="Готово." onCueChange={onCueChange} />);
+      rerender(<IrisSubtitles messages={messages} loading={false} voiceState="idle" onCueChange={onCueChange} />);
+      expect(screen.getByText("Готово.")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1800));
+      expect(screen.queryByText("Готово.")).not.toBeInTheDocument();
+      expect(onCueChange).toHaveBeenLastCalledWith("");
+      rerender(<IrisSubtitles messages={messages} loading={false} voiceState="speaking"
+        livePlaybackSegment="Готово." onCueChange={onCueChange} />);
+      rerender(<IrisSubtitles messages={messages} loading={false} voiceState="stopping" onCueChange={onCueChange} />);
+      expect(screen.queryByText("Готово.")).not.toBeInTheDocument();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("advances short desktop cues without audio and publishes each readable fragment", () => {
     vi.useFakeTimers();
     try {

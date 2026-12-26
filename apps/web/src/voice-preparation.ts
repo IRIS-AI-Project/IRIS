@@ -138,8 +138,11 @@ export function useVoicePreparation(
     }
   }, [refresh]);
 
-  const automaticAction = visible && effectivePreparation?.phase === "waiting"
-    ? effectivePreparation.mode === "background" ? "interface"
+  // Startup normally begins in Core. A reconnect or a change of mode can
+  // still leave it waiting. Background preparation starts after the UI opens.
+  const automaticAction = visible && effectivePreparation
+    && (effectivePreparation.phase === "waiting" || effectivePreparation.phase === "suspended")
+    ? effectivePreparation.mode === "background" || effectivePreparation.mode === "startup" ? "interface"
       : effectivePreparation.mode === "dialog" && inDialog ? "dialog" : null
     : null;
   useEffect(() => {
@@ -156,8 +159,9 @@ export function useVoicePreparation(
       }
       if (active) timer = window.setTimeout(send, 1500);
     };
-    const frame = window.requestAnimationFrame(() => { timer = window.setTimeout(send, 0); });
-    return () => { active = false; window.cancelAnimationFrame(frame); window.clearTimeout(timer); };
+    // A minimized WebView can suspend animation frames indefinitely.
+    timer = window.setTimeout(send, 0);
+    return () => { active = false; window.clearTimeout(timer); };
   }, [automaticAction, refresh, startupAttempt]);
 
   useEffect(() => {
@@ -181,7 +185,7 @@ export function useVoicePreparation(
     if (previousPhase.current === "ready" && effectivePreparation.phase !== "ready") shown.current = false;
     previousPhase.current = effectivePreparation.phase;
     if (!shown.current) {
-      if (!automaticAction) showNotice();
+      if (!automaticAction || effectivePreparation.phase === "suspended") showNotice();
     } else {
       notify.update(NOTICE_ID, preparationNotice(effectivePreparation, run, [
         ...(readiness?.errors ?? []),

@@ -101,8 +101,8 @@ const baseSettings = {
   voice_output_device_id: "",
 } as PublicSettings;
 
-function renderChat(events: BackendEvent[] = []) {
-  return render(
+function chatView(events: BackendEvent[] = []) {
+  return (
     <ChatPage
       sessionId="sess-1"
       sessionStarting={false}
@@ -117,11 +117,48 @@ function renderChat(events: BackendEvent[] = []) {
       onOpenMemory={vi.fn()}
       onStartNewDialog={vi.fn().mockResolvedValue(undefined)}
       onRetryAvatar={vi.fn().mockResolvedValue(undefined)}
-    />,
+    />
   );
 }
 
+function renderChat(events: BackendEvent[] = []) {
+  return render(chatView(events));
+}
+
+function playbackEvent(type: string, utteranceId: string, text?: string): BackendEvent {
+  return {
+    id: crypto.randomUUID(), type, level: "info", message: type,
+    created_at: new Date().toISOString(),
+    metadata: { session_id: "sess-1", utterance_id: utteranceId, text, duration_seconds: 2 },
+  };
+}
+
 describe("ChatPage native WASAPI voice lifecycle", () => {
+  it("ignores late terminal events from an older playback while a new one is speaking", async () => {
+    const old = playbackEvent("voice.playback_segment_started", "old", "Старый ответ.");
+    const current = playbackEvent("voice.playback_segment_started", "new", "Встреча в 12:45.");
+    const view = renderChat([old, current]);
+    await waitFor(() => expect(screen.getByText("Встреча в 12:45.")).toBeTruthy());
+    view.rerender(chatView([
+      old, current, playbackEvent("voice.playback_interrupted", "old"),
+      playbackEvent("voice.playback_finished", "old"),
+    ]));
+    await waitFor(() => expect(screen.getByText("Встреча в 12:45.")).toBeTruthy());
+    expect(screen.queryByText("Думаю . . .")).toBeNull();
+  });
+
+  it("stops the native utterance by ID and ignores its delayed segments after the shortcut", async () => {
+    const current = playbackEvent("voice.playback_segment_started", "speaking-id", "Ответ вслух.");
+    const view = renderChat([current]);
+    await screen.findByText("Ответ вслух.");
+    fireEvent.keyDown(window, { code: "KeyX", key: "X", ctrlKey: true, shiftKey: true });
+    await waitFor(() => expect(mockApi.interruptVoiceSession).toHaveBeenCalledWith("sess-1", "speaking-id"));
+    expect(screen.queryByText("Ответ вслух.")).toBeNull();
+    view.rerender(chatView([current, playbackEvent("voice.playback_segment_started", "speaking-id", "Лишний текст.")]));
+    expect(screen.queryByText("Лишний текст.")).toBeNull();
+    expect(mockApi.interruptVoiceSession).toHaveBeenCalledTimes(1);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockApi.getNativeVoiceState.mockResolvedValue({
