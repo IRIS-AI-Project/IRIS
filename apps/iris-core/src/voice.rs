@@ -879,6 +879,8 @@ pub struct VoiceInput {
     onset: usize,
     silence: usize,
     checked: bool,
+    live: bool,
+    provisional: Vec<FeedEvent>,
     energy: bool,
     first: bool,
     next_prefix: usize,
@@ -931,6 +933,8 @@ impl Models {
             onset: 0,
             silence: 0,
             checked: false,
+            live: false,
+            provisional: Vec::new(),
             energy: std::env::var("VOICE_VAD_PROVIDER").as_deref() == Ok("energy"),
             first: true,
             next_prefix: 28 * 32000,
@@ -967,6 +971,8 @@ impl Models {
             onset: 0,
             silence: 0,
             checked: false,
+            live: false,
+            provisional: Vec::new(),
             energy: std::env::var("VOICE_VAD_PROVIDER").as_deref() == Ok("energy"),
             first: true,
             next_prefix: 28 * 32000,
@@ -994,6 +1000,7 @@ impl VoiceInput {
             "patient" => 1150,
             _ => 750,
         };
+        self.live = true;
         self.gate.end = end_ms * 16;
     }
 
@@ -1006,6 +1013,7 @@ impl VoiceInput {
             self.speech = false;
             self.onset = 0;
             self.silence = 0;
+            self.provisional.clear();
             self.checked = false;
             return Ok(events);
         }
@@ -1036,6 +1044,7 @@ impl VoiceInput {
         self.speech = false;
         self.onset = 0;
         self.silence = 0;
+        self.provisional.clear();
         self.checked = false;
         self.next_prefix = 28 * 32000;
         Ok(events)
@@ -1062,11 +1071,18 @@ impl VoiceInput {
         self.speech = false;
         self.onset = 0;
         self.silence = 0;
+        self.provisional.clear();
         self.checked = false;
         self.next_prefix = 28 * 32000;
     }
 
     pub async fn feed_detailed(&mut self, data: &[u8]) -> Result<Vec<FeedEvent>> {
+        let mut events = self.process_frames(data).await?;
+        self.confirm_live_turn(&mut events, false);
+        Ok(events)
+    }
+
+    async fn process_frames(&mut self, data: &[u8]) -> Result<Vec<FeedEvent>> {
         self.valid()?;
         ensure!(data.len() % 2 == 0 && data.len() <= 45 * 32000);
         self.pending.extend(data);
@@ -1148,6 +1164,7 @@ impl VoiceInput {
                 self.silence += 512;
             } else {
                 self.silence = 0;
+                self.provisional.clear();
                 self.checked = false;
             }
             let size = self.audio.len();
@@ -1161,18 +1178,21 @@ impl VoiceInput {
                 }));
             }
             let tail = size.saturating_sub(self.silence.saturating_sub(self.gate.post) * 2);
-            let mut finish = size >= 45 * 32000 || self.silence >= 40000;
+            // STT already chunks long audio. Let a live speaker finish the
+            // sentence instead of submitting every 45 seconds to chat.
+            let at_limit = size >= (if self.live { 180 } else { 45 }) * 32000;
+            if !self.provisional.is_empty() && !at_limit {
+                continue;
+            }
+            let mut finish = at_limit || self.silence >= 40000;
             let mut forced_turn = finish;
             let mut turn_provider: &'static str = if finish { "forced-timeout" } else { "smart-turn" };
-            if !finish
-                && !self.checked
-                && self.silence
-                    >= if self.energy {
-                        self.gate.fallback
-                    } else {
-                        self.gate.end
-                    }
-            {
+            let mut candidate = if self.energy { self.gate.fallback } else { self.gate.end };
+            if self.live && size >= 12 * 32000 {
+                // Avoid re-running STT on an entire monologue at every breath.
+                candidate = candidate.max(self.gate.end + 500 * 16);
+            }
+            if !finish && !self.checked && self.silence >= candidate {
                 self.checked = true;
                 results.push(FeedEvent::TurnCandidate);
                 finish = match self
@@ -1198,6 +1218,7 @@ impl VoiceInput {
                 }
                 self.valid()?;
                 if tail >= 320 {
+                    let boundary = results.len();
                     results.push(FeedEvent::TurnCompleted {
                         forced: forced_turn,
                         provider: turn_provider,
@@ -1212,17 +1233,41 @@ impl VoiceInput {
                     let stt_ms = stt_started.elapsed().as_millis() as u64;
                     let audio_ms = (tail / 32) as u64;
                     results.push(FeedEvent::recognized(&m, stt_ms, audio_ms));
+                    if self.live && !at_limit {
+                        // Retain PCM until VAD examines frames captured during
+                        // Turn/STT. Resumed speech discards these events.
+                        self.provisional = results.split_off(boundary);
+                        continue;
+                    }
                 }
                 self.audio.clear();
                 self.speech = false;
                 self.onset = 0;
                 self.silence = 0;
+                self.provisional.clear();
                 self.checked = false;
                 self.next_prefix = 28 * 32000;
             }
         }
         Ok(results)
     }
+    fn confirm_live_turn(&mut self, events: &mut Vec<FeedEvent>, queued: bool) {
+        if self.provisional.is_empty() || queued {
+            return;
+        }
+        let grace_ms = if self.audio.len() >= 12 * 32000 { 900 } else { 550 };
+        if self.silence < self.gate.end + grace_ms * 16 {
+            return;
+        }
+        events.append(&mut self.provisional);
+        self.audio.clear();
+        self.speech = false;
+        self.onset = 0;
+        self.silence = 0;
+        self.checked = false;
+        self.next_prefix = 28 * 32000;
+    }
+
     pub async fn submit(
         &mut self,
         core: &Arc<Core>,
@@ -1510,7 +1555,7 @@ impl Core {
             d.last_error = None;
         });
         #[cfg(windows)]
-        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<(u64, Vec<i16>)>(32);
+        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<(u64, Vec<i16>)>(128);
         #[cfg(windows)]
         {
             let handle = match audio::start_wasapi(self.voice.shared.clone(), mic_tx) {
@@ -1678,12 +1723,13 @@ impl Core {
                         pcm_bytes.extend_from_slice(&s.to_le_bytes());
                     }
                     let was_speaking = input.speaking();
-                    let outcome = input.feed_detailed(&pcm_bytes).await;
+                    let outcome = input.process_frames(&pcm_bytes).await;
                     if core.voice.shared.capture_session() != Some(capture_session) {
                         continue;
                     }
                     match outcome {
-                        Ok(events) => {
+                        Ok(mut events) => {
+                            input.confirm_live_turn(&mut events, !mic_rx.is_empty());
                             let ended = !input.speaking() && (was_speaking || !events.is_empty());
                             for ev in events {
                                 if matches!(ev, FeedEvent::SpeechStarted)
@@ -2096,5 +2142,75 @@ async fn offline_pipeline() -> Result<()> {
         .await?;
     assert!(partial > 0 && !tail.is_empty());
     models.close().await;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn live_continuation_revokes_provisional_stt_even_after_45_seconds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let models = Models::new(dir.path());
+    let mut input = models.input()?;
+    input.feed_with_pause_tolerance("normal");
+    input.energy = true;
+    input.speech = true;
+    input.audio.resize(45 * 32000, 0);
+    input.next_prefix = usize::MAX;
+    input.checked = true;
+    input.silence = 1800 * 16;
+    input.provisional.push(FeedEvent::recognized(&json!({"text":"first"}), 10, 45000));
+    let mut events = vec![];
+    input.confirm_live_turn(&mut events, true);
+    assert!(events.is_empty());
+    let frame = [8192i16.to_le_bytes(); 512].concat();
+    events.extend(input.process_frames(&frame).await?);
+    input.confirm_live_turn(&mut events, false);
+    assert!(events.is_empty() && input.provisional.is_empty());
+    assert!(input.speaking() && input.audio.len() > 45 * 32000);
+    assert!(!input.checked);
+    input.provisional.push(FeedEvent::recognized(&json!({"text":"first second"}), 10, 47000));
+    input.silence = 1200 * 16;
+    input.confirm_live_turn(&mut events, false);
+    assert!(events.is_empty());
+    input.silence = 1700 * 16;
+    input.confirm_live_turn(&mut events, false);
+    input.confirm_live_turn(&mut events, false);
+    assert!(matches!(&events[..], [FeedEvent::Transcript { raw, .. }] if raw == "first second"));
+    assert!(!input.speaking() && input.audio.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local model pack and ORT"]
+async fn live_monologue_with_pauses_produces_one_transcript() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let models = Models::new(dir.path());
+    let mut input = models.input()?;
+    input.feed_with_pause_tolerance("normal");
+    models.warm(Kind::Turn).await?;
+    let wav = std::fs::read("../../tests/fixtures/live_audio/complete_question_ru.wav")?;
+    let start = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+    let pcm = &wav[start..];
+    let voiced = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 350;
+    let first = pcm.chunks_exact(2).position(voiced).unwrap() * 2;
+    let last = pcm.chunks_exact(2).rposition(voiced).unwrap() * 2 + 2;
+    let mut audio = vec![0; 8000];
+    while audio.len() < 48 * 32000 {
+        audio.extend_from_slice(&pcm[first..last]);
+        audio.resize(audio.len() + 900 * 32, 0);
+    }
+    audio.resize(audio.len() + 3 * 32000, 0);
+    let mut durations = Vec::new();
+    for frame in audio.chunks(4096) {
+        let events = input.feed_detailed(frame).await?;
+        for event in events {
+            if let FeedEvent::Transcript { audio_ms, .. } = event {
+                durations.push(audio_ms);
+            }
+        }
+    }
+    assert!(!input.energy_fallback());
+    assert_eq!(durations.len(), 1, "{durations:?}");
+    assert!(durations[0] > 45000);
     Ok(())
 }
