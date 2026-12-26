@@ -41,6 +41,93 @@ fn sensitive(s: &str) -> bool {
     .iter()
     .any(|w| l.contains(w))
 }
+fn search_declined(lower: &str) -> bool {
+    [
+        "не ищи",
+        "не ищите",
+        "не надо гуглить",
+        "не нужно искать",
+        "не надо искать",
+        "не гугли",
+        "без интернета",
+        "не проверяй",
+        "без поиска",
+        "не открывай",
+        "don't search",
+        "do not search",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+}
+
+pub(crate) fn search_safe(phrase: &str) -> bool {
+    !sensitive(phrase)
+        && !search_declined(phrase)
+        && ![
+            "в памяти",
+            "в истории",
+            "в чате",
+            "в переписке",
+            "в заметках",
+            "на компьютере",
+            "на диске",
+            "мои файлы",
+            "мои заметки",
+            "мой файл",
+            "мою заметку",
+            "в моих",
+        ]
+        .iter()
+        .any(|p| phrase.contains(p))
+}
+
+pub(crate) fn news_word(word: &str) -> bool {
+    matches!(
+        word,
+        "новости" | "новостей" | "новостях" | "новостям" | "новостями" | "news"
+    )
+}
+
+// Match the request at the start, leaving topic and time qualifiers unrestricted.
+fn spoken_headlines(words: &[&str]) -> bool {
+    let mut rest = words;
+    if matches!(
+        rest.first(),
+        Some(&("что" | "че" | "чё" | "какие" | "каких" | "расскажи" | "покажи" | "дай"))
+    ) {
+        rest = &rest[1..];
+    } else if !matches!(rest.first(), Some(&("последние" | "свежие" | "главные")))
+    {
+        return false;
+    }
+    while matches!(
+        rest.first(),
+        Some(
+            &("там"
+                | "уже"
+                | "сейчас"
+                | "сегодня"
+                | "нового"
+                | "слышно"
+                | "из"
+                | "в"
+                | "по"
+                | "за"
+                | "последние"
+                | "последних"
+                | "последним"
+                | "свежие"
+                | "свежих"
+                | "свежим"
+                | "главные"
+                | "главных")
+        )
+    ) {
+        rest = &rest[1..];
+    }
+    rest.len() < words.len() && rest.first().is_some_and(|word| news_word(word))
+}
+
 fn condition(code: i64) -> &'static str {
     match code {
         0 => "ясно",
@@ -88,22 +175,11 @@ impl Environment {
     }
     pub fn intent(text: &str, settings: &Value) -> Option<Intent> {
         let q = clean(text, 300);
-        let lower = q.to_lowercase();
+        let lower = text.to_lowercase();
         let lower = lower
             .trim_start_matches("ирис, ")
             .trim_start_matches("iris, ");
-        if [
-            "не ищи",
-            "не проверяй",
-            "без поиска",
-            "не открывай",
-            "не надо искать",
-            "don't search",
-            "do not search",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
-        {
+        if search_declined(lower) {
             return None;
         }
         if settings["weather_enabled"] == true
@@ -120,28 +196,101 @@ impl Environment {
                 .map(str::to_owned);
             return Some(Intent::Weather { city });
         }
-        let news = [
-            "новости",
-            "какие новости",
-            "расскажи новости",
-            "latest news",
-            "news about",
-        ]
-        .iter()
-        .any(|s| lower.starts_with(s))
-            || (lower.starts_with("поищи") && lower.contains("новост"));
-        let search = [
+        if settings["web_search_enabled"] != true
+            || settings["memory_incognito"] == true
+            || sensitive(text)
+        {
+            return None;
+        }
+        // Only skip conversational lead-ins. A quoted command or a report of
+        // someone else's request must not start an external search.
+        let request = lower.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        let mut tail = request;
+        while let Some((word, rest)) = tail.split_once(|c: char| c.is_whitespace() || c == ',') {
+            if !matches!(
+                word,
+                "ирис"
+                    | "сирис"
+                    | "iris"
+                    | "а"
+                    | "ну"
+                    | "ты"
+                    | "это"
+                    | "давай"
+                    | "можешь"
+                    | "можно"
+                    | "мне"
+                    | "пожалуйста"
+                    | "нормально"
+                    | "ещё"
+                    | "еще"
+                    | "раз"
+                    | "всё-таки"
+                    | "блин"
+                    | "блять"
+                    | "блядь"
+            ) {
+                break;
+            }
+            tail = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        }
+        if tail.starts_with(['«', '"', '“']) {
+            return None;
+        }
+        let words = tail
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        let phrase = words.join(" ");
+        let starts = |prefix: &str| {
+            phrase == prefix
+                || phrase
+                    .strip_prefix(prefix)
+                    .is_some_and(|s| s.starts_with(' '))
+        };
+        let headlines = spoken_headlines(&words)
+            || [
+                "новости",
+                "что сейчас происходит в мире",
+                "что происходит в мире",
+                "latest news",
+                "news about",
+            ]
+            .iter()
+            .any(|p| starts(p));
+        let news = headlines || lower.contains("новост") || lower.contains("news");
+        let explicit = [
             "поищи",
+            "погугли",
+            "загугли",
             "найди в интернете",
+            "найди в сети",
+            "проверь в интернете",
             "проверь в сети",
             "search the web",
         ]
         .iter()
-        .any(|s| lower.starts_with(s));
-        if settings["web_search_enabled"] == true
+        .any(|p| starts(p));
+        let explicit = explicit
+            || ((starts("поискать") || starts("найти в интернете")) && request.contains("можешь"));
+        let public_object = starts("найди")
+            && words.iter().skip(1).take(3).any(|word| {
+                matches!(
+                    *word,
+                    "мем"
+                        | "мемы"
+                        | "статью"
+                        | "источники"
+                        | "сайт"
+                        | "новости"
+                        | "информацию"
+                        | "ссылку"
+                        | "видео"
+                )
+            });
+        if search_safe(&phrase)
             && (!news || settings["news_enabled"] == true)
-            && (news || search)
-            && !sensitive(&q)
+            && (headlines || explicit || public_object || tail.starts_with("https://"))
         {
             return Some(Intent::Search { query: q, news });
         }
@@ -302,7 +451,12 @@ impl Environment {
         })
     }
 
-    pub async fn search_check(&self, provider: &str, settings: &Value, tavily_key: Option<&str>) -> Value {
+    pub async fn search_check(
+        &self,
+        provider: &str,
+        settings: &Value,
+        tavily_key: Option<&str>,
+    ) -> Value {
         match provider {
             "deepseek" => json!({
                 "provider": "deepseek",
@@ -330,7 +484,13 @@ impl Environment {
             "web_search_enabled": settings["web_search_enabled"],
             "web_search_provider": settings["web_search_provider"],
         });
-        let base_location = if settings["location_mode"] == "manual" && !settings["location_city"].as_str().unwrap_or("").trim().is_empty() {
+        let base_location = if settings["location_mode"] == "manual"
+            && !settings["location_city"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
             json!({
                 "city": settings["location_city"],
                 "country": "",
@@ -653,6 +813,85 @@ mod tests {
             Environment::intent("Поищи новости науки", &s),
             Some(Intent::Search { .. })
         ));
+    }
+    #[test]
+    fn spoken_news_routes_without_a_planner() {
+        let mut s = json!({"web_search_enabled":true,"news_enabled":true});
+        for q in [
+            "че там по новостям последним",
+            "Ирис, чё там в новостях?",
+            "Какие сейчас свежие новости науки?",
+            "Последние новости за сегодня",
+            "Что слышно из последних новостей?",
+        ] {
+            assert!(
+                matches!(
+                    Environment::intent(q, &s),
+                    Some(Intent::Search { news: true, .. })
+                ),
+                "{q}"
+            );
+        }
+        for q in [
+            "В новостях сказали, что завтра дождь",
+            "Я видел это в новостях",
+            "Она спросила что там по новостям",
+            "Не ищи последние новости",
+            "Что там по новостям в моих заметках",
+        ] {
+            assert_eq!(Environment::intent(q, &s), None, "{q}");
+        }
+        for (key, value) in [
+            ("news_enabled", false),
+            ("web_search_enabled", false),
+            ("memory_incognito", true),
+        ] {
+            let old = s[key].take();
+            s[key] = json!(value);
+            assert_eq!(Environment::intent("чё там по новостям", &s), None);
+            s[key] = old;
+        }
+    }
+
+    #[test]
+    fn conversational_search_respects_context_and_opt_out() {
+        let mut s = json!({"web_search_enabled":true,"news_enabled":true});
+        for query in [
+            "найди мем про патрик капусточка",
+            "это блять поищи мем пожалуйста поподробней",
+            "Ирис блять нормально поищи",
+            "Ирис, можешь поискать статью?",
+            "Сирис что сейчас происходит в мире",
+            "поищи в интернете Rust",
+            "https://example.org",
+        ] {
+            assert!(
+                matches!(Environment::intent(query, &s), Some(Intent::Search { .. })),
+                "{query}"
+            );
+        }
+        for query in [
+            "не ищи",
+            "Ирис, не надо искать",
+            "поищи в моих заметках",
+            "найди мой файл",
+            "она сказала поищи мем",
+            "«поищи мем»",
+            "найди мем без поиска",
+            "поищи токен",
+            "поищи в истории чата",
+            "поискать бы что-нибудь",
+            "Ирис, найди ошибку в тексте",
+        ] {
+            assert!(Environment::intent(query, &s).is_none(), "{query}");
+        }
+        s["news_enabled"] = json!(false);
+        assert!(Environment::intent("Сирис что сейчас происходит в мире", &s).is_none());
+        s["memory_incognito"] = json!(true);
+        assert!(Environment::intent("найди мем про кота", &s).is_none());
+        s["memory_incognito"] = json!(false);
+        s["web_search_enabled"] = json!(false);
+        assert!(Environment::intent("поищи кота", &s).is_none());
     }
     #[test]
     fn urls_and_weather_codes() {

@@ -3,11 +3,15 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+#[path = "search_plan.rs"]
+mod search_plan;
+
 pub struct Skills<'a> {
     pub core: &'a Core,
     pub turn: &'a Turn,
     pub cancel: &'a CancellationToken,
     pub web: bool,
+    query: Option<String>,
     pub reminder: Option<(String, DateTime<Utc>)>,
 }
 
@@ -46,7 +50,9 @@ fn requested(text: &str) -> Option<(String, DateTime<Utc>)> {
             .ok()
             .filter(|n| (1..=100000).contains(n))?;
         let duration = match parts.next()?.trim_end_matches(',') {
-            "минуту" | "минуты" | "минут" | "мин" | "minutes" | "minute" => Duration::minutes(n),
+            "минуту" | "минуты" | "минут" | "мин" | "minutes" | "minute" => {
+                Duration::minutes(n)
+            }
             "час" | "часа" | "часов" | "hours" | "hour" => Duration::hours(n),
             "день" | "дня" | "дней" | "day" | "days" => Duration::days(n),
             _ => return None,
@@ -125,65 +131,41 @@ impl<'a> Skills<'a> {
         } else {
             None
         };
-        let news = text.contains("новост") || text.contains("news");
-        let request = text.trim_start().trim_start_matches("ирис, ");
         let web = !document
             && reminder.is_none()
-            && s["web_search_enabled"] == true
             && s["web_search_provider"] == "deepseek"
             && s["web_search_free_only"] == false
             && s["memory_incognito"] == false
-            && (!news || s["news_enabled"] == true)
-            && ![
-                "не ищи",
-                "не надо искать",
-                "без поиска",
-                "не открывай",
-                "не проверяй",
-                "без интернета",
-                "don't search",
-            ]
-            .iter()
-            .any(|w| request.contains(w))
-            && ([
-                "новости",
-                "какие новости",
-                "что нового в новостях",
-                "расскажи новости",
-                "latest news",
-                "news about",
-            ]
-            .iter()
-            .any(|w| request.starts_with(w))
-                || [
-                    "поищи",
-                    "найди в интернете",
-                    "проверь в сети",
-                    "search the web",
-                    "https://",
-                ]
-                .iter()
-                .any(|w| request.starts_with(w)))
-            && ![
-                "пароль",
-                "секрет",
-                "токен",
-                "password",
-                "secret",
-                "api key",
-                "sk-",
-                "@",
-            ]
-            .iter()
-            .any(|w| text.contains(w));
+            && matches!(
+                crate::environment::Environment::intent(&turn.user.content, s),
+                Some(crate::environment::Intent::Search { .. })
+            );
         Self {
             core,
             turn,
             cancel,
             web,
+            query: None,
             reminder,
         }
     }
+    pub async fn resolve_search(
+        &mut self,
+        provider: &crate::provider::Provider,
+        settings: &Value,
+        messages: &[Value],
+    ) {
+        if self.reminder.is_some() {
+            return;
+        }
+        if let Some(query) =
+            search_plan::resolve(self, provider, settings, messages, self.web, self.cancel).await
+        {
+            self.web = true;
+            self.query = Some(query);
+        }
+    }
+
     pub fn register(&self, body: &mut Value, live: bool) {
         if self.web {
             let msgs = body["messages"].as_array_mut().unwrap();
@@ -194,6 +176,13 @@ impl<'a> Skills<'a> {
             }
             while msgs.get(1).is_some_and(|v| v["role"] == "assistant") {
                 msgs.remove(1);
+            }
+            if let Some(query) = &self.query {
+                if let Some(last) = msgs.last_mut() {
+                    last["content"] = json!(format!(
+                        "Выполни веб-поиск и проверь по источникам: {query}"
+                    ));
+                }
             }
             msgs.insert(
                 1,
@@ -251,16 +240,29 @@ impl<'a> Skills<'a> {
 
 pub fn sources(message: &Value) -> Value {
     let mut sources = Vec::new();
-    for a in message["annotations"]
+    let citations = message["annotations"]
         .as_array()
         .into_iter()
         .flatten()
-        .take(16)
-    {
-        if a["type"] != "url_citation" {
-            continue;
+        .filter(|a| a["type"] == "url_citation")
+        .map(|a| &a["url_citation"]);
+    let calls = message["server_tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|step| step["calls"].as_array().into_iter().flatten());
+    let completed = calls.clone().any(|call| call["status"] == "completed");
+    let results = calls.flat_map(|call| {
+        call["sources"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(call.get("page"))
+    });
+    for citation in citations.chain(results) {
+        if sources.len() == 16 {
+            break;
         }
-        let citation = &a["url_citation"];
         let Some(url) = citation["url"]
             .as_str()
             .and_then(|s| reqwest::Url::parse(s).ok())
@@ -271,6 +273,7 @@ pub fn sources(message: &Value) -> Value {
             || !url.username().is_empty()
             || url.password().is_some()
             || url.host().is_none()
+            || sources.iter().any(|s: &Value| s["url"] == url.as_str())
         {
             continue;
         }
@@ -282,11 +285,26 @@ pub fn sources(message: &Value) -> Value {
             .collect::<String>();
         sources.push(json!({"id":format!("S{}",sources.len()+1),"url":url.as_str(),"title":title,"provider":"deepseek_native","page_status":"snippet","published_at":"","evidence":""}));
     }
-    json!({"provider":"deepseek_native","mode":"web","reason":"builtin","searched_at":crate::now(),"cached":false,"status":if sources.is_empty(){"empty"}else{"ok"},"sources":sources})
+    json!({"provider":"deepseek_native","mode":"web","reason":"builtin","searched_at":crate::now(),"cached":false,"status":if !sources.is_empty(){"ok"}else if completed{"empty"}else{"error"},"sources":sources})
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_results_keep_unique_safe_links() {
+        let data = sources(&json!({
+            "annotations":[{"type":"url_citation","url_citation":{"url":"https://example.org/a"}}],
+            "server_tool_calls":[{"calls":[{"status":"completed","sources":[{"url":"https://example.org/a"},{"url":"file:///bad"}],"page":{"url":"https://example.org/b"}}]}]
+        }));
+        assert_eq!(data["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(data["sources"][1]["url"], "https://example.org/b");
+        assert_eq!(sources(&json!({}))["status"], "error");
+        assert_eq!(
+            sources(&json!({"server_tool_calls":[{"calls":[{"status":"completed"}]}]}))["status"],
+            "empty"
+        );
+    }
+
     #[test]
     fn explicit_only() {
         assert!(requested("не напомни через 5 минут тест").is_none());

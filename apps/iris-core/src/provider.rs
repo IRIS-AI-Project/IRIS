@@ -9,6 +9,8 @@ use crate::{config::ProviderLimits, core::ErrorKind};
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EVENT_BYTES: usize = 256 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
+const WEB_SEARCH_FAILURE_REPLY: &str =
+    "Поиск не удалось подтвердить, поэтому я не буду угадывать. Попробуй попросить ещё раз.";
 
 // Exact snapshots of character_json_prompt and character_live_prompt. Checked against Python.
 const LIVE_PROTOCOL: &str = include_str!("live.txt");
@@ -54,6 +56,27 @@ fn invalid_response() -> ProviderError {
     ProviderError {
         kind: ErrorKind::Provider,
         message: "Некорректный ответ модели",
+    }
+}
+
+fn append_stream_metadata(message: &mut Value, delta: &Value) {
+    for field in ["annotations", "server_tool_calls"] {
+        if let Some(items) = delta[field].as_array() {
+            if message[field].is_null() {
+                message[field] = json!([]);
+            }
+            if let Some(target) = message[field].as_array_mut() {
+                target.extend(items.iter().cloned());
+            }
+        }
+    }
+}
+
+fn verified_web_reply(generated: &str, search: &Value) -> String {
+    if matches!(search["status"].as_str(), Some("ok" | "empty")) && !generated.trim().is_empty() {
+        generated.trim().to_owned()
+    } else {
+        WEB_SEARCH_FAILURE_REPLY.to_owned()
     }
 }
 
@@ -251,6 +274,8 @@ impl Provider {
                 let mut parser = SseParser::default();
                 let mut directives = DirectiveFilter::default();
                 let mut text = String::new();
+                let mut pending_web_text = String::new();
+                let mut streamed_message = json!({});
                 let mut usage = None;
                 let mut finished = false;
                 let mut total_bytes = 0;
@@ -266,19 +291,38 @@ impl Provider {
                                 return Err(invalid_response());
                             }
                             let tail = directives.finish();
-                            append_visible(
-                                &mut text,
-                                &tail,
-                                &directives.companion(),
-                                &mut on_delta,
-                            )?;
+                            if skills.web {
+                                if pending_web_text.len() + tail.len() > MAX_REPLY_BYTES {
+                                    return Err(invalid_response());
+                                }
+                                pending_web_text.push_str(&tail);
+                            } else {
+                                append_visible(
+                                    &mut text,
+                                    &tail,
+                                    &directives.companion(),
+                                    &mut on_delta,
+                                )?;
+                            }
+                            let mut companion = directives.companion();
+                            if skills.web {
+                                let search = crate::skills::sources(&streamed_message);
+                                text = verified_web_reply(&pending_web_text, &search);
+                                companion["web_search"] = search;
+                                append_visible(
+                                    &mut String::new(),
+                                    &text,
+                                    &companion,
+                                    &mut on_delta,
+                                )?;
+                            }
                             if text.trim().is_empty() {
                                 return Err(invalid_response());
                             }
                             return Ok(Reply {
                                 text,
                                 candidates: Value::Null,
-                                companion: directives.companion(),
+                                companion,
                                 opinion: directives.opinion.take(),
                                 coding_delegation: directives.coding_delegation.take(),
                                 continuity: None,
@@ -297,6 +341,9 @@ impl Provider {
                         if let Some(choice) =
                             value["choices"].as_array().and_then(|items| items.first())
                         {
+                            if skills.web {
+                                append_stream_metadata(&mut streamed_message, &choice["delta"]);
+                            }
                             if choice["delta"]
                                 .get("tool_calls")
                                 .is_some_and(|value| !value.is_null())
@@ -308,12 +355,19 @@ impl Provider {
                             }
                             if let Some(content) = choice["delta"]["content"].as_str() {
                                 let visible = directives.feed(content);
-                                append_visible(
-                                    &mut text,
-                                    &visible,
-                                    &directives.companion(),
-                                    &mut on_delta,
-                                )?;
+                                if skills.web {
+                                    if pending_web_text.len() + visible.len() > MAX_REPLY_BYTES {
+                                        return Err(invalid_response());
+                                    }
+                                    pending_web_text.push_str(&visible);
+                                } else {
+                                    append_visible(
+                                        &mut text,
+                                        &visible,
+                                        &directives.companion(),
+                                        &mut on_delta,
+                                    )?;
+                                }
                             }
                             if let Some(reason) = choice["finish_reason"].as_str() {
                                 if reason != "stop" {
@@ -385,10 +439,18 @@ impl Provider {
                     }
                     None => return Err(invalid_response()),
                 };
-                let reply = turn["reply"]
-                    .as_str()
-                    .filter(|text| !text.trim().is_empty())
-                    .ok_or_else(invalid_response)?;
+                let generated_reply = turn["reply"].as_str().unwrap_or_default();
+                if !skills.web && generated_reply.trim().is_empty() {
+                    return Err(invalid_response());
+                }
+                let web_search = skills
+                    .web
+                    .then(|| crate::skills::sources(&choice["message"]));
+                let reply = if let Some(search) = web_search.as_ref() {
+                    verified_web_reply(generated_reply, search)
+                } else {
+                    generated_reply.trim().to_owned()
+                };
                 if reply.len() > MAX_REPLY_BYTES {
                     return Err(invalid_response());
                 }
@@ -406,8 +468,8 @@ impl Provider {
                 if turn["diary_note"].is_object() {
                     companion["diary_note"] = turn["diary_note"].clone();
                 }
-                if skills.web {
-                    companion["web_search"] = crate::skills::sources(&choice["message"]);
+                if let Some(search) = web_search {
+                    companion["web_search"] = search;
                 }
                 let opinion = turn.get("opinion").filter(|v| v.is_object()).cloned();
                 let coding_delegation = turn["coding_delegation"]["confidence"].as_f64();
@@ -422,7 +484,7 @@ impl Provider {
                     } else {
                         Value::Null
                     },
-                    text: reply.trim().to_owned(),
+                    text: reply,
                     companion,
                     opinion,
                     coding_delegation,
@@ -633,7 +695,8 @@ impl DirectiveFilter {
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectiveFilter, SseParser};
+    use super::{DirectiveFilter, SseParser, append_stream_metadata};
+    use serde_json::json;
 
     #[test]
     fn parses_split_sse_lines_and_utf8() {
@@ -665,6 +728,62 @@ mod tests {
         assert_eq!(filter.companion()["emotion"], "happy");
         assert_eq!(filter.companion()["gesture"], "nod");
         assert_eq!(filter.companion()["intensity"], 0.7);
+    }
+
+    #[test]
+    fn accumulates_live_search_metadata_across_deltas() {
+        let mut message = json!({});
+        append_stream_metadata(
+            &mut message,
+            &json!({
+                "annotations": [{"type": "url_citation", "url_citation": {"url": "https://example.com/a"}}],
+                "server_tool_calls": [{"index": 0, "id": "call_1"}]
+            }),
+        );
+        append_stream_metadata(
+            &mut message,
+            &json!({"server_tool_calls": [{"index": 0, "web_search": {"query": "example"}}]}),
+        );
+
+        append_stream_metadata(
+            &mut message,
+            &json!({"annotations": [{"type": "url_citation", "url_citation": {"url": "https://example.com/b"}}]}),
+        );
+
+        assert_eq!(
+            crate::skills::sources(&message)["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(message["server_tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            message["server_tool_calls"][1]["web_search"]["query"],
+            "example"
+        );
+    }
+
+    #[test]
+    fn web_reply_is_held_until_search_metadata_confirms_completion() {
+        let failed = crate::skills::sources(&json!({}));
+        let empty = crate::skills::sources(&json!({
+            "server_tool_calls": [{"calls": [{"status": "completed"}]}]
+        }));
+        let ok = crate::skills::sources(&json!({
+            "annotations": [{"type": "url_citation", "url_citation": {"url": "https://example.com"}}]
+        }));
+
+        assert_eq!(
+            super::verified_web_reply("Нашла!", &failed),
+            super::WEB_SEARCH_FAILURE_REPLY
+        );
+        assert_eq!(super::verified_web_reply("Пусто.", &empty), "Пусто.");
+        assert_eq!(super::verified_web_reply(" Нашла! ", &ok), "Нашла!");
+        assert_eq!(
+            super::verified_web_reply("", &ok),
+            super::WEB_SEARCH_FAILURE_REPLY
+        );
     }
 
     #[test]

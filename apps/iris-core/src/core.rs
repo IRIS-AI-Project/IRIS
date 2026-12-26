@@ -1260,11 +1260,15 @@ impl Core {
                     &settings,
                     document_meta.is_some(),
                 );
+                if document_meta.is_none() && editor_intent.is_none() {
+                    skills.resolve_search(&self.provider, &settings, &messages).await;
+                }
                 // Inject character state, pacing, style, memes, opinions and ambient time as system blocks
                 // ONLY for non-web turns so skills.web stays strictly isolated from private state/memory.
                 if !skills.web {
                     let (turn_mode, turn_kind) = crate::dialogue::infer_pacing(&turn.user.content);
                     let mut sys_notes = Vec::new();
+                    sys_notes.push("В этой реплике веб-инструмент не вызван. Это ничего не говорит о состоянии сети или доступности поиска в сессии. Не заявляй об отсутствии интернета или поиска, даже если так отвечала раньше. Если для ответа нужны свежие данные, скажи, что их пока не проверила, и при необходимости уточни предмет. Не изображай поиск, не утверждай, что проверила источники или ничего не нашла. Учитывай уже данные подсказки и возможные ошибки распознавания речи. Не проси повторять сказанное. Если есть внешние данные, опирайся на них.".to_owned());
                     sys_notes.push(guide.prompt_block(live));
                     sys_notes.push(crate::dialogue::pacing_prompt(turn_mode, turn_kind, live));
                     sys_notes.push(crate::dialogue::dialogue_style_prompt(&ep_style, turn_mode, &turn.user.content, guide.humor_policy));
@@ -1328,7 +1332,7 @@ impl Core {
                         last["content"] = json!([{"type":"file","file_id":file},{"type":"text","text":turn.user.content}]);
                     }
                 }
-                if document_meta.is_none() && settings["memory_incognito"] == false {
+                if !skills.web && document_meta.is_none() && settings["memory_incognito"] == false {
                     let extra = tokio::select! {_=cancel.cancelled()=>None,result=self.environment.enrich(&settings,&turn.user.content,self.tavily.as_deref())=>result};
                     if let Some(extra) = extra {
                         skills.web = false;
