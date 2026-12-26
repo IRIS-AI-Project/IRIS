@@ -135,6 +135,12 @@ pub fn run() -> io::Result<()> {
                 || matches!(action, quick::COPY | quick::REPLACE | quick::CLIPBOARD)
             {
                 app.run_quick(action);
+            } else if matches!(action, palette::MUTE | palette::SOUND) {
+                // Keep both controls visible while the core confirms the change.
+                if let Err(e) = app.command(action) {
+                    app.dismiss_tools();
+                    win::report(hwnd, e.to_string());
+                }
             } else if action != 0 {
                 app.palette.close(true);
                 app.dismiss_tools();
@@ -243,6 +249,7 @@ impl App {
         let start = Instant::now();
         if self.palette.visible {
             self.speech_bubble.hide();
+            self.palette.update_voice(self.ipc.poll_state().map(Into::into));
             if self.palette.frame(&mut self.bloom, self.motion) {
                 return self.frames.schedule(start, 12);
             }
@@ -285,10 +292,12 @@ impl App {
             self.dismiss_tools();
             return Ok(());
         }
-        self.palette.open()?;
         self.target = unsafe { GetForegroundWindow() };
-        self.feedback = None;
         self.quick = Quick::default();
+        self.quick.prime(self.target);
+        self.palette.configure(self.ipc.poll_state().map(Into::into));
+        self.palette.open()?;
+        self.feedback = None;
         self.bloom.menu_open();
         let dpi = self.palette.dpi;
         let [w, h] = crate::glass::SIZE.map(|v| panel::pixels(v, dpi));
@@ -361,10 +370,17 @@ impl App {
             self.dismiss_tools();
             return;
         }
+        if let Some(selected) = self.quick.context() {
+            self.palette.context(selected);
+        }
         if let Some(feedback) = self.quick.poll(Some(&self.ipc)) {
+            self.palette.context(self.quick.captured_selection());
             if self.quick.needs_input {
                 let (action, text) = self.quick.input();
-                match prompt::Prompt::show(self.palette.anchor, self.palette.dpi, action, text) {
+                let title = action.checked_sub(quick::CUSTOM)
+                    .and_then(|i| self.palette.menu.custom.get(i as usize))
+                    .map(|c| c.name.as_str());
+                match prompt::Prompt::show(self.palette.anchor, self.palette.dpi, action, text, title, self.quick.partial) {
                     Ok(input) => {
                         self.prompt = Some(input);
                         self.feedback = None;
@@ -401,6 +417,7 @@ impl App {
         if cmd == quick::RESET {
             self.dismiss_tools();
         } else if self.panel.open() || (self.palette.visible && !self.palette.closing) {
+            self.quick.prepare(cmd, &self.palette.menu);
             let feedback = self.quick.run(cmd, self.target, self.hwnd, Some(&self.ipc));
             self.show_feedback(feedback);
         }
@@ -525,11 +542,15 @@ impl App {
                     }
                 }
             }
-            palette::VOICE | palette::MUTE => {
-                let request = if command == palette::VOICE {
-                    iris_ipc::IpcRequest::ToggleVoice { active: None }
-                } else {
-                    iris_ipc::IpcRequest::ToggleMute { muted: None }
+            palette::VOICE | palette::MUTE | palette::SOUND => {
+                let Some(state) = self.palette.voice else {
+                    return Err(io::Error::other("Для управления голосом запустите Iris"));
+                };
+                let request = match command {
+                    palette::VOICE => iris_ipc::IpcRequest::ToggleVoice { active: Some(!state.active) },
+                    palette::MUTE if state.active => iris_ipc::IpcRequest::ToggleMute { muted: Some(!state.mic_off) },
+                    palette::SOUND if state.active => iris_ipc::IpcRequest::SetSoundMuted { muted: !state.sound_off },
+                    _ => return Ok(()),
                 };
                 if !self.ipc.control(request) {
                     return Err(io::Error::other("Для управления голосом запустите Iris"));
@@ -539,7 +560,7 @@ impl App {
             palette::BUD => self.bloom.curl_bud(5.),
             BLOOM_TEST_PANEL => {
                 if self.desktop_visible {
-                    crate::bloom::test_panel::show(self.hwnd)?;
+                    self.bloom.show_test_panel(self.hwnd)?;
                 } else {
                     win::report(self.hwnd, "Сначала включи «Bloom на рабочем столе».");
                 }

@@ -64,22 +64,43 @@ pub(super) fn child_icon(
                 ],
             );
         }
-        super::VOICE | REPLY => bubble(&mut path),
-        super::MUTE => {
-            line(
-                &mut path,
-                &[
-                    (-8., -3.),
-                    (-3., -3.),
-                    (3., -8.),
-                    (3., 8.),
-                    (-3., 3.),
-                    (-8., 3.),
-                    (-8., -3.),
-                ],
-            );
-            line(&mut path, &[(6., -3.), (10., 3.)]);
-            line(&mut path, &[(10., -3.), (6., 3.)]);
+        REPLY => bubble(&mut path),
+        super::VOICE => {
+            for (x, height) in [(-9., 2.), (-4.5, 6.), (0., 10.), (4.5, 5.), (9., 2.)] {
+                line(&mut path, &[(x, -height), (x, height)]);
+            }
+        }
+        super::SOUND | super::SOUND_OFF => {
+            path.move_to(-9., 4.);
+            path.line_to(-9., 0.);
+            path.cubic_to(-9., -12., 9., -12., 9., 0.);
+            path.line_to(9., 4.);
+            for sign in [-1., 1.] {
+                path.move_to(sign * 9., 2.);
+                path.quad_to(sign * 9., 0., sign * 7., 0.);
+                path.line_to(sign * 6., 0.);
+                path.quad_to(sign * 4.5, 0., sign * 4.5, 1.5);
+                path.line_to(sign * 4.5, 7.);
+                path.quad_to(sign * 4.5, 8.5, sign * 6., 8.5);
+                path.quad_to(sign * 9., 8.5, sign * 9., 6.);
+                path.close();
+            }
+            if cmd == super::SOUND_OFF {
+                line(&mut path, &[(-10., -10.), (10., 10.)]);
+            }
+        }
+        super::MUTE | super::MIC_ON => {
+            path.move_to(-3.5, -6.);
+            path.cubic_to(-3.5, -11., 3.5, -11., 3.5, -6.);
+            path.line_to(3.5, 0.);
+            path.cubic_to(3.5, 5., -3.5, 5., -3.5, 0.);
+            path.close();
+            path.move_to(-7., -1.);
+            path.cubic_to(-7., 9., 7., 9., 7., -1.);
+            line(&mut path, &[(0., 6.5), (0., 10.)]);
+            if cmd == super::MUTE {
+                line(&mut path, &[(-9., -9.), (9., 9.)]);
+            }
         }
         super::GREET | super::BUD => {
             circle(&mut path, 0., 1., 5.);

@@ -22,6 +22,7 @@ use tauri::{
     AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 mod shortcut_preferences;
+mod bloom_menu;
 use shortcut_preferences::{get_shortcut_preferences, set_shortcut_preferences, set_shortcut_recording, ShortcutPreferences};
 
 mod core_events;
@@ -1253,6 +1254,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            bloom_menu::get_bloom_menu,
+            bloom_menu::save_bloom_menu,
             programs::take_programs_request,
             programs::list_programs,
             programs::find_packages,
@@ -1375,7 +1378,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let rt = handle.state::<DesktopState>().runtime();
                     let Some(active) = core_request_json(&rt, "GET", "/voice/state")
                         .ok()
-                        .and_then(|v| v["active"].as_bool())
+                        .and_then(|v| v["native_voice_active"].as_bool().or_else(|| v["active"].as_bool()))
                     else { return };
                     let path = if active { "/voice/stop" } else { "/voice/start" };
                     let _ = core_request_json(&rt, "POST", path);

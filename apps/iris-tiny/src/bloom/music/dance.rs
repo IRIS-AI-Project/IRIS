@@ -16,6 +16,7 @@ pub(in crate::bloom) struct Pose {
     pub ease: f32,
     pub delight: f32,
     pub focus: f32,
+    pub flourish: f32,
 }
 
 impl Pose {
@@ -36,6 +37,7 @@ impl Pose {
             ease: lerp(self.ease, next.ease),
             delight: lerp(self.delight, next.delight),
             focus: lerp(self.focus, next.focus),
+            flourish: lerp(self.flourish, next.flourish),
         }
     }
 }
@@ -47,6 +49,7 @@ enum Motif {
     Answer,
     Wave,
     Spring,
+    Step,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +70,7 @@ struct Feel {
     response: f32,
     color: f32,
     momentum: f32,
+    drive: f32,
     rhythm: f32,
     bass: f32,
     grid: f64,
@@ -189,6 +193,21 @@ impl Phrase {
                     ..Pose::default()
                 }
             }
+            Motif::Step => {
+                // Trade the lead between the two shoulders every beat.
+                // Through the crossover the face rises and turns first.
+                let stride = side * (angle * 2.).cos();
+                let tap = pulse(Stroke::NOD, 0., |_| 1.) * emphasis;
+                let lift = pulse(Stroke::RETURN, 0.46, |_| 1.);
+                Pose {
+                    shift: [0.085 * stride, 0.060 * tap - 0.055 * lift, 0.022 * lift],
+                    roll: 0.145 * stride,
+                    yaw: 0.105 * side * (angle * 2. + 0.58).cos(),
+                    pitch: 0.105 * tap - 0.053 * lift,
+                    flourish: 0.65 * stride,
+                    ..Pose::default()
+                }
+            }
         };
         let mut listening = Pose::default();
         listening.add_listening_arc(clock * 0.5, 0.82);
@@ -196,6 +215,19 @@ impl Phrase {
         // Answer an observed attack with the part of the body that carries
         // this motif. Petals pick up the resulting motion from Life's springs.
         pose.answer_attack(self.motif, side, feel.response, feel.color);
+        // Let sustained bass move the body, while brighter counterbeats
+        // only lift one side. Keep the face and cushions round on loud hits.
+        let drive = feel.drive * feel.rhythm * (1. - savor);
+        let down = pulse(Stroke::PRESS, 0., |_| 1.) * grounding;
+        let up = pulse(Stroke::RETURN, 0.45, |_| 1.);
+        pose.roll += 0.082 * lateral * drive;
+        pose.shift[0] += 0.046 * delay * drive;
+        pose.shift[1] += (0.045 * down - 0.055 * up) * drive;
+        pose.pitch += (0.057 * down - 0.041 * up) * drive;
+        pose.flourish +=
+            drive * (0.56 * lateral + 0.50 * side * feel.response * feel.color.max(0.));
+        pose.squash = pose.squash.clamp(-0.055, 0.077);
+        pose.body = pose.body.clamp(-0.082, 0.067);
         pose = Pose::default().blend(pose, weight);
         // A listening phrase still carries the beat in a small rolling arc.
         pose.add_listening_arc(clock, 0.68 * (1. - retreat) + 0.26 * savor);
@@ -208,6 +240,7 @@ impl Phrase {
             * (0.55 + weight * 0.45);
         pose.delight = (0.13
             + weight * 0.31
+            + drive * 0.23
             + savor * 0.49
             + if self.motif == Motif::Spring {
                 0.09
@@ -300,6 +333,7 @@ pub(in crate::bloom) struct Dance {
     bright: f32,
     lift: f32,
     energy_reference: f32,
+    drive: f32,
     momentum: f32,
     attack: Option<Instant>,
     attack_age: f32,
@@ -338,7 +372,7 @@ impl Pose {
                 self.shift[0] += 0.032 * side * amount;
                 self.yaw += 0.049 * side * amount * (0.5 + 0.5 * soft);
             }
-            Motif::Answer => {
+            Motif::Answer | Motif::Step => {
                 self.yaw += 0.058 * side * amount * soft;
                 self.pitch += 0.062 * amount;
             }
@@ -389,6 +423,14 @@ impl Dance {
                 Motif::Spring,
                 0.22 + 0.42 * bass + 0.48 * motion + 0.35 * lift + 0.10 * traits.playful,
             ),
+            (
+                Motif::Step,
+                0.16 + 0.44 * bright
+                    + 0.31 * density
+                    + 0.36 * self.drive
+                    + 0.21 * self.rhythm
+                    + 0.09 * traits.playful,
+            ),
         ] {
             let recent = if prior.is_some_and(|p| p.motif == motif) {
                 0.12
@@ -405,17 +447,18 @@ impl Dance {
             && (self.phrases_since_rest >= 5 || life.rand() < 0.22 + 0.34 * (1. - motion));
         self.phrases_since_rest = if rest { 0 } else { self.phrases_since_rest + 1 };
         let savor = rest || (matches!(winner.1, Motif::Arc | Motif::Wave) && life.rand() < 0.22);
-        let scale = (0.40 + 0.43 * motion + 0.23 * life.rand()).clamp(0.39, 1.);
+        let scale = (0.43 + 0.38 * motion + 0.20 * self.drive + 0.18 * life.rand()).clamp(0.4, 1.);
         let involvement = if let Some(prior) = prior {
             0.24 * prior.involvement + 0.76 * scale
         } else {
             scale
         };
-        let length = if rest || winner.1 == Motif::Spring || life.rand() < 0.72 {
-            8
-        } else {
-            16
-        };
+        let length =
+            if rest || matches!(winner.1, Motif::Spring | Motif::Step) || life.rand() < 0.72 {
+                8
+            } else {
+                16
+            };
         let direction =
             prior.map_or(1., |p| p.direction) * if life.rand() < 0.39 { -1. } else { 1. };
         Phrase {
@@ -455,7 +498,7 @@ impl Dance {
         let playing = beat.is_some() || coasting;
         if playing {
             self.release = None;
-            approach(&mut self.presence, 1., 3., dt);
+            approach(&mut self.presence, 1., 4.2, dt);
             approach(&mut self.density, music.density, 1.25, dt);
             approach(&mut self.bass, music.bass, 1.3, dt);
             approach(&mut self.bright, music.bright, 1.3, dt);
@@ -557,7 +600,7 @@ impl Dance {
                         && self.attack_strength > 0.65))
             {
                 jump = 0.46 + 0.27 * self.bass;
-                self.jump_wait = 18. + life.rand() * 12.;
+                self.jump_wait = 12. + life.rand() * 12.;
             }
         } else if !playing && self.phrase.is_some() && self.release.is_none() {
             // Complete the current arc while easing out across the rest of the beat.
@@ -567,6 +610,17 @@ impl Dance {
 
         let change = if confidence > self.rhythm { 2.3 } else { 4.2 };
         approach(&mut self.rhythm, confidence, change, dt);
+        // Respond within a phrase to builds and breaks. Absolute volume has
+        // little influence so a quiet but steady groove can still lead.
+        let tempo = curve((self.speed - 1.25) / 1.25);
+        let intensity = (0.26 * tempo
+            + 0.42 * self.density * 1.8
+            + 0.23 * self.bass
+            + 0.34 * self.lift
+            + 0.19 * music.energy
+            + 0.35 * self.momentum)
+            .clamp(0., 1.);
+        approach(&mut self.drive, intensity * confidence, 3.2, dt);
         self.clock += f64::from(dt * self.speed);
         let grid = self.clock + self.grid_offset;
         if playing {
@@ -588,6 +642,7 @@ impl Dance {
                 response: self.attack_strength * self.attack_mix * response(self.attack_age),
                 color: self.attack_color,
                 momentum: self.momentum,
+                drive: self.drive,
                 rhythm: self.rhythm,
                 bass: self.bass,
                 grid,

@@ -23,13 +23,28 @@ pub enum IrisBloomPhase {
     Sleeping,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloomEmotion {
+    pub id: u64,
+    pub name: String,
+    pub intensity: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IrisBloomState {
     pub phase: IrisBloomPhase,
     pub iris_speaking: bool,
     pub voice_active: bool,
+    #[serde(default)]
+    pub native_voice_active: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub sound_muted: bool,
     pub speech_energy: f32,
+    #[serde(default)]
+    pub user_speaking: bool,
+    #[serde(default)]
+    pub emotion: Option<BloomEmotion>,
     pub generation: u64,
     #[serde(default)]
     pub speech_text: Option<String>,
@@ -72,6 +87,7 @@ pub enum IpcRequest {
         #[serde(default)]
         active: Option<bool>,
     },
+    SetSoundMuted { muted: bool },
     ToggleMute {
         #[serde(default)]
         muted: Option<bool>,
@@ -112,8 +128,16 @@ pub enum IpcMessage {
         phase: IrisBloomPhase,
         iris_speaking: bool,
         voice_active: bool,
+        #[serde(default)]
+        native_voice_active: bool,
         muted: bool,
+        #[serde(default)]
+        sound_muted: bool,
         speech_energy: f32,
+        #[serde(default)]
+        user_speaking: bool,
+        #[serde(default)]
+        emotion: Option<BloomEmotion>,
         generation: u64,
         #[serde(default)]
         speech_text: Option<String>,
@@ -134,8 +158,12 @@ impl From<&IrisBloomState> for IpcMessage {
             phase: state.phase,
             iris_speaking: state.iris_speaking,
             voice_active: state.voice_active,
+            native_voice_active: state.native_voice_active,
             muted: state.muted,
+            sound_muted: state.sound_muted,
             speech_energy: state.speech_energy,
+            user_speaking: state.user_speaking,
+            emotion: state.emotion.clone(),
             generation: state.generation,
             speech_text: state.speech_text.clone(),
             speech_duration_ms: state.speech_duration_ms,
@@ -326,8 +354,12 @@ mod tests {
             phase: IrisBloomPhase::Speaking,
             iris_speaking: true,
             voice_active: true,
+            native_voice_active: true,
             muted: false,
+            sound_muted: true,
             speech_energy: 0.42,
+            user_speaking: false,
+            emotion: Some(BloomEmotion { id: 5, name: "joy".into(), intensity: 0.75 }),
             generation: 7,
             speech_text: Some("Привет!".into()),
             speech_duration_ms: 1400,
@@ -337,14 +369,18 @@ mod tests {
         let decoded: IpcMessage = read_frame(&mut Cursor::new(encoded)).unwrap();
         match decoded {
             IpcMessage::StateEvent {
+                native_voice_active,
+                emotion,
                 speech_text,
                 speech_duration_ms,
                 speech_segment_id,
                 ..
             } => {
+                assert!(native_voice_active);
                 assert_eq!(speech_text.as_deref(), Some("Привет!"));
                 assert_eq!(speech_duration_ms, 1400);
                 assert_eq!(speech_segment_id, 3);
+                assert_eq!(emotion.unwrap().name, "joy");
             }
             other => panic!("unexpected message: {other:?}"),
         }
@@ -353,12 +389,17 @@ mod tests {
         let parsed: IpcMessage = serde_json::from_str(legacy).unwrap();
         match parsed {
             IpcMessage::StateEvent {
+                native_voice_active,
+                user_speaking,
+                emotion,
                 speech_text,
                 speech_duration_ms,
                 speech_segment_id,
                 ..
             } => {
+                assert!(!native_voice_active);
                 assert!(speech_text.is_none());
+                assert!(!user_speaking && emotion.is_none());
                 assert_eq!(speech_duration_ms, 0);
                 assert_eq!(speech_segment_id, 0);
             }

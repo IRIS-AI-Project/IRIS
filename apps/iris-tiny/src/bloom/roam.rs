@@ -123,9 +123,12 @@ impl Pose {
                         g.petal = side * reach * 0.91;
                     }
                     Response::Pet => {
-                        g.relief = amount;
-                        g.lean = side * amount * 0.08;
-                        input.crouch = amount * 0.17;
+                        // Follow the stroke, then nestle into the hand.
+                        let settle = ease((phase - 0.22) * 3.6);
+                        g.relief = amount * (0.55 + 0.45 * settle);
+                        g.lean = side * amount * (0.20 - 0.11 * settle);
+                        g.petal = side * amount * (1. - settle) * 0.45;
+                        input.crouch = amount * settle * 0.11;
                     }
                     _ => {}
                 }
@@ -485,6 +488,7 @@ impl Desktop {
             || self.velocity.len() > 1.
             || self.support.as_ref().is_some_and(|p| p.moving())
             || input.busy
+            || input.iris.engaged()
             || input.rest > 0.
             || input.ambient_rest > 0.
             || input.returning_user

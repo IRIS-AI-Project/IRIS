@@ -1,6 +1,7 @@
 mod awareness;
 pub mod clock;
 mod cursor;
+mod dialogue;
 mod edges;
 mod environment;
 mod habits;
@@ -11,6 +12,7 @@ mod platform;
 mod render;
 mod roam;
 pub(crate) mod test_panel;
+mod turns;
 mod window_events;
 
 use crate::{panel::Bitmap, win};
@@ -123,13 +125,23 @@ struct Scene {
     renderer: Renderer,
     last: Instant,
     test: Option<(TestPose, f32)>,
-    last_frame_sig: Option<[i32; 16]>,
+    last_frame_sig: Option<([i32; 19], [[i32; 8]; 2])>,
 }
 enum TestPose {
     Curious,
     Shy,
     Rest(f32),
     Busy,
+    Listen,
+    Speak,
+    Playful,
+    Joy,
+    Worried,
+    Serious,
+    Tired,
+    Affection,
+    Savor,
+    Look(Option<(life::Look, f32)>),
 }
 impl Scene {
     fn new(size: i32) -> io::Result<Self> {
@@ -159,7 +171,23 @@ impl Scene {
     ) {
         if let Some((action, remaining)) = &mut self.test {
             *remaining -= dt;
+            input.rest = 0.;
             match *action {
+                TestPose::Look(ref mut pending) => {
+                    input.ambient_rest = 0.;
+                    input.huddle = false;
+                    input.inspect_target = None;
+                    input.iris = Default::default();
+                    input.busy = false;
+                    input.dance = Default::default();
+                    if let Some((look, side)) = *pending
+                        && self.life.prepare_look_preview()
+                    {
+                        self.life.start_look(look, side);
+                        *pending = None;
+                        *remaining = 1.3;
+                    }
+                }
                 TestPose::Curious => {
                     input.near = 0.9;
                     input.motion = 0.34;
@@ -172,6 +200,34 @@ impl Scene {
                 }
                 TestPose::Rest(rest) => input.rest = rest,
                 TestPose::Busy => input.busy = true,
+                TestPose::Listen => {
+                    input.iris.phase = iris_ipc::IrisBloomPhase::Listening;
+                    input.iris.user_speaking = true;
+                }
+                TestPose::Speak => {
+                    input.iris.phase = iris_ipc::IrisBloomPhase::Speaking;
+                    let t = 4. - *remaining;
+                    input.voice = (0.32 + 0.41 * (t * 13.).sin() + 0.27 * (t * 19.).sin()).max(0.);
+                }
+                TestPose::Playful => {
+                    input.iris.playful = 0.95;
+                    input.iris.joy = 0.72;
+                }
+                TestPose::Joy => input.iris.joy = 0.95,
+                TestPose::Worried => input.iris.worried = 0.95,
+                TestPose::Serious => input.iris.serious = 0.95,
+                TestPose::Tired => input.iris.tired = 0.95,
+                TestPose::Affection => {
+                    input.iris.tender = 0.92;
+                    input.iris.joy = 0.56;
+                }
+                TestPose::Savor => {
+                    let phase = (3. - *remaining) / 3.;
+                    let ease = (phase * std::f32::consts::PI).sin().max(0.);
+                    input.dance.ease = ease;
+                    input.dance.delight = ease * 0.58;
+                    input.dance.roll = (phase * std::f32::consts::TAU).sin() * 0.19 * ease;
+                }
             }
             if *remaining <= 0. {
                 self.test = None;
@@ -198,9 +254,12 @@ impl Scene {
             q(self.life.pitch),
             q(self.life.height),
             q(self.life.core_squash),
+            q(self.life.core_roll),
+            q(self.life.bud_amount),
+            q(self.life.core_offset.2),
             q(self.life.cradle),
             q(self.life.sleep_cover),
-            q(self.life.eyes[0].aperture + self.life.eyes[1].aperture),
+            q(self.life.blush),
             q(self.life.opening[0] + self.life.opening[2] + self.life.opening[5]),
             q(self.life.fold[0] + self.life.fold[3] + self.life.fold[5]),
             q(self.life.core_offset.0
@@ -208,6 +267,7 @@ impl Scene {
                 + self.life.tint.0
                 + self.life.heart),
         ];
+        let sig = (sig, self.life.eyes.map(|eye| eye.signature()));
         if self.last_frame_sig == Some(sig) {
             return;
         }
@@ -231,6 +291,8 @@ struct Drag {
     grip: V,
     last: V,
     time: Instant,
+    caught_angle: f32,
+    held_for: f32,
 }
 struct Desktop {
     hwnd: HWND,
@@ -238,11 +300,11 @@ struct Desktop {
     center: V,
     velocity: V,
     drag: Option<Drag>,
+    toss: turns::Toss,
     support: Option<Perch>,
     windows: window_events::Windows,
     surface: Option<i32>,
     grounded: bool,
-    roll: f32,
     dirty: bool,
     roam: roam::Roam,
     dance: music::Dance,
@@ -291,11 +353,11 @@ impl Desktop {
             center,
             velocity: V::default(),
             drag: None,
+            toss: Default::default(),
             support: None,
             windows: window_events::Windows::new(),
             surface: None,
             grounded: false,
-            roll: 0.,
             dirty: false,
             roam: Default::default(),
             dance: Default::default(),
@@ -306,7 +368,9 @@ impl Desktop {
             awareness: awareness::Awareness::default(),
         })
     }
-    fn grab(&mut self) {
+    fn grab(&mut self, returning_angle: f32) {
+        let caught_angle = turns::caught_angle(self.toss.angle() + returning_angle);
+        self.toss = Default::default();
         self.music_airborne = false;
         self.roam = Default::default();
         let cursor = V::from(win::cursor());
@@ -314,6 +378,8 @@ impl Desktop {
             grip: cursor - self.center,
             last: cursor,
             time: Instant::now(),
+            caught_angle,
+            held_for: 0.,
         });
         self.velocity = V::default();
         self.support = None;
@@ -337,9 +403,12 @@ impl Desktop {
         d.last = cursor;
         d.time = now;
     }
-    fn release(&mut self) {
+    fn release(&mut self, thrown: bool) {
         if let Some(d) = self.drag.take() {
             self.velocity = self.velocity * (-d.time.elapsed().as_secs_f32() * 24.).exp();
+            if thrown {
+                self.toss = turns::Toss::from_release(self.velocity);
+            }
             if unsafe { GetCapture() } == self.hwnd {
                 unsafe {
                     ReleaseCapture();
@@ -404,9 +473,15 @@ impl Desktop {
             && (unsafe { GetCapture() } != self.hwnd
                 || unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0)
         {
-            self.release();
+            self.release(unsafe { GetCapture() } == self.hwnd);
         }
-        if let Some(d) = &self.drag {
+        if input.reduced {
+            self.toss = Default::default();
+        }
+        if let Some(d) = &mut self.drag {
+            d.held_for += dt;
+            let t = (d.held_for / 0.19).min(1.);
+            input.spin = d.caught_angle * (1. - t).powi(2) * (1. + 2. * t);
             let floor = win::work_area(d.last.point()).bottom;
             self.surface = Some(floor);
             self.center.1 = self.center.1.min(floor as f32 - 0.84 * R);
@@ -515,6 +590,7 @@ impl Desktop {
                         input.impact.1 = ((self.velocity.1 - surface_v) / 1050.).clamp(0.13, 1.);
                         self.center = V(x, top as f32 - R, 0.);
                         self.surface = Some(top);
+                        self.toss = Default::default();
                         self.velocity = V::default();
                         self.grounded = true;
                         self.support = Some(Perch::new(platform.hwnd, platform.rect, now));
@@ -532,11 +608,10 @@ impl Desktop {
                             self.grounded = true;
                         }
                     }
-                    if self.grounded {
-                        self.velocity.0 *= (-5.4 * h).exp();
-                        if self.velocity.0.abs() < 4. {
-                            self.velocity.0 = 0.;
-                        }
+                    if self.grounded
+                        && let Some(side) = self.toss.floor_step(h, &mut self.velocity.0)
+                    {
+                        self.scene.life.finish_roll(side);
                     }
                 }
                 // Compress reaching petals against an exposed ledge just
@@ -563,21 +638,13 @@ impl Desktop {
                         self.roam.flying = false;
                         self.scene.life.settle();
                     }
-                } else {
-                    self.roll +=
-                        (self.center.0 - before.0) / R * if self.grounded { 1. } else { 0.38 };
                 }
             }
             input.velocity = self.velocity * (1. / R);
-        }
-        if (self.grounded && self.velocity.0.abs() < 40.) || self.drag.is_some() {
-            let turn = std::f32::consts::TAU;
-            let nearest = (self.roll / turn).round() * turn;
-            self.roll += (nearest - self.roll) * (1. - (-4. * dt).exp());
+            input.spin = self.toss.angle();
         }
         input.airborne = !self.grounded && self.drag.is_none();
         input.velocity = input.velocity.limit(7.);
-        input.roll = self.roll;
         input
     }
 }
@@ -588,13 +655,13 @@ pub struct Bloom {
     menu: Option<MenuScene>,
     menu_active: bool,
     menu_selected: bool,
+    menu_turn: turns::MenuTurn,
     returning: Option<Instant>,
     handoff: Option<Instant>,
     meter: Option<meter::Meter>,
     music: music::Listener,
     music_enabled: bool,
     speech_tail_until: Option<Instant>,
-    iris_active: bool,
     rest: f32,
 }
 struct MenuScene {
@@ -602,15 +669,23 @@ struct MenuScene {
     renderer: Renderer,
 }
 impl Bloom {
+    pub(crate) fn show_test_panel(&self, owner: HWND) -> io::Result<()> {
+        test_panel::show(owner)
+    }
+
     pub(crate) fn test_action(&mut self, action: usize) {
         let Some(desktop) = &mut self.desktop else {
             return;
         };
         let scene = &mut desktop.scene;
         scene.test = None;
+        scene.life.end_preview();
+        if let Some(look) = test_panel::look_for(action) {
+            scene.test = Some((TestPose::Look(Some(look)), 4.));
+            return;
+        }
         match action {
-            0 | 1 => scene.life.end_preview(),
-            2 => scene.life.preview_blink(),
+            0 | 1 => {}
             3 => scene.test = Some((TestPose::Curious, 1.1)),
             4 => scene.life.answer(),
             5 => scene.life.wake(),
@@ -629,6 +704,16 @@ impl Bloom {
                 desktop.velocity = V(0., -80., 0.);
                 desktop.grounded = false;
             }
+            13 => scene.test = Some((TestPose::Rest(1.), 8.)),
+            14 => scene.test = Some((TestPose::Listen, 4.)),
+            15 => scene.test = Some((TestPose::Speak, 4.)),
+            16 => scene.test = Some((TestPose::Playful, 3.)),
+            17 => scene.test = Some((TestPose::Joy, 3.)),
+            18 => scene.test = Some((TestPose::Affection, 3.)),
+            19 => scene.test = Some((TestPose::Worried, 3.)),
+            20 => scene.test = Some((TestPose::Serious, 3.)),
+            21 => scene.test = Some((TestPose::Tired, 3.)),
+            22 => scene.test = Some((TestPose::Savor, 3.)),
             _ => {}
         }
     }
@@ -640,13 +725,13 @@ impl Bloom {
             menu: None,
             menu_active: false,
             menu_selected: false,
+            menu_turn: Default::default(),
             returning: None,
             handoff: None,
             meter: None,
             music: Default::default(),
             music_enabled,
             speech_tail_until: None,
-            iris_active: false,
             rest: 0.,
         }
     }
@@ -721,7 +806,8 @@ impl Bloom {
         self.music.stop();
         self.meter = None;
         if let Some(d) = &mut self.desktop {
-            d.release();
+            d.release(false);
+            d.toss = Default::default();
             d.roam.suspend();
             d.awareness.clear_reaction();
             d.dance = Default::default();
@@ -743,7 +829,10 @@ impl Bloom {
         self.menu_selected = false;
         if let Some(d) = &mut self.desktop {
             d.scene.last = Instant::now();
+            d.scene.last_frame_sig = None;
             self.returning = Some(Instant::now());
+        } else {
+            self.menu_turn = Default::default();
         }
     }
     /// Draw a transparent, premultiplied BGRA square into the caller's buffer.
@@ -757,6 +846,7 @@ impl Bloom {
         hover: bool,
         pressed: bool,
         selected: bool,
+        closing: Option<f32>,
         pixels: &mut [u32],
         motion: bool,
     ) {
@@ -804,8 +894,18 @@ impl Bloom {
             }
         }
         self.menu_selected = selected;
+        // Continue the reverse turn on the desktop after the palette hides.
+        // With no desktop body the shrinking palette is the entire exit.
+        let spin = if let Some(scale) = closing
+            && self.desktop.is_none()
+        {
+            self.menu_turn.close_in_place(scale, motion)
+        } else {
+            self.menu_turn.step(dt.min(0.05), closing.is_none(), motion)
+        };
         let input = Input {
             menu: true,
+            spin,
             traits: self.memory.traits(),
             gaze: V(gaze[0], gaze[1], 0.).limit(1.),
             near: if hover { 1. } else { 0. },
@@ -846,12 +946,14 @@ impl Bloom {
             WM_LBUTTONDOWN => {
                 self.rest = 0.;
                 self.memory.grab(d);
-                d.grab();
+                d.grab(self.menu_turn.angle());
+                self.menu_turn = Default::default();
+                self.returning = None;
             }
             WM_MOUSEMOVE if d.drag.is_some() => d.drag_to(msg.pt),
             WM_LBUTTONUP => {
                 d.drag_to(msg.pt);
-                d.release();
+                d.release(true);
             }
             _ => return false,
         }
@@ -917,7 +1019,10 @@ impl Bloom {
             {
                 self.music.stop();
                 self.meter = None;
-                d.release();
+                d.release(false);
+                d.toss = Default::default();
+                self.menu_turn = Default::default();
+                self.returning = None;
                 d.roam.suspend();
                 d.dance = Default::default();
                 d.awareness.clear_reaction();
@@ -928,17 +1033,13 @@ impl Bloom {
                 return (if d.awareness.locked() { 500 } else { 350 }, None);
             }
         }
-        let iris_speaking = iris_state.is_some_and(|s| s.iris_speaking);
-        let iris_busy = iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Processing);
-        let iris_sleeping =
-            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Sleeping);
-        let iris_interrupted =
-            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Interrupted);
-        let iris_listening =
-            iris_state.is_some_and(|s| s.phase == iris_ipc::IrisBloomPhase::Listening);
-        let iris_energy = iris_state.map_or(0., |s| s.speech_energy.clamp(0., 1.));
+        use iris_ipc::IrisBloomPhase as Phase;
+        let iris = dialogue::Cue::from_state(iris_state);
+        let iris_speaking = iris.phase == Phase::Speaking;
+        let iris_sleeping = iris.phase == Phase::Sleeping;
+        let engaged = busy || iris.engaged();
         let music_suppressed =
-            iris_speaking || self.speech_tail_until.is_some_and(|t| Instant::now() < t);
+            engaged || self.speech_tail_until.is_some_and(|t| Instant::now() < t);
         if iris_speaking {
             self.speech_tail_until = Some(Instant::now() + std::time::Duration::from_millis(600));
         }
@@ -958,30 +1059,15 @@ impl Bloom {
             Default::default()
         };
         let voice = if iris_speaking {
-            (iris_energy * 4.5).clamp(0.18, 1.0)
+            self.meter = None;
+            let rms = iris_state.map_or(0., |s| s.speech_energy);
+            (rms * 5.5).clamp(0., 1.)
         } else if listen {
             self.meter.get_or_insert_with(meter::Meter::new).peak()
         } else {
             self.meter = None;
             0.
         };
-        let effective_busy = busy || iris_busy;
-        let effective_rest =
-            if effective_busy || iris_speaking || iris_listening || iris_interrupted {
-                0.
-            } else if iris_sleeping {
-                self.rest.max(0.85)
-            } else {
-                self.rest
-            };
-        let iris_active = iris_speaking || iris_listening || iris_interrupted;
-        if iris_active
-            && !self.iris_active
-            && let Some(d) = &mut self.desktop
-        {
-            d.scene.life.wake();
-        }
-        self.iris_active = iris_active;
         let input = Input {
             traits: self.memory.traits(),
             initiative: match autonomy {
@@ -990,13 +1076,16 @@ impl Bloom {
                 crate::config::Autonomy::Normal => 0.87,
                 crate::config::Autonomy::Active => 1.,
             },
-            busy: effective_busy,
+            busy: busy || iris.phase == Phase::Processing,
+            iris,
             voice,
             reduced: !motion,
-            rest: if effective_busy || voice > 0.15 {
+            rest: if engaged || voice > 0.15 {
                 0.
+            } else if iris_sleeping {
+                self.rest.max(0.95)
             } else {
-                effective_rest
+                self.rest
             },
             ..Default::default()
         };
@@ -1008,11 +1097,17 @@ impl Bloom {
                 .sample(now, d.center.point(), d.windows.foreground());
             let was_flying = d.roam.flying;
             let mut frame = d.advance(dt, input, refreshed);
+            if self.menu_turn.active() {
+                frame.spin = self.menu_turn.step(dt, false, motion);
+            }
             d.awareness
                 .context(now, &mut frame, d.environment.battery_low());
             d.music_airborne &= !d.grounded;
-            let can_dance = motion
-                && !busy
+            let turning = self.menu_turn.active() || d.toss.active();
+            let music_allowed = motion
+                && !turning
+                && !engaged
+                && !iris_sleeping
                 && voice < 0.08
                 && self.rest == 0.
                 && frame.ambient_rest == 0.
@@ -1021,8 +1116,16 @@ impl Bloom {
                 && (!d.roam.acting() || d.dance.active())
                 && (d.grounded || d.music_airborne)
                 && d.drag.is_none()
-                && d.scene.test.is_none()
-                && d.scene.life.awake_for_music();
+                && d.scene.test.is_none();
+            if music_allowed
+                && music.beat.is_some_and(|b| {
+                    b.confidence > 0.55
+                        && now.saturating_duration_since(b.at).as_secs_f32() < b.period + 0.15
+                })
+            {
+                d.scene.life.hear_rhythm();
+            }
+            let can_dance = music_allowed && d.scene.life.awake_for_music();
             let stable_floor = can_dance
                 && !frame.low_battery
                 && frame.work_load < 0.62
@@ -1038,7 +1141,9 @@ impl Bloom {
                 stable_floor,
                 frame.traits,
             );
-            d.consider(dt, autonomy, &mut frame, &self.memory);
+            if !turning {
+                d.consider(dt, autonomy, &mut frame, &self.memory);
+            }
             let interaction = frame.inspect_target.is_some() || d.roam.cursor_nearby();
             let balance = frame
                 .balance
@@ -1046,16 +1151,21 @@ impl Bloom {
                 .max(frame.acceleration.len() / 26.)
                 .min(1.);
             let restraint = 1. - 0.50 * frame.work_load.max(balance);
-            let restraint = if interaction || frame.low_battery {
+            let restraint = if engaged || d.drag.is_some() {
+                0.
+            } else if interaction || frame.low_battery {
                 restraint * 0.57
             } else {
                 restraint
             };
-            d.dance_scale += (restraint - d.dance_scale) * (1. - (-dt * 6.).exp());
+            let rate = if engaged || d.drag.is_some() { 14. } else { 6. };
+            d.dance_scale += (restraint - d.dance_scale) * (1. - (-dt * rate).exp());
             frame.dance = pose.scaled(d.dance_scale);
             let can_react = motion
+                && !turning
                 && autonomy != crate::config::Autonomy::Off
-                && !busy
+                && !engaged
+                && !iris_sleeping
                 && voice < 0.08
                 && self.rest == 0.
                 && frame.ambient_rest == 0.
@@ -1102,6 +1212,8 @@ impl Bloom {
             self.memory
                 .observe(d, dt, frame.working, d.awareness.away());
             let moving = d.drag.is_some()
+                || d.toss.active()
+                || self.menu_turn.active()
                 || d.scene.test.is_some()
                 || !d.grounded
                 || d.support.as_ref().is_some_and(|p| p.moving())
@@ -1110,7 +1222,7 @@ impl Bloom {
             delay = if moving || d.dance.active() || d.roam.acting() {
                 16
             } else {
-                let cap = if d.support.is_some() || listen || d.roam.cursor_nearby() {
+                let cap = if d.support.is_some() || listen || engaged || d.roam.cursor_nearby() {
                     32
                 } else {
                     125

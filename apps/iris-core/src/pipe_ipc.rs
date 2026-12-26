@@ -292,6 +292,14 @@ async fn handle_client(
                 let cur = core.voice.bloom_state();
                 let _ = write_frame_async(&mut writer, &IpcMessage::from(&cur)).await;
             }
+            IpcRequest::SetSoundMuted { muted } => {
+                let volume = if muted { 0.0 } else { core.voice.shared.restored_volume() };
+                if core.set_voice_volume(f64::from(volume)).await.is_err() {
+                    core.events.publish("voice.state", "warning", "Could not persist sound setting", core.voice.state_json());
+                }
+                let cur = core.voice.bloom_state();
+                let _ = write_frame_async(&mut writer, &IpcMessage::from(&cur)).await;
+            }
             IpcRequest::ToggleMute { muted } => {
                 let target = muted.unwrap_or(!core.voice.shared.is_muted());
                 if core.set_voice_muted(target).await.is_err() {

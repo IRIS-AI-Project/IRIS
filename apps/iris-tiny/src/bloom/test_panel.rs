@@ -1,3 +1,4 @@
+use super::life::Look;
 use crate::win;
 use std::{
     io,
@@ -17,7 +18,33 @@ use windows_sys::{
 
 const CLASS: windows_sys::core::PCWSTR = w!("IrisTiny.BloomTest");
 pub(crate) const EVENT: u32 = WM_APP + 40;
-const BUTTONS: [&str; 12] = [
+const LOOKS: [(Look, f32, &str); 14] = [
+    (Look::Quick, 1., "Быстрый миг"),
+    (Look::Soft, -1., "Мягкий миг"),
+    (Look::Double, 1., "Двойное моргание"),
+    (Look::Flutter, -1., "Трепет век"),
+    (Look::Drowsy, 1., "Клюёт носом"),
+    (Look::Nestle, -1., "Зажмурилась"),
+    (Look::Wink, -1., "Подмигнуть слева"),
+    (Look::Wink, 1., "Подмигнуть справа"),
+    (Look::Bashful, 1., "Робко подмигнуть"),
+    (Look::Peek, -1., "Подсмотреть"),
+    (Look::Aside, 1., "Взгляд в сторону"),
+    (Look::Again, -1., "Оглянуться ещё раз"),
+    (Look::Ponder, 1., "Взгляд вверх"),
+    (Look::Beam, -1., "Довольный прищур"),
+];
+
+pub(super) fn look_for(action: usize) -> Option<(Look, f32)> {
+    if action == 2 {
+        return Some((Look::Blink, 1.));
+    }
+    LOOKS
+        .get(action.checked_sub(BUTTONS.len() + 1)?)
+        .map(|&(look, side, _)| (look, side))
+}
+
+const BUTTONS: [&str; 22] = [
     "Обычное поведение",
     "Моргание",
     "Любопытство",
@@ -30,6 +57,16 @@ const BUTTONS: [&str; 12] = [
     "Сердечко",
     "Задумчивость",
     "Толчок",
+    "Улечься спать",
+    "Ирис слушает",
+    "Ирис говорит",
+    "Игривость",
+    "Радость",
+    "Нежность",
+    "Переживает",
+    "Хмурится",
+    "Устала",
+    "Заслушалась",
 ];
 
 unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -55,7 +92,7 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM)
     }
 }
 
-pub(crate) fn show(owner: HWND) -> io::Result<()> {
+pub(super) fn show(owner: HWND) -> io::Result<()> {
     win::register(CLASS, Some(proc))?;
     unsafe {
         let existing = FindWindowW(CLASS, null());
@@ -73,7 +110,7 @@ pub(crate) fn show(owner: HWND) -> io::Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             422,
-            338,
+            115 + (BUTTONS.len() + LOOKS.len()).div_ceil(2) as i32 * 30,
             owner,
             null_mut(),
             instance,
@@ -86,13 +123,13 @@ pub(crate) fn show(owner: HWND) -> io::Result<()> {
             0,
             w!("STATIC"),
             w!(
-                "Реакции видны на Bloom на рабочем столе.\r\nПеретащи его мышью для проверки захвата и падения.\r\nCtrl+Shift+Q открывает обычное круговое меню."
+                "Выбери реакцию и посмотри на Bloom.\r\nВнизу можно попробовать моргания и взгляды."
             ),
             WS_CHILD | WS_VISIBLE,
             12,
             12,
             386,
-            58,
+            38,
             hwnd,
             null_mut(),
             instance,
@@ -100,16 +137,20 @@ pub(crate) fn show(owner: HWND) -> io::Result<()> {
         );
         let font = GetStockObject(DEFAULT_GUI_FONT) as usize;
         SendMessageW(label, WM_SETFONT, font, 0);
-        for (index, label) in BUTTONS.iter().enumerate() {
+        let labels = BUTTONS
+            .iter()
+            .copied()
+            .chain(LOOKS.iter().map(|item| item.2));
+        for (index, label) in labels.enumerate() {
             let button = CreateWindowExW(
                 0,
                 w!("BUTTON"),
                 win::wide(label).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | if index == 0 { WS_GROUP } else { 0 },
                 12 + (index % 2) as i32 * 196,
-                78 + (index / 2) as i32 * 34,
+                58 + (index / 2) as i32 * 30 + if index >= BUTTONS.len() { 8 } else { 0 },
                 186,
-                28,
+                26,
                 hwnd,
                 (index + 1) as HMENU,
                 instance,

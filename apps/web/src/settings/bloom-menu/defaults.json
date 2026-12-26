@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "instant": false,
+  "sectors": [
+    [
+      [
+        "translate",
+        "ru",
+        "en",
+        "casual",
+        "language"
+      ]
+    ],
+    [
+      [
+        "editor",
+        "files",
+        "clock",
+        "calendar",
+        "memory"
+      ],
+      [
+        "rewrite",
+        "shorten",
+        "simplify",
+        "formal",
+        "friendly"
+      ]
+    ],
+    [
+      [
+        "programs"
+      ],
+      [
+        "summary",
+        "reply",
+        "explain",
+        "bullets",
+        "tasks"
+      ]
+    ],
+    [
+      [
+        "voice"
+      ]
+    ],
+    [
+      [
+        "iris",
+        "greet",
+        "bud",
+        "rest",
+        "stand"
+      ]
+    ],
+    [
+      [
+        "fix",
+        "layout",
+        "grammar",
+        "clean"
+      ]
+    ]
+  ],
+  "custom": []
+}

@@ -1,0 +1,258 @@
+.bm-launch,
+.bm-dialog header,
+.bm-dialog footer,
+.bm-line,
+.bm-actions,
+.bm-row,
+.bm-icons,
+.bm-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bm-launch,
+.bm-dialog header,
+.bm-dialog footer,
+.bm-line {
+  justify-content: space-between;
+}
+.bm-launch {
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+.bm-launch button.iris-button,
+.bm-dialog button.iris-button {
+  border-radius: var(--radius-control);
+  padding: 8px 14px;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bm-dialog button.iris-button[aria-label] {
+  min-width: 34px;
+  padding: 6px;
+}
+.bm-launch p {
+  flex: 1 1 270px;
+}
+.bm-dialog {
+  color: var(--color-text);
+  background: var(--surface-graphite);
+  font: 14px/1.45 var(--font-ui);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--color-rule);
+  border-radius: 24px;
+  width: min(1090px, 96vw);
+  max-width: 96vw;
+  max-height: 94dvh;
+  overflow: auto;
+  box-shadow: 0 20px 70px var(--color-shadow);
+  overscroll-behavior: contain;
+  color-scheme: dark;
+}
+.bm-dialog::backdrop {
+  background: var(--color-backdrop);
+}
+.bm-dialog header,
+.bm-dialog footer,
+.bm-dialog > .bm-actions,
+.bm-dialog > p {
+  padding: 16px 22px;
+  flex-wrap: wrap;
+}
+.bm-dialog header {
+  border-bottom: 1px solid var(--color-rule);
+}
+.bm-dialog footer {
+  border-top: 1px solid var(--color-rule);
+}
+.bm-dialog footer p {
+  flex: 1 1 200px;
+}
+.bm-dialog :is(h2, h3, p) {
+  margin: 0;
+}
+.bm-dialog h2 {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+}
+.bm-dialog h3 {
+  font-size: 17px;
+  font-weight: 550;
+}
+.bm-dialog p,
+.bm-dialog small {
+  font-size: 13px;
+  color: var(--color-text-soft);
+  line-height: 1.55;
+}
+.bm-dialog [role="alert"] {
+  color: var(--color-danger-text);
+}
+.bm-actions,
+.bm-icons {
+  flex-wrap: wrap;
+}
+.bm-workspace {
+  border: none;
+  padding: 18px 22px;
+  margin: 0;
+  min-inline-size: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.58fr) minmax(306px, 1fr);
+  gap: 24px;
+  align-items: center;
+}
+.bm-stage {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  align-items: center;
+  justify-items: center;
+  border-radius: 18px;
+  background: var(--color-surface-soft);
+  padding: 14px 6px;
+  align-self: stretch;
+  min-width: 0;
+}
+.bm-stage p {
+  text-align: center;
+  padding: 0 8px;
+}
+.bm-toggle {
+  background: var(--color-base);
+  border-radius: var(--radius-control);
+  padding: 3px;
+  gap: 2px;
+  max-width: 100%;
+}
+.bm-dialog .bm-toggle button,
+.bm-dialog .bm-icons button {
+  font-size: 13px;
+  min-height: 34px;
+  padding: 5px 10px;
+}
+.bm-dialog .bm-icons button.iris-button {
+  width: 36px;
+  padding: 6px;
+}
+.bm-wheel {
+  display: block;
+  width: 100%;
+  max-width: 590px;
+  max-height: calc(94dvh - 258px);
+  min-height: 310px;
+  overflow: visible;
+}
+.bm-slice {
+  cursor: pointer;
+  outline: none;
+}
+.bm-slice text {
+  text-anchor: middle;
+  dominant-baseline: central;
+  font: 500 15px var(--font-ui);
+  fill: var(--color-text);
+  pointer-events: none;
+}
+.bm-tile {
+  fill: var(--color-base);
+}
+.bm-icon {
+  fill: #e2e0db;
+}
+.bm-icon.paired {
+  fill: #ceb8f6;
+}
+.bm-child .bm-tile {
+  fill: color-mix(in oklch, var(--color-surface-soft), var(--color-text) 14%);
+}
+.bm-slice:hover .bm-tile {
+  fill: var(--color-accent);
+}
+.bm-slice[aria-pressed="true"] :is(.bm-tile, .bm-icon) {
+  fill: #dac6fc;
+}
+.bm-slice[aria-pressed="true"] text {
+  fill: #251e30;
+}
+.bm-slice:focus-visible .bm-tile {
+  stroke: white;
+  stroke-width: 3;
+}
+.bm-properties,
+.bm-field {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.bm-field {
+  gap: 6px;
+}
+.bm-properties .bm-line strong,
+.bm-field {
+  font-size: 14px;
+  font-weight: 500;
+}
+.bm-properties .settings-switch-row {
+  margin: 0;
+  padding: 6px 0;
+}
+.bm-properties .custom-select-container {
+  width: 100%;
+  min-width: 0;
+}
+.bm-row {
+  gap: 4px;
+}
+.bm-row .custom-select-container {
+  flex: 1;
+}
+.bm-row .iris-button,
+.bm-icons .iris-button {
+  width: 34px;
+  min-width: 30px;
+  height: 34px;
+  padding: 0;
+  justify-content: center;
+}
+.bm-fields,
+.bm-icons {
+  gap: 6px;
+}
+.bm-field :is(input, textarea) {
+  font: 400 14px/1.5 var(--font-ui);
+  padding: 10px 12px;
+  width: 100%;
+  resize: vertical;
+  color: var(--color-text);
+  border-radius: var(--radius-control);
+  background: var(--surface-field);
+  border: 1px solid var(--color-rule);
+}
+.bm-dialog :is(input, textarea, button, p):focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+@media (max-width: 760px) {
+  .bm-workspace {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+    gap: 12px;
+  }
+  .bm-wheel {
+    max-width: 430px;
+    min-height: 0;
+    max-height: none;
+  }
+  .bm-dialog header,
+  .bm-dialog footer {
+    padding: 12px;
+  }
+  .bm-dialog h2 {
+    font-size: 18px;
+  }
+}

@@ -324,7 +324,14 @@ impl Prompt {
         s.expanded = next;
     }
 
-    pub fn show(anchor: POINT, dpi: u32, action: u32, selection: &str) -> io::Result<Self> {
+    pub fn show(
+        anchor: POINT,
+        dpi: u32,
+        action: u32,
+        selection: &str,
+        name: Option<&str>,
+        partial: bool,
+    ) -> io::Result<Self> {
         win::register(CLASS, Some(window_proc))?;
         let ask = action == quick::ASK;
         let language = action == quick::LANGUAGE;
@@ -436,13 +443,19 @@ impl Prompt {
                 Ok(hwnd)
             };
         let action_title = super::palette::action_title(action);
-        let title = match action {
-            quick::ASK => "Что сделать?",
-            quick::LANGUAGE => "Язык перевода",
-            quick::POLITE => "Официальный ответ",
-            _ => action_title
-                .split_once(" · ")
-                .map_or(action_title.as_str(), |(_, label)| label),
+        let title = if partial {
+            "Проверьте фрагменты выделения"
+        } else if let Some(name) = name {
+            name
+        } else {
+            match action {
+                quick::ASK => "Что сделать?",
+                quick::LANGUAGE => "Язык перевода",
+                quick::POLITE => "Официальный ответ",
+                _ => action_title
+                    .split_once(" · ")
+                    .map_or(action_title.as_str(), |(_, label)| label),
+            }
         };
         child("STATIC", title, SS_ENDELLIPSIS, 21, 15, 330, 25, HEADING)?;
         let multi = WS_TABSTOP | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
@@ -765,7 +778,7 @@ fn native_prompt_submission() {
         (quick::LANGUAGE, "Текст", "Итальянский"),
         (quick::LAYOUT, "", ""),
     ] {
-        let mut p = Prompt::show(POINT::default(), 96, action, context).unwrap();
+        let mut p = Prompt::show(POINT::default(), 96, action, context, None, false).unwrap();
         unsafe {
             if action == quick::LAYOUT {
                 SetWindowTextW(p.state.body, win::wide("ghbdtn").as_ptr());
@@ -800,7 +813,7 @@ fn prompt_surfaces_match_result_metrics() {
             (quick::TRANSLATE, ""),
             (quick::LAYOUT, ""),
         ] {
-            let p = Prompt::show(POINT::default(), dpi, cmd, selection).unwrap();
+            let p = Prompt::show(POINT::default(), dpi, cmd, selection, None, false).unwrap();
             let hwnd = p.state.window;
             let bounds = win::rect(hwnd);
             assert_eq!(bounds.right - bounds.left, panel::pixels(WIDTH, dpi));
@@ -843,7 +856,7 @@ fn prompt_surfaces_match_result_metrics() {
 
 #[test]
 fn compact_context_survives_menu_switches() {
-    let mut p = Prompt::show(POINT::default(), 96, quick::ASK, "").unwrap();
+    let mut p = Prompt::show(POINT::default(), 96, quick::ASK, "", None, false).unwrap();
     let w = p.state.window;
     let height = || {
         let r = win::rect(w);

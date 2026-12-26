@@ -478,7 +478,10 @@ impl PlaybackProgress {
 pub struct AudioShared {
     pub playback_epoch: AtomicU64,
     pub volume_bits: AtomicU32,
-    pub muted: AtomicBool,
+    last_volume_bits: AtomicU32,
+    // Odd epochs are muted. A complete off/on cycle invalidates old packets.
+    capture_epoch: AtomicU64,
+    pub capture_changed: tokio::sync::Notify,
     pub speaking: AtomicBool,
     pub speech_energy_bits: AtomicU32,
     pub device_generation: AtomicU64,
@@ -498,7 +501,9 @@ impl AudioShared {
         Arc::new(Self {
             playback_epoch: AtomicU64::new(1),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
-            muted: AtomicBool::new(false),
+            last_volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            capture_epoch: AtomicU64::new(0),
+            capture_changed: tokio::sync::Notify::new(),
             speaking: AtomicBool::new(false),
             speech_energy_bits: AtomicU32::new(0.0f32.to_bits()),
             device_generation: AtomicU64::new(0),
@@ -540,20 +545,42 @@ impl AudioShared {
     }
 
     pub fn set_volume(&self, volume: f32) {
-        self.volume_bits
-            .store(volume.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
+        let volume = volume.clamp(0.0, 1.5);
+        if volume > 0.001 {
+            self.last_volume_bits.store(volume.to_bits(), Ordering::Release);
+        }
+        self.volume_bits.store(volume.to_bits(), Ordering::Release);
+    }
+
+    pub fn sound_muted(&self) -> bool {
+        self.volume() <= 0.001
+    }
+
+    pub fn restored_volume(&self) -> f32 {
+        f32::from_bits(self.last_volume_bits.load(Ordering::Acquire))
     }
 
     pub fn speech_energy(&self) -> f32 {
         f32::from_bits(self.speech_energy_bits.load(Ordering::Relaxed))
     }
 
-    pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Release);
+    pub fn set_muted(&self, muted: bool) -> bool {
+        let changed = self.capture_epoch.fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            ((epoch & 1 != 0) != muted).then(|| epoch.wrapping_add(1))
+        }).is_ok();
+        if changed {
+            self.capture_changed.notify_one();
+        }
+        changed
+    }
+
+    pub fn capture_session(&self) -> Option<u64> {
+        let epoch = self.capture_epoch.load(Ordering::Acquire);
+        (epoch & 1 == 0).then_some(epoch)
     }
 
     pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Acquire)
+        self.capture_session().is_none()
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -1113,7 +1140,7 @@ mod wasapi_impl {
     /// and playback suspends `IAudioClient::Stop()` when idle.
     pub fn start_wasapi(
         shared: Arc<AudioShared>,
-        mic_tx: AsyncSender<Vec<i16>>,
+        mic_tx: AsyncSender<(u64, Vec<i16>)>,
     ) -> Option<WasapiHandle> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_event = Arc::new(EventHandle::new(true)?);
@@ -1165,7 +1192,7 @@ mod wasapi_impl {
 
     fn run_capture(
         shared: Arc<AudioShared>,
-        mic_tx: AsyncSender<Vec<i16>>,
+        mic_tx: AsyncSender<(u64, Vec<i16>)>,
         stop: Arc<AtomicBool>,
         stop_event: Arc<EventHandle>,
         reload_event: Arc<EventHandle>,
@@ -1190,6 +1217,11 @@ mod wasapi_impl {
         let mut out_16k = Vec::with_capacity(2048);
 
         while !stop.load(Ordering::Acquire) {
+            let Some(session) = shared.capture_session() else {
+                // Release the WASAPI client entirely, including the Windows mic indicator.
+                unsafe { let _ = WaitForMultipleObjects(&[stop_event.0, reload_event.0], false, 1000); }
+                continue;
+            };
             let wanted = shared
                 .input_device
                 .lock()
@@ -1279,6 +1311,9 @@ mod wasapi_impl {
                     .map_err(|e| format!("WASAPI capture SetEventHandle failed: {e}"))?;
                 let capture: IAudioCaptureClient = unsafe { client.GetService() }
                     .map_err(|e| format!("WASAPI capture GetService failed: {e}"))?;
+                if shared.capture_session() != Some(session) {
+                    return Ok(());
+                }
                 unsafe { client.Start() }
                     .map_err(|e| format!("WASAPI capture Start failed: {e}"))?;
                 let mut resampler = LinearResampler::new(fmt.rate, 16_000);
@@ -1310,8 +1345,10 @@ mod wasapi_impl {
                             }
                         }
                     }
-                    let muted = shared.is_muted();
-                    loop {
+                    if shared.capture_session() != Some(session) {
+                        break;
+                    }
+                    while shared.capture_session() == Some(session) {
                         let next = match unsafe { capture.GetNextPacketSize() } {
                             Ok(n) => n,
                             Err(e) => return Err(format!("WASAPI capture GetNextPacketSize failed: {e}")),
@@ -1328,7 +1365,7 @@ mod wasapi_impl {
                         }
                         mono_f32.clear();
                         let silent =
-                            muted || (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
+                            (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || ptr.is_null();
                         if silent {
                             mono_f32.resize(frames as usize, 0.0);
                         } else {
@@ -1346,7 +1383,7 @@ mod wasapi_impl {
                         out_16k.clear();
                         resampler.process_f32_to_i16(&mono_f32, &mut out_16k);
                         if !out_16k.is_empty() {
-                            match mic_tx.try_send(out_16k.clone()) {
+                            match mic_tx.try_send((session, out_16k.clone())) {
                                 Ok(()) | Err(TrySendError::Full(_)) => {}
                                 Err(TrySendError::Closed(_)) => {
                                     let _ = unsafe { client.Stop() };
@@ -1585,6 +1622,9 @@ mod wasapi_impl {
                         Err(e) => return Err(format!("WASAPI render GetBuffer failed: {e}")),
                     };
                     let target_gain = shared.volume();
+                    if target_gain <= 0.001 {
+                        gain_smooth = 0.0;
+                    }
                     let mut energy_sq = 0.0f32;
                     let mut had_audio = false;
                     let mut rendered_count = 0usize;

@@ -1,3 +1,4 @@
+import { BloomMenu } from "./bloom-menu/BloomMenu";
 import { Disclosure } from "../components/Disclosure";
 
 import { ButtonMaterialLayers, MaterialButton } from "../components/MaterialButton";
@@ -264,6 +265,8 @@ export function AvatarControls({
         {selectedEngine === "bloom" && (
           <p className="settings-card-subtitle">Bloom работает как отдельный нативный маскот IrisTiny на рабочем столе и продолжает отображаться при свёрнутом окне Iris.</p>
         )}
+
+        {selectedEngine === "bloom" && isDesktopApp() && <BloomMenu />}
 
         {selectedEngine === "2d" && (
           <>

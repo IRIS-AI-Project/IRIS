@@ -5,11 +5,13 @@ const CHANGED: &str = "Выделение изменилось. Скопируй
 struct Selection {
     text: String,
     replaceable: bool,
+    snapshot: Option<Snapshot>,
 }
 pub struct Source {
     pub text: String,
     pub clipboard: bool,
     target: Option<Target>,
+    snapshot: Option<Snapshot>,
 }
 impl Source {
     pub fn capture(raw: windows_sys::Win32::Foundation::HWND) -> Result<Self, String> {
@@ -17,13 +19,14 @@ impl Source {
         if window.0.is_null() || unsafe { GetForegroundWindow() } != window {
             return Err(CHANGED.into());
         }
-        let (s, target) = external_focus(window)
+        let (s, target) = capture_focus(window)
             .and_then(capture)
             .ok_or("Выделите текст в доступном поле или выберите «Из буфера».")?;
         Ok(Self {
             text: s.text,
             clipboard: false,
             target: target.filter(|_| s.replaceable),
+            snapshot: s.snapshot,
         })
     }
     pub fn clipboard() -> Result<Self, String> {
@@ -31,6 +34,7 @@ impl Source {
             text: clipboard_text().ok_or("В буфере нет подходящего текста.")?,
             clipboard: true,
             target: None,
+            snapshot: None,
         })
     }
     pub(crate) fn fragment(text: String, clipboard: bool) -> Self {
@@ -39,7 +43,23 @@ impl Source {
             text,
             clipboard,
             target: None,
+            snapshot: None,
         }
+    }
+    pub fn can_revalidate(&self) -> bool {
+        self.snapshot.is_some()
+    }
+    /// Re-read the original selection before sending it. Clipboard and manually
+    /// supplied fragments have no selection to validate and always return false.
+    /// UI Automation may block, so call this away from the UI thread.
+    pub fn still_current(&self) -> bool {
+        let Some(snapshot) = &self.snapshot else {
+            return false;
+        };
+        let Ok(current) = Self::capture(snapshot.focus().window as _) else {
+            return false;
+        };
+        current.text == self.text && current.snapshot.as_ref() == Some(snapshot)
     }
     pub fn replaceable(&self) -> bool {
         self.target.is_some()
@@ -90,6 +110,33 @@ pub struct Focus {
     thread: u32,
     process: u32,
     window_process: u32,
+}
+
+#[derive(PartialEq, Eq)]
+enum Snapshot {
+    Native {
+        focus: Focus,
+        range: Range<usize>,
+        field_hash: u64,
+    },
+    Automation {
+        focus: Focus,
+        identity: AutomationIdentity,
+    },
+}
+impl Snapshot {
+    fn focus(&self) -> Focus {
+        match self {
+            Self::Native { focus, .. } | Self::Automation { focus, .. } => *focus,
+        }
+    }
+}
+#[derive(PartialEq, Eq)]
+struct AutomationIdentity {
+    provider_id: Vec<i32>,
+    enclosing_id: Vec<i32>,
+    prefix_len: usize,
+    prefix_hash: u64,
 }
 
 pub struct Target {
@@ -231,6 +278,28 @@ fn external_focus(window: HWND) -> Option<Focus> {
     })
 }
 
+fn capture_focus(window: HWND) -> Option<Focus> {
+    let mut process = 0;
+    let thread = unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    if thread == 0 || process == std::process::id() {
+        return None;
+    }
+    // Some hosts briefly have no focused child while exposing their editor.
+    // Retry only that case, and stop immediately if the foreground changes.
+    for delay in [0, 20, 55, 100] {
+        if delay != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        if unsafe { GetForegroundWindow() } != window {
+            return None;
+        }
+        if let Some(focus) = external_focus(window) {
+            return Some(focus);
+        }
+    }
+    None
+}
+
 fn same_field(focus: Focus) -> bool {
     let field = handle(focus.field);
     let window = handle(focus.window);
@@ -297,18 +366,32 @@ fn edit_units(text: &str, rich: bool) -> Vec<u16> {
         .collect()
 }
 
-fn edit_style(field: HWND) -> Option<i32> {
-    if !is_edit(field) || !unsafe { IsWindowUnicode(field).as_bool() } {
+fn password_state_is_safe(style: i32, password_char: Option<usize>) -> bool {
+    style & ES_PASSWORD == 0 && password_char == Some(0)
+}
+fn safe_edit_style(field: HWND) -> Option<i32> {
+    if !is_edit(field) {
         return None;
     }
     let style = unsafe { GetWindowLongW(field, GWL_STYLE) };
-    if style & ES_PASSWORD != 0 || send(field, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
+    // Fail closed if the password state cannot be read. In particular, UIA
+    // must never be used to bypass a protected native Edit control.
+    let password_char = if style & ES_PASSWORD == 0 {
+        send(field, EM_GETPASSWORDCHAR, 0, 0)
+    } else {
+        None
+    };
+    if !password_state_is_safe(style, password_char) {
         return None;
     }
     Some(style)
 }
+fn edit_style(field: HWND) -> Option<i32> {
+    let style = safe_edit_style(field)?;
+    unsafe { IsWindowUnicode(field).as_bool() }.then_some(style)
+}
 
-fn range(field: HWND) -> Option<Range<usize>> {
+fn native_range(field: HWND) -> Option<Range<usize>> {
     let mut start = 0u32;
     let mut end = 0u32;
     send(
@@ -317,7 +400,10 @@ fn range(field: HWND) -> Option<Range<usize>> {
         (&mut start as *mut u32) as usize,
         (&mut end as *mut u32) as isize,
     )?;
-    let selection = start as usize..end as usize;
+    Some(start as usize..end as usize)
+}
+fn range(field: HWND) -> Option<Range<usize>> {
+    let selection = native_range(field)?;
     (!selection.is_empty() && selection.len() <= MAX_SELECTED).then_some(selection)
 }
 
@@ -349,27 +435,62 @@ fn capture(focus: Focus) -> Option<(Selection, Option<Target>)> {
         return None;
     }
     let field = handle(focus.field);
+    let mut native_allows_replace = true;
     if is_edit(field) {
-        let style = edit_style(field)?;
-        let selected = range(field)?;
-        let full = value(field)?;
-        if !same_field(focus) || range(field)? != selected {
-            return None;
+        let style = safe_edit_style(field)?;
+        native_allows_replace =
+            style & ES_READONLY == 0 && unsafe { IsWindowEnabled(field).as_bool() };
+        // A collapsed or oversized selection is definitive. Do not look for
+        // an unrelated selection in an ancestor's accessibility tree.
+        if let Some(selected) = native_range(field) {
+            if selected.is_empty() || selected.len() > MAX_SELECTED {
+                return None;
+            }
+            if unsafe { IsWindowUnicode(field).as_bool() }
+                && let Some(full) = value(field)
+            {
+                if !same_field(focus) {
+                    return None;
+                }
+                if let Some(current) = native_range(field) {
+                    if current != selected {
+                        return None;
+                    }
+                    if let Some(original) = full.get(selected.clone())
+                        && let Ok(text) = String::from_utf16(original)
+                    {
+                        if text.trim().is_empty() {
+                            return None;
+                        }
+                        let field_hash = fingerprint(&full);
+                        let replaceable =
+                            style & ES_READONLY == 0 && unsafe { IsWindowEnabled(field).as_bool() };
+                        let snapshot = Some(Snapshot::Native {
+                            focus,
+                            range: selected.clone(),
+                            field_hash,
+                        });
+                        let target = replaceable.then(|| Target {
+                            focus,
+                            range: selected,
+                            original: original.to_vec(),
+                            field_hash,
+                            automation: None,
+                        });
+                        return Some((
+                            Selection {
+                                text,
+                                replaceable,
+                                snapshot,
+                            },
+                            target,
+                        ));
+                    }
+                }
+            }
         }
-        let original = full.get(selected.clone())?.to_vec();
-        let text = String::from_utf16(&original).ok()?;
-        if text.trim().is_empty() {
-            return None;
-        }
-        let replaceable = style & ES_READONLY == 0 && unsafe { IsWindowEnabled(field).as_bool() };
-        let target = replaceable.then(|| Target {
-            focus,
-            range: selected,
-            original,
-            field_hash: fingerprint(&full),
-            automation: None,
-        });
-        return Some((Selection { text, replaceable }, target));
+        // The native read failed for a non-password control. Try UIA, which
+        // can expose a selection even when the native Edit API is incomplete.
     }
 
     let (_apartment, client) = automation()?;
@@ -382,17 +503,30 @@ fn capture(focus: Focus) -> Option<(Selection, Option<Target>)> {
         std::thread::sleep(std::time::Duration::from_millis(delay));
         found = automation_selection(focus, &client);
     }
-    let (text, automation) = found?;
-    let automation = automation.map(|(saved, _)| saved);
+    let found = found?;
+    let snapshot = found
+        .identity
+        .map(|identity| Snapshot::Automation { focus, identity });
+    let automation = found
+        .target
+        .filter(|_| native_allows_replace)
+        .map(|(saved, _)| saved);
     let replaceable = automation.is_some();
     let target = automation.map(|automation| Target {
         focus,
         range: 0..0,
-        original: text.encode_utf16().collect(),
+        original: found.text.encode_utf16().collect(),
         field_hash: 0,
         automation: Some(automation),
     });
-    same_field(focus).then_some((Selection { text, replaceable }, target))
+    same_field(focus).then_some((
+        Selection {
+            text: found.text,
+            replaceable,
+            snapshot,
+        },
+        target,
+    ))
 }
 
 pub fn clipboard_text() -> Option<String> {
@@ -432,7 +566,11 @@ pub fn clipboard_text() -> Option<String> {
     None
 }
 
-type AccessibleSelection = (String, Option<(AutomationTarget, IUIAutomationElement)>);
+struct AccessibleSelection {
+    text: String,
+    identity: Option<AutomationIdentity>,
+    target: Option<(AutomationTarget, IUIAutomationElement)>,
+}
 fn automation_selection(focus: Focus, automation: &IUIAutomation2) -> Option<AccessibleSelection> {
     find_element(automation, focus, |element| unsafe {
         let pattern: IUIAutomationTextPattern =
@@ -442,25 +580,44 @@ fn automation_selection(focus: Focus, automation: &IUIAutomation2) -> Option<Acc
             return None;
         }
         let range = selected.GetElement(0).ok()?;
+        let enclosing = range.GetEnclosingElement().ok()?;
+        if enclosing.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
         let text = String::from_utf16(&range.GetText(MAX_SELECTED as i32 + 1).ok()?).ok()?;
         if text.trim().is_empty() || text.encode_utf16().count() > MAX_SELECTED {
             return None;
         }
-        if range
-            .GetEnclosingElement()
-            .ok()?
-            .CurrentIsPassword()
-            .ok()?
-            .as_bool()
-        {
-            return None;
-        }
+        // Even read-only selections need an identity. The prefix distinguishes
+        // identical text selected at different positions in the same provider.
+        let identity = (|| {
+            let provider_id = runtime_id(element)?;
+            let enclosing_id = runtime_id(&enclosing)?;
+            let prefix = pattern.DocumentRange().ok()?;
+            prefix
+                .MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    &range,
+                    TextPatternRangeEndpoint_Start,
+                )
+                .ok()?;
+            let prefix = prefix.GetText(MAX_FIELD as i32 + 1).ok()?;
+            if prefix.len() > MAX_FIELD {
+                return None;
+            }
+            Some(AutomationIdentity {
+                provider_id,
+                enclosing_id,
+                prefix_len: prefix.len(),
+                prefix_hash: fingerprint(&prefix),
+            })
+        })();
         let target = (|| {
             // Browser selection often belongs to the document's TextPattern,
             // while ValuePattern belongs to the enclosing input or textarea.
             let walker = automation.RawViewWalker().ok()?;
             let provider_id = runtime_id(element)?;
-            let mut field = range.GetEnclosingElement().ok()?;
+            let mut field = enclosing.clone();
             let mut value = None;
             for _ in 0..16 {
                 if field.CurrentIsPassword().ok()?.as_bool() {
@@ -523,7 +680,11 @@ fn automation_selection(focus: Focus, automation: &IUIAutomation2) -> Option<Acc
                 field,
             ))
         })();
-        Some((text, target))
+        Some(AccessibleSelection {
+            text,
+            identity,
+            target,
+        })
     })
 }
 
@@ -537,13 +698,16 @@ fn replace_automation(
         return Err(CHANGED.into());
     }
     let (_apartment, automation) = automation().ok_or(CHANGED)?;
-    let (selected, current) = automation_selection(target.focus, &automation).ok_or(CHANGED)?;
-    let (now, element) = current.ok_or(CHANGED)?;
+    let selected = automation_selection(target.focus, &automation).ok_or(CHANGED)?;
+    let (now, element) = selected.target.ok_or(CHANGED)?;
     unsafe {
         let value: IUIAutomationValuePattern = element
             .GetCurrentPatternAs(UIA_ValuePatternId)
             .map_err(|_| CHANGED)?;
-        if selected.encode_utf16().ne(target.original.iter().copied())
+        if selected
+            .text
+            .encode_utf16()
+            .ne(target.original.iter().copied())
             || now.runtime_id != saved.runtime_id
             || now.full != saved.full
             || now.prefix != saved.prefix
@@ -635,6 +799,15 @@ fn replace(target: &Target, text: &str, still_authorized: impl Fn() -> bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+    use windows::{
+        Win32::UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus},
+        core::w,
+    };
     #[test]
     fn native_offsets_count_paragraphs_and_surrogates() {
         let text = "a\r\n😀b";
@@ -653,8 +826,270 @@ mod tests {
             text: "hello".into(),
             clipboard: false,
             target: None,
+            snapshot: None,
         };
         assert!(!source.replaceable());
         assert!(source.replace("world").is_err());
+        assert!(!source.still_current());
+        assert!(!Source::fragment("hello".into(), false).still_current());
+    }
+    #[test]
+    fn password_checks_fail_closed() {
+        assert!(password_state_is_safe(0, Some(0)));
+        assert!(!password_state_is_safe(ES_PASSWORD, Some(0)));
+        assert!(!password_state_is_safe(0, Some('*' as usize)));
+        assert!(!password_state_is_safe(0, None));
+    }
+    #[test]
+    fn snapshots_distinguish_fields_ranges_and_providers() {
+        let focus = Focus {
+            window: 1,
+            field: 2,
+            thread: 3,
+            process: 4,
+            window_process: 4,
+        };
+        let native = |focus, range, field_hash| Snapshot::Native {
+            focus,
+            range,
+            field_hash,
+        };
+        assert!(native(focus, 1..3, 5) == native(focus, 1..3, 5));
+        assert!(native(focus, 1..3, 5) != native(focus, 4..6, 5));
+        assert!(native(focus, 1..3, 5) != native(Focus { field: 9, ..focus }, 1..3, 5));
+        assert!(native(focus, 1..3, 5) != native(focus, 1..3, 6));
+        let automation = |prefix_hash| Snapshot::Automation {
+            focus,
+            identity: AutomationIdentity {
+                provider_id: vec![1],
+                enclosing_id: vec![2],
+                prefix_len: 4,
+                prefix_hash,
+            },
+        };
+        assert!(automation(1) == automation(1));
+        assert!(automation(1) != automation(2));
+        assert!(automation(1) != native(focus, 1..3, 5));
+    }
+
+    // Interactive only. The child owns the windows so that capture exercises
+    // the same cross-process focus checks as a real application.
+    #[test]
+    #[ignore = "Window fixture for selection validation"]
+    fn interactive_selection_fixture() {
+        unsafe {
+            let root = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Iris Tiny selection test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                360,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let field = |style| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("Edit"),
+                    w!("До Срок 18 мая После"),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style as u32),
+                    0,
+                    0,
+                    300,
+                    30,
+                    Some(root),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let writable = field(0);
+            let readonly = field(ES_READONLY);
+            let password = field(ES_PASSWORD);
+            if std::env::var_os("IRIS_TINY_HIDDEN_SELECTION_FIXTURE").is_none() {
+                let _ = ShowWindow(root, SW_SHOW);
+                let _ = SetForegroundWindow(root);
+                let _ = SetFocus(Some(writable));
+            }
+            send(handle(writable.0 as usize), EM_SETSEL, 3, 14).unwrap();
+            send(handle(readonly.0 as usize), EM_SETSEL, 3, 14).unwrap();
+            send(handle(password.0 as usize), EM_SETSEL, 3, 14).unwrap();
+            println!(
+                "fixture:{}:{}:{}:{}",
+                root.0 as usize, writable.0 as usize, readonly.0 as usize, password.0 as usize
+            );
+            std::io::stdout().flush().unwrap();
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                match message.message {
+                    m if m == WM_APP + 1 => {
+                        let _ = SetFocus(Some(readonly));
+                    }
+                    m if m == WM_APP + 2 => {
+                        let _ = SetFocus(Some(password));
+                    }
+                    _ => {
+                        DispatchMessageW(&message);
+                    }
+                }
+            }
+        }
+    }
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    #[test]
+    #[ignore = "Creates hidden cross-process Windows controls"]
+    fn selection_is_current_only_for_the_original_field_and_range() {
+        // The fixture stays hidden. Production foreground and focus checks
+        // remain active and must reject it; no user window is activated.
+        let mut fixture = Fixture(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "selection::tests::interactive_selection_fixture",
+                    "--nocapture",
+                ])
+                .env("IRIS_TINY_HIDDEN_SELECTION_FIXTURE", "1")
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let handles: Vec<usize> = BufReader::new(fixture.0.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| {
+                let line = line.ok()?;
+                let (_, values) = line.split_once("fixture:")?;
+                values.split(':').map(|value| value.parse().ok()).collect()
+            })
+            .expect("Fixture did not expose its windows");
+        let root = handle(handles[0]);
+        let field = handle(handles[1]);
+        let mut process = 0;
+        let thread = unsafe { GetWindowThreadProcessId(field, Some(&mut process)) };
+        assert_ne!(thread, 0);
+        let focus = Focus {
+            window: handles[0],
+            field: handles[1],
+            thread,
+            process,
+            window_process: process,
+        };
+        assert!(safe_edit_style(field).is_some());
+        assert!(safe_edit_style(handle(handles[2])).is_some_and(|s| s & ES_READONLY != 0));
+        assert!(safe_edit_style(handle(handles[3])).is_none());
+        let selected = range(field).unwrap();
+        let full = value(field).unwrap();
+        let original = full.get(selected.clone()).unwrap().to_vec();
+        assert_eq!(String::from_utf16(&original).unwrap(), "Срок 18 мая");
+        let target = Target {
+            focus,
+            range: selected.clone(),
+            original,
+            field_hash: fingerprint(&full),
+            automation: None,
+        };
+        // An inactive field can be read by the fixture, but cannot authorize
+        // production capture or replacement.
+        assert!(!same_field(focus));
+        assert!(Source::capture(root.0 as _).is_err());
+        assert!(replace(&target, "Другое", || true).is_err());
+        send(field, EM_SETSEL, 3, 6).unwrap();
+        assert_ne!(range(field).as_ref(), Some(&selected));
+        assert!(replace(&target, "Другое", || true).is_err());
+        assert_eq!(value(field).as_ref(), Some(&full));
+    }
+
+    #[test]
+    #[ignore = "Requires an interactive Windows desktop and foreground access"]
+    fn manual_foreground_capture_and_replacement() {
+        let mut fixture = Fixture(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "selection::tests::interactive_selection_fixture",
+                    "--nocapture",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let handles: Vec<usize> = BufReader::new(fixture.0.stdout.take().unwrap())
+            .lines()
+            .find_map(|line| {
+                let line = line.ok()?;
+                let (_, values) = line.split_once("fixture:")?;
+                values.split(':').map(|value| value.parse().ok()).collect()
+            })
+            .expect("Fixture did not expose its windows");
+        let root = handle(handles[0]);
+        let wait_for = |condition: &mut dyn FnMut() -> bool| {
+            let started = Instant::now();
+            while !condition() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "Fixture did not gain focus"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(&mut || unsafe { GetForegroundWindow() == root });
+        let source = Source::capture(root.0 as _).unwrap();
+        assert_eq!(source.text, "Срок 18 мая");
+        assert!(source.replaceable() && source.still_current());
+        {
+            let focus = external_focus(root).unwrap();
+            let (_apartment, client) = automation().unwrap();
+            let accessible = automation_selection(focus, &client).unwrap();
+            assert_eq!(accessible.text, source.text);
+            assert!(accessible.identity.is_some());
+        }
+        send(handle(handles[1]), EM_SETSEL, 3, 6).unwrap();
+        assert!(!source.still_current());
+        assert!(source.replace("Замена").is_err());
+        send(handle(handles[1]), EM_SETSEL, 3, 14).unwrap();
+        source.replace("Новый срок").unwrap();
+        assert_eq!(
+            String::from_utf16(&value(handle(handles[1])).unwrap()).unwrap(),
+            "До Новый срок После"
+        );
+        unsafe {
+            PostMessageW(Some(root), WM_APP + 1, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        wait_for(&mut || external_focus(root).is_some_and(|f| f.field == handles[2]));
+        send(handle(handles[2]), EM_SETSEL, 3, 14).unwrap();
+        let readonly = Source::capture(root.0 as _).unwrap();
+        assert!(readonly.still_current());
+        assert!(!readonly.replaceable() && readonly.replace("x").is_err());
+        {
+            let focus = external_focus(root).unwrap();
+            let (_apartment, client) = automation().unwrap();
+            let accessible = automation_selection(focus, &client).unwrap();
+            assert!(accessible.identity.is_some() && accessible.target.is_none());
+        }
+        unsafe {
+            PostMessageW(Some(root), WM_APP + 2, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        wait_for(&mut || external_focus(root).is_some_and(|f| f.field == handles[3]));
+        assert!(!readonly.still_current());
+        assert!(Source::capture(root.0 as _).is_err());
+        {
+            let focus = external_focus(root).unwrap();
+            let (_apartment, client) = automation().unwrap();
+            assert!(automation_selection(focus, &client).is_none());
+        }
     }
 }

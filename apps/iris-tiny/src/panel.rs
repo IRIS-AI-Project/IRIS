@@ -23,6 +23,7 @@ pub struct Panel {
     feedback: Feedback,
     image: Option<Bitmap>,
     labels: Vec<u8>,
+    highlights: Vec<u8>,
     dpi: u32,
     position: POINT,
     offset: i32,
@@ -49,6 +50,7 @@ impl Panel {
             feedback: Feedback::default(),
             image: None,
             labels: Vec::new(),
+            highlights: Vec::new(),
             dpi: 0,
             position: POINT::default(),
             offset: 0,
@@ -243,7 +245,18 @@ impl Panel {
                 SaveDC(dc);
                 IntersectClipRect(dc, p(16), p(16), p(304), p(126));
                 area.bottom = measure.bottom.max(area.bottom);
-                DrawTextW(dc, msg.as_ptr(), -1, &mut area, flags);
+                if let Some(original) = self.feedback.original.as_deref() {
+                    draw_preview(
+                        dc,
+                        &self.feedback.text,
+                        original,
+                        area.left,
+                        area.top,
+                        area.right,
+                    );
+                } else {
+                    DrawTextW(dc, msg.as_ptr(), -1, &mut area, flags);
+                }
                 RestoreDC(dc, -1);
                 SelectObject(dc, prev);
                 DeleteObject(font);
@@ -270,7 +283,18 @@ impl Panel {
             unsafe {
                 GdiFlush();
             }
-            self.labels = image.pixels().iter().map(|pixel| *pixel as u8).collect();
+            // Preview text is painted red in the mask so its coverage can be
+            // recovered independently of the white text.
+            self.highlights = image
+                .pixels()
+                .iter()
+                .map(|pixel| (((*pixel >> 16) & 255) as u8).saturating_sub(*pixel as u8))
+                .collect();
+            self.labels = image
+                .pixels()
+                .iter()
+                .map(|pixel| (*pixel as u8).max(((*pixel >> 16) & 255) as u8))
+                .collect();
         }
         let buf = image.pixels();
         glass::surface(buf, w, h, self.dpi, 0.86, false);
@@ -296,7 +320,9 @@ impl Panel {
                 continue;
             }
             let a = u32::from(alpha);
-            let foreground = if primary.is_some_and(|[left, top, right, bottom]| {
+            let foreground = if self.highlights[index] > 0 && !self.contrast {
+                rgb(224, 199, 255)
+            } else if primary.is_some_and(|[left, top, right, bottom]| {
                 let (x, y) = ((index % w) as i32, (index / w) as i32);
                 (left..right).contains(&x) && (top..bottom).contains(&y)
             }) {
@@ -420,6 +446,157 @@ pub fn pixels(value: i32, dpi: u32) -> i32 {
 
 pub fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     u32::from(red) | u32::from(green) << 8 | u32::from(blue) << 16
+}
+
+// Keep byte ranges so UTF-8 words can be compared without changing the text.
+fn preview_words(text: &str) -> Vec<(usize, &str)> {
+    let mut words = Vec::new();
+    let mut start = None;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(from) = start.take() {
+                words.push((from, &text[from..i]));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(from) = start {
+        words.push((from, &text[from..]));
+    }
+    words
+}
+
+fn changed_preview_words(original: &str, result: &str) -> Vec<bool> {
+    let before = preview_words(original);
+    let after = preview_words(result);
+    let mut changed = vec![true; after.len()];
+    // Bound the comparison for long documents. Preserve common ends in that case.
+    if (before.len() + 1).saturating_mul(after.len() + 1) > 250_000 {
+        let prefix = before
+            .iter()
+            .zip(&after)
+            .take_while(|(a, b)| a.1 == b.1)
+            .count();
+        let suffix = before[prefix..]
+            .iter()
+            .rev()
+            .zip(after[prefix..].iter().rev())
+            .take_while(|(a, b)| a.1 == b.1)
+            .count();
+        changed[..prefix].fill(false);
+        changed[after.len() - suffix..].fill(false);
+        return changed;
+    }
+    let width = after.len() + 1;
+    let mut lengths = vec![0u32; (before.len() + 1) * width];
+    for i in (0..before.len()).rev() {
+        for j in (0..after.len()).rev() {
+            lengths[i * width + j] = if before[i].1 == after[j].1 {
+                1 + lengths[(i + 1) * width + j + 1]
+            } else {
+                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < before.len() && j < after.len() {
+        if before[i].1 == after[j].1 {
+            changed[j] = false;
+            i += 1;
+            j += 1;
+        } else if lengths[(i + 1) * width + j] >= lengths[i * width + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    changed
+}
+
+unsafe fn draw_preview(dc: HDC, text: &str, original: &str, left: i32, top: i32, right: i32) {
+    let words = preview_words(text);
+    let changed = changed_preview_words(original, text);
+    unsafe {
+        let mut metrics: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut metrics);
+        let line = metrics.tmHeight.max(1);
+        let width = |s: &[u16]| {
+            let mut size = SIZE::default();
+            GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut size);
+            size.cx
+        };
+        let (mut x, mut y, mut end) = (left, top, 0);
+        for (index, &(start, word)) in words.iter().enumerate() {
+            for ch in text[end..start].chars() {
+                match ch {
+                    '\r' => {}
+                    '\n' => {
+                        x = left;
+                        y += line;
+                    }
+                    '\t' => {
+                        x += width(&[32, 32, 32, 32]);
+                    }
+                    _ => {
+                        let mut buf = [0; 2];
+                        let units = ch.encode_utf16(&mut buf);
+                        SetTextColor(dc, 0xffffff);
+                        TextOutW(dc, x, y, units.as_ptr(), units.len() as i32);
+                        x += width(units);
+                    }
+                }
+            }
+            let units: Vec<u16> = word.encode_utf16().collect();
+            let word_width = width(&units);
+            if x > left && x + word_width > right {
+                x = left;
+                y += line;
+            }
+            SetTextColor(
+                dc,
+                if changed[index] {
+                    rgb(255, 0, 0)
+                } else {
+                    0xffffff
+                },
+            );
+            if word_width <= right - left {
+                TextOutW(dc, x, y, units.as_ptr(), units.len() as i32);
+                x += word_width;
+            } else {
+                for ch in word.chars() {
+                    let mut buf = [0; 2];
+                    let units = ch.encode_utf16(&mut buf);
+                    let w = width(units);
+                    if x > left && x + w > right {
+                        x = left;
+                        y += line;
+                    }
+                    TextOutW(dc, x, y, units.as_ptr(), units.len() as i32);
+                    x += w;
+                }
+            }
+            end = start + word.len();
+        }
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::changed_preview_words;
+
+    #[test]
+    fn highlights_insertions_and_changes_without_marking_unchanged_words() {
+        assert_eq!(
+            changed_preview_words("Я освобажусь через пол часа", "Я освобожусь через полчаса"),
+            vec![false, true, false, true]
+        );
+        assert_eq!(
+            changed_preview_words("один\nдва", "один\nдва"),
+            vec![false, false]
+        );
+    }
 }
 
 pub(crate) fn text_with_face(

@@ -240,7 +240,25 @@ impl VoiceRuntime {
     }
 
     pub fn set_phase(&self, phase: IrisBloomPhase, iris_speaking: bool) {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.publish_phase(phase, iris_speaking, false);
+    }
+
+    pub fn user_speech_started(&self) {
+        self.publish_phase(IrisBloomPhase::Listening, false, true);
+    }
+
+    pub fn user_speech_ended(&self) {
+        self.phase_tx.send_if_modified(|s| {
+            if !s.user_speaking {
+                return false;
+            }
+            s.user_speaking = false;
+            s.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            true
+        });
+    }
+
+    fn publish_phase(&self, phase: IrisBloomPhase, iris_speaking: bool, user_speaking: bool) {
         let (speech_segment_id, speech_text, speech_duration_ms) = self
             .current_speech
             .lock()
@@ -248,24 +266,120 @@ impl VoiceRuntime {
             .and_then(|g| g.clone())
             .map(|(id, text, dur)| (id, Some(text), dur))
             .unwrap_or((0, None, 0));
-        let state = IrisBloomState {
-            phase,
-            iris_speaking,
-            voice_active: self.is_any_voice_active(),
-            muted: self.shared.is_muted(),
-            speech_energy: self.shared.speech_energy(),
-            generation,
-            speech_text,
-            speech_duration_ms,
-            speech_segment_id,
-        };
-        let _ = self.phase_tx.send(state);
+        self.phase_tx.send_modify(|s| {
+            s.phase = phase;
+            s.iris_speaking = iris_speaking;
+            s.user_speaking = user_speaking && !self.shared.is_muted();
+            s.voice_active = self.is_any_voice_active();
+            s.native_voice_active = self.active.load(Ordering::Acquire);
+            s.muted = self.shared.is_muted();
+            s.sound_muted = self.shared.sound_muted();
+            s.speech_energy = if iris_speaking {
+                self.shared.speech_energy()
+            } else {
+                0.
+            };
+            s.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            s.speech_text = speech_text;
+            s.speech_duration_ms = speech_duration_ms;
+            s.speech_segment_id = speech_segment_id;
+            if user_speaking
+                || matches!(
+                    phase,
+                    IrisBloomPhase::Processing | IrisBloomPhase::Sleeping | IrisBloomPhase::Interrupted
+                )
+            {
+                s.emotion = None;
+            }
+        });
+    }
+
+    pub fn express(self: &Arc<Self>, name: &str, intensity: f64) {
+        let name = crate::character_state::canonical_emotion(name);
+        let mut id = 0;
+        self.phase_tx.send_modify(|s| {
+            id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            s.generation = id;
+            s.emotion = (name != "neutral").then(|| iris_ipc::BloomEmotion {
+                id,
+                name: name.into(),
+                intensity: intensity.clamp(0., 1.) as f32,
+            });
+        });
+        if name == "neutral" {
+            return;
+        }
+        // Text answers also have an expression. Expire it even if no voice
+        // transition follows, without clearing a newer reply.
+        let voice = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            if let Some(voice) = voice.upgrade() {
+                voice.phase_tx.send_if_modified(|s| {
+                    if s.emotion.as_ref().is_none_or(|e| e.id != id) {
+                        return false;
+                    }
+                    s.emotion = None;
+                    s.generation = voice.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                    true
+                });
+            }
+        });
+    }
+
+    fn refresh_speech_energy(&self) {
+        // The render thread only writes the RMS atomic. Never serialize
+        // frames or take the watch lock on the audio thread.
+        if self.phase_tx.receiver_count() <= 1 {
+            return;
+        }
+        let rms = self.shared.speech_energy();
+        self.phase_tx.send_if_modified(|s| {
+            if !s.iris_speaking || (s.speech_energy - rms).abs() < 0.005 {
+                return false;
+            }
+            s.speech_energy = rms;
+            s.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            true
+        });
+    }
+
+    // Audio events arrive on a different task from VAD. An old interruption
+    // must not replace the new speaker's listening or processing pose.
+    pub fn finish_playback(&self, interrupted: bool) {
+        self.clear_speech_segment(interrupted);
+        self.phase_tx.send_if_modified(|s| {
+            if interrupted {
+                s.speech_segment_id = 0;
+                s.speech_text = None;
+                s.speech_duration_ms = 0;
+            }
+            if !s.iris_speaking && !interrupted {
+                return false;
+            }
+            if s.iris_speaking {
+                s.phase = if interrupted {
+                    s.emotion = None;
+                    IrisBloomPhase::Interrupted
+                } else if self.is_any_voice_active() {
+                    IrisBloomPhase::Listening
+                } else {
+                    IrisBloomPhase::Idle
+                };
+                s.iris_speaking = false;
+                s.speech_energy = 0.;
+            }
+            s.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+            true
+        });
     }
 
     pub fn bloom_state(&self) -> IrisBloomState {
         let mut s = self.phase_rx.borrow().clone();
         s.voice_active = self.is_any_voice_active();
+        s.native_voice_active = self.active.load(Ordering::Acquire);
         s.muted = self.shared.is_muted();
+        s.sound_muted = self.shared.sound_muted();
         s.iris_speaking = self.shared.is_speaking() || self.browser_speaking.load(Ordering::Acquire);
         s.speech_energy = self.shared.speech_energy();
         if let Ok(g) = self.current_speech.lock() {
@@ -303,6 +417,8 @@ impl VoiceRuntime {
         json!({
             "active": state.voice_active,
             "muted": state.muted,
+            "native_voice_active": state.native_voice_active,
+            "sound_muted": state.sound_muted,
             "volume": self.shared.volume(),
             "phase": state.phase,
             "iris_speaking": state.iris_speaking,
@@ -379,6 +495,15 @@ impl VoiceRuntime {
         }
         if let Some(vol) = settings["voice_volume"].as_f64() {
             self.shared.set_volume(vol as f32);
+            self.phase_tx.send_if_modified(|state| {
+                let muted = self.shared.sound_muted();
+                if state.sound_muted == muted {
+                    return false;
+                }
+                state.sound_muted = muted;
+                state.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                true
+            });
         }
         if apply_mute {
             if let Some(muted) = settings["voice_muted"].as_bool() {
@@ -388,12 +513,20 @@ impl VoiceRuntime {
     }
 
     fn set_muted(&self, muted: bool) {
-        self.shared.set_muted(muted);
+        if self.shared.set_muted(muted) {
+            #[cfg(windows)]
+            if let Ok(guard) = self.wasapi.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    handle.reload_capture();
+                }
+            }
+        }
         self.phase_tx.send_if_modified(|state| {
             if state.muted == muted {
                 return false;
             }
             state.muted = muted;
+            if muted { state.user_speaking = false; }
             state.generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
             true
         });
@@ -683,6 +816,20 @@ impl VoiceInput {
                 _ => None,
             })
             .collect())
+    }
+
+    fn discard_capture(&mut self) {
+        if let Some(task) = self.prefix.take() {
+            task.abort();
+        }
+        self.audio.clear();
+        self.pending.clear();
+        self.first = true;
+        self.speech = false;
+        self.onset = 0;
+        self.silence = 0;
+        self.checked = false;
+        self.next_prefix = 28 * 32000;
     }
 
     pub async fn feed_detailed(&mut self, data: &[u8]) -> Result<Vec<FeedEvent>> {
@@ -1074,7 +1221,6 @@ impl Core {
             playback_epoch,
         );
         if enqueued {
-            self.voice.set_phase(IrisBloomPhase::Speaking, true);
             Ok(Some(started_at.elapsed().as_millis() as u64))
         } else {
             Ok(None)
@@ -1135,19 +1281,24 @@ impl Core {
             d.last_stage = Some("native_voice_started".into());
             d.last_error = None;
         });
-        self.voice.active.store(true, Ordering::Release);
-        self.voice.set_phase(IrisBloomPhase::Listening, false);
-
         #[cfg(windows)]
-        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(32);
+        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<(u64, Vec<i16>)>(32);
         #[cfg(windows)]
         {
-            let handle = audio::start_wasapi(self.voice.shared.clone(), mic_tx)
-                .context("Could not start native WASAPI audio engine")?;
+            let handle = match audio::start_wasapi(self.voice.shared.clone(), mic_tx) {
+                Some(handle) => handle,
+                None => {
+                    self.voice.stop();
+                    return None.context("Could not start native WASAPI audio engine");
+                }
+            };
             if let Ok(mut w) = self.voice.wasapi.lock() {
                 *w = Some(handle);
             }
         }
+
+        self.voice.active.store(true, Ordering::Release);
+        self.voice.set_phase(IrisBloomPhase::Listening, false);
 
         let core = self.clone();
         let event_token = token.clone();
@@ -1157,6 +1308,8 @@ impl Core {
             loop {
                 tokio::select! {
                     _ = event_token.cancelled() => break,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
+                        if core.voice.phase_rx.borrow().iris_speaking => core.voice.refresh_speech_energy(),
                     ev = audio_events.recv() => match ev {
                         Ok(AudioEvent::PlaybackStarted { utterance_id }) => {
                             core.voice.set_phase(IrisBloomPhase::Speaking, true);
@@ -1178,18 +1331,11 @@ impl Core {
                             );
                         }
                         Ok(AudioEvent::PlaybackFinished { utterance_id }) => {
-                            core.voice.clear_speech_segment(false);
-                            let next = if core.voice.active.load(Ordering::Acquire) {
-                                IrisBloomPhase::Listening
-                            } else {
-                                IrisBloomPhase::Idle
-                            };
-                            core.voice.set_phase(next, false);
+                            core.voice.finish_playback(false);
                             core.events.publish("voice.playback_finished", "info", "Native playback finished", json!({"session_id": event_session, "utterance_id": utterance_id}));
                         }
                         Ok(AudioEvent::PlaybackInterrupted { utterance_id }) => {
-                            core.voice.clear_speech_segment(true);
-                            core.voice.set_phase(IrisBloomPhase::Interrupted, false);
+                            core.voice.finish_playback(true);
                             core.events.publish("voice.playback_interrupted", "info", "Native playback interrupted", json!({"session_id": event_session, "utterance_id": utterance_id}));
                         }
                         Ok(AudioEvent::DeviceChanged { kind, detail }) => {
@@ -1223,14 +1369,22 @@ impl Core {
                 let mut pending_samples = 0u64;
                 let mut pending_non_silent = 0u64;
                 while !loop_token.is_cancelled() {
-                    let mut samples = tokio::select! {
+                    let (capture_session, mut samples) = tokio::select! {
+                        biased;
+                        _ = core.voice.shared.capture_changed.notified() => {
+                            input.discard_capture();
+                            dsp = AudioDsp::new(16_000);
+                            barge_in_frames = 0;
+                            core.voice.user_speech_ended();
+                            continue;
+                        }
                         _ = loop_token.cancelled() => break,
                         msg = mic_rx.recv() => match msg {
                             Some(s) => s,
                             None => break,
                         }
                     };
-                    if samples.is_empty() {
+                    if core.voice.shared.capture_session() != Some(capture_session) || samples.is_empty() {
                         continue;
                     }
                     let dsp_cfg = core.voice.shared.dsp_settings();
@@ -1302,8 +1456,14 @@ impl Core {
                     for s in &samples {
                         pcm_bytes.extend_from_slice(&s.to_le_bytes());
                     }
-                    match input.feed_detailed(&pcm_bytes).await {
+                    let was_speaking = input.speaking();
+                    let outcome = input.feed_detailed(&pcm_bytes).await;
+                    if core.voice.shared.capture_session() != Some(capture_session) {
+                        continue;
+                    }
+                    match outcome {
                         Ok(events) => {
+                            let ended = !input.speaking() && (was_speaking || !events.is_empty());
                             for ev in events {
                                 match ev {
                                     FeedEvent::SpeechStarted => {
@@ -1315,7 +1475,7 @@ impl Core {
                                             d.speech_starts += 1;
                                             d.last_stage = Some("speech_started".into());
                                         });
-                                        core.voice.set_phase(IrisBloomPhase::Listening, false);
+                                        core.voice.user_speech_started();
                                         core.events.publish(
                                             "voice.speech_started",
                                             "info",
@@ -1383,6 +1543,9 @@ impl Core {
                                         );
                                     }
                                     FeedEvent::Transcript { raw, stt_ms, audio_ms } => {
+                                        if core.voice.shared.capture_session() != Some(capture_session) {
+                                            continue;
+                                        }
                                         let terms = crate::dictionaries::for_voice(&core.config.profile, true);
                                         let text = crate::dictionaries::correct_stt(&raw, &terms);
                                         if text.trim().is_empty() {
@@ -1436,9 +1599,23 @@ impl Core {
                                                     json!({"session_id": turn_session, "message": msg}),
                                                 );
                                             }
+                                            // A failed or silent answer has no PlaybackFinished.
+                                            if !turn_core.voice.shared.has_pending_playback() {
+                                                turn_core.voice.phase_tx.send_if_modified(|s| {
+                                                    if s.phase != IrisBloomPhase::Processing {
+                                                        return false;
+                                                    }
+                                                    s.phase = IrisBloomPhase::Listening;
+                                                    s.generation = turn_core.voice.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                                                    true
+                                                });
+                                            }
                                         }));
                                     }
                                 }
+                            }
+                            if ended {
+                                core.voice.user_speech_ended();
                             }
                         }
                         Err(err) => {
@@ -1481,6 +1658,15 @@ impl Core {
         Ok(self.voice.state_json())
     }
 
+    pub async fn set_voice_volume(&self, volume: f64) -> crate::core::Result<Value> {
+        let volume = volume.clamp(0.0, 1.5);
+        let patch = serde_json::Map::from_iter([("voice_volume".into(), json!(volume))]);
+        self.patch_settings(patch).await?;
+        let state = self.voice.state_json();
+        self.events.publish("voice.state", "info", "Voice volume updated", state.clone());
+        Ok(state)
+    }
+
     pub async fn set_voice_muted(&self, muted: bool) -> crate::core::Result<Value> {
         // Silence immediately. Only enable capture after a successful write.
         if muted {
@@ -1501,6 +1687,65 @@ impl Core {
             .publish("voice.state", "info", "Native voice mode stopped", state.clone());
         state
     }
+}
+
+#[test]
+fn bloom_state_distinguishes_native_voice_from_browser_sessions() {
+    let voice = VoiceRuntime::new();
+    voice.ws_input_sessions.store(1, Ordering::Release);
+    let browser = voice.bloom_state();
+    assert!(browser.voice_active);
+    assert!(!browser.native_voice_active);
+    voice.active.store(true, Ordering::Release);
+    voice.set_phase(IrisBloomPhase::Listening, false);
+    assert!(voice.bloom_state().native_voice_active);
+    assert!(voice.phase_rx.borrow().native_voice_active);
+    voice.active.store(false, Ordering::Release);
+    voice.set_phase(IrisBloomPhase::Idle, false);
+    assert!(voice.bloom_state().voice_active);
+    assert!(!voice.phase_rx.borrow().native_voice_active);
+}
+
+#[test]
+fn bloom_follows_render_energy_and_preserves_a_new_speaker() {
+    let voice = VoiceRuntime::new();
+    let state = voice.phase_rx.clone();
+    voice.set_speech_segment("Привет".into(), 1.);
+    let id = state.borrow().speech_segment_id;
+    voice.shared.speech_energy_bits.store(0.13f32.to_bits(), Ordering::Release);
+    voice.refresh_speech_energy();
+    assert_eq!(state.borrow().speech_energy, 0.13);
+    assert_eq!(state.borrow().speech_segment_id, id);
+    voice.user_speech_started();
+    voice.finish_playback(true);
+    assert_eq!(state.borrow().phase, IrisBloomPhase::Listening);
+    assert!(state.borrow().user_speaking && !state.borrow().iris_speaking);
+    assert_eq!(state.borrow().speech_segment_id, 0);
+    voice.user_speech_ended();
+    assert!(!state.borrow().user_speaking);
+}
+
+#[test]
+fn independent_bloom_controls_invalidate_capture_and_restore_gain() {
+    let voice = VoiceRuntime::new();
+    voice.active.store(true, Ordering::Release);
+    voice.user_speech_started();
+    let before = voice.shared.capture_session().unwrap();
+    voice.apply_settings(&json!({"voice_volume": 0.37}), false);
+    voice.set_muted(true);
+    assert!(!voice.phase_rx.borrow().user_speaking);
+    assert_eq!(voice.shared.capture_session(), None);
+    assert!(!voice.phase_rx.borrow().sound_muted);
+    voice.apply_settings(&json!({"voice_volume": 0.0}), false);
+    assert!(voice.phase_rx.borrow().sound_muted && voice.phase_rx.borrow().muted);
+    voice.set_muted(false);
+    assert_ne!(before, voice.shared.capture_session().unwrap());
+    assert_eq!(voice.state_json()["sound_muted"], true);
+    assert_eq!(voice.state_json()["native_voice_active"], true);
+    assert_eq!(voice.shared.restored_volume(), 0.37);
+    voice.apply_settings(&json!({"voice_volume": voice.shared.restored_volume()}), false);
+    assert!(!voice.phase_rx.borrow().sound_muted && !voice.phase_rx.borrow().muted);
+    assert!(voice.phase_rx.borrow().native_voice_active);
 }
 
 #[test]

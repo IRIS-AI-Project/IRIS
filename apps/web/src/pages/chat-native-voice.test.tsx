@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { NativeVoiceState } from "../api";
 import type { BackendEvent, PublicSettings, ReadinessResponse } from "../types";
 
 const mockApi = vi.hoisted(() => ({
@@ -220,5 +221,155 @@ describe("ChatPage native WASAPI voice lifecycle", () => {
       expect(screen.getByText("Привет из трея")).toBeTruthy();
     });
     expect(mockSocketConnect).toHaveBeenCalled();
+  });
+
+  it("keeps a newer voice.state event when the initial state request resolves late", async () => {
+    let resolveInitialState: (state: NativeVoiceState) => void = () => undefined;
+    mockApi.getNativeVoiceState.mockReturnValue(new Promise((resolve) => {
+      resolveInitialState = resolve;
+    }));
+
+    const event: BackendEvent = {
+      id: "evt-voice-state-new",
+      type: "voice.state",
+      level: "info",
+      message: "Voice state changed",
+      created_at: new Date().toISOString(),
+      metadata: {
+        session_id: "sess-1",
+        active: true,
+        native_voice_active: true,
+        muted: true,
+        volume: 0,
+        sound_muted: false,
+      },
+    };
+
+    renderChat([event]);
+    await waitFor(() => expect(mockApi.getNativeVoiceState).toHaveBeenCalled());
+    resolveInitialState({
+      active: true,
+      native_voice_active: true,
+      muted: false,
+      volume: 0,
+      sound_muted: true,
+      phase: "listening",
+      iris_speaking: false,
+      speech_energy: 0,
+      input_device_id: "",
+      output_device_id: "",
+      session_id: "sess-1",
+      native_audio: true,
+      error: null,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Звук включён" })).toBeTruthy();
+      expect(screen.getByTitle(/^Микрофон выключен \(нажмите, чтобы включить\)/)).toBeTruthy();
+    });
+    expect(mockSocketConnect).toHaveBeenCalled();
+  });
+
+  it("syncs sound and microphone from voice.state without echoing native requests", async () => {
+    const event: BackendEvent = {
+      id: "evt-voice-state-muted",
+      type: "voice.state",
+      level: "info",
+      message: "Voice state changed",
+      created_at: new Date().toISOString(),
+      metadata: {
+        session_id: "sess-1",
+        active: true,
+        native_voice_active: true,
+        muted: true,
+        volume: 1,
+        sound_muted: true,
+      },
+    };
+
+    renderChat([event]);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Звук выключен" })).toBeTruthy();
+      expect(screen.getByTitle(/^Микрофон выключен \(нажмите, чтобы включить\)/)).toBeTruthy();
+    });
+    expect(mockApi.setNativeVoiceMute).not.toHaveBeenCalled();
+    expect(mockApi.setNativeVoiceVolume).not.toHaveBeenCalled();
+  });
+
+  it("does not apply an older voice.state event over a local sound toggle", async () => {
+    mockApi.getNativeVoiceState.mockResolvedValue({
+      active: true,
+      native_voice_active: true,
+      muted: false,
+      volume: 1,
+      sound_muted: false,
+      phase: "listening",
+      iris_speaking: false,
+      speech_energy: 0,
+      input_device_id: "",
+      output_device_id: "",
+      session_id: "sess-1",
+      native_audio: true,
+      error: null,
+    });
+    mockApi.setNativeVoiceVolume.mockResolvedValue(undefined);
+    const view = renderChat();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Звук включён" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Звук включён" }));
+
+    view.rerender(
+      <ChatPage
+        sessionId="sess-1"
+        sessionStarting={false}
+        isActive={true}
+        events={[{
+          id: "evt-voice-state-old",
+          type: "voice.state",
+          level: "info",
+          message: "Voice state changed",
+          created_at: new Date(Date.now() - 10_000).toISOString(),
+          metadata: { session_id: "sess-1", active: false, native_voice_active: false, muted: false, volume: 1, sound_muted: false },
+        }]}
+        settings={baseSettings}
+        readiness={readyWithNative}
+        avatarStatus={null}
+        avatarHostStatus={null}
+        showInAppAvatar={false}
+        onRefreshEvents={vi.fn().mockResolvedValue(undefined)}
+        onOpenMemory={vi.fn()}
+        onStartNewDialog={vi.fn().mockResolvedValue(undefined)}
+        onRetryAvatar={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Звук выключен" })).toBeTruthy());
+    expect(mockApi.setNativeVoiceVolume).toHaveBeenCalledWith(0);
+  });
+
+  it("rolls back a sound toggle when the native request fails", async () => {
+    mockApi.getNativeVoiceState.mockResolvedValue({
+      active: true,
+      native_voice_active: true,
+      muted: false,
+      volume: 1,
+      sound_muted: false,
+      phase: "listening",
+      iris_speaking: false,
+      speech_energy: 0,
+      input_device_id: "",
+      output_device_id: "",
+      session_id: "sess-1",
+      native_audio: true,
+      error: null,
+    });
+    mockApi.setNativeVoiceVolume.mockRejectedValueOnce(new Error("request failed"));
+    renderChat();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Звук включён" })).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Звук включён" }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Звук включён" })).toBeTruthy());
+    expect(mockApi.setNativeVoiceVolume).toHaveBeenCalledWith(0);
   });
 });

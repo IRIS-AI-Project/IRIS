@@ -3,6 +3,9 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+#[path = "../../bloom_menu.rs"]
+mod bloom_menu;
+#[cfg(windows)]
 mod bloom;
 #[cfg(windows)]
 mod config;

@@ -18,26 +18,10 @@ struct Node {
     v: V,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Eye {
-    pub aperture: f32,
-    pub width: f32,
-    pub angle: f32,
-    pub curve: f32,
-    pub offset: V,
-}
-
-impl Default for Eye {
-    fn default() -> Self {
-        Self {
-            aperture: 1.,
-            width: 0.055,
-            angle: 0.,
-            curve: 0.,
-            offset: V::default(),
-        }
-    }
-}
+mod eyelids;
+mod face;
+pub(super) use eyelids::Look;
+pub(super) use face::Eye;
 
 #[derive(Default)]
 struct Expression {
@@ -72,9 +56,11 @@ pub struct Input {
     /// Platform acceleration in body radii per second squared, in screen coordinates.
     pub acceleration: V,
     pub impact: V,
+    /// One-shot rotation in screen space, never a spring target.
+    pub(super) spin: f32,
     pub airborne: bool,
-    pub roll: f32,
     pub voice: f32,
+    pub(super) iris: super::dialogue::Cue,
     pub busy: bool,
     pub reduced: bool,
     pub rest: f32,
@@ -114,6 +100,7 @@ pub struct Life {
     pub tint: V,
     expression: Expression,
     pub(super) eyes: [Eye; 2],
+    pub(super) blush: f32,
     pub(super) core_offset: V,
     pub(super) core_squash: f32,
     pub(super) core_roll: f32,
@@ -140,11 +127,7 @@ pub struct Life {
     pace: f32,
     breath: f32,
     period: f32,
-    blink: f32,
-    blink_length: f32,
-    blink_skew: f32,
-    blink_depth: [f32; 2],
-    again: bool,
+    lids: eyelids::Eyelids,
     startle: f32,
     reward: f32,
     busy: bool,
@@ -178,8 +161,10 @@ pub struct Life {
     pub bend: [f32; 6],
     nodes: [Node; 9],
     prev: V,
-    roll: Spring,
+    carry: Spring,
     speech: Spring,
+    dialogue: super::dialogue::Dialogue,
+    engaged: bool,
     pub angle: f32,
     pub height: f32,
     pub turn: f32,
@@ -187,21 +172,29 @@ pub struct Life {
     pub opening: [f32; 6],
 }
 impl Life {
-    pub(super) fn end_preview(&mut self) {
-        self.expression.heart_time = 0.;
-        self.reward = 0.;
+    #[cfg(test)]
+    pub(super) fn for_preview(right: bool) -> Self {
+        let mut life = Self::new();
+        life.seed = if right { 1 } else { 0xace5_d139_4672_925b };
+        life
     }
 
-    pub(super) fn preview_blink(&mut self) {
-        self.blink = 0.;
-        self.blink_skew = 0.022;
-        self.blink_depth = [1., 0.24];
-        self.active_for = 0.3;
+    pub(super) fn end_preview(&mut self) {
+        self.lids.cancel();
+        self.bud_time = 0.;
+        self.expression.heart_time = 0.;
+        self.reward = 0.;
     }
 
     pub(super) fn preview_heart(&mut self) {
         self.answer();
         self.expression.heart_time = 0.52;
+    }
+
+    // Let the petals unfold before spending a short blink on closed eyes.
+    pub(super) fn prepare_look_preview(&mut self) -> bool {
+        self.quiet = 0.;
+        self.awake() > 0.98
     }
 
     pub fn new() -> Self {
@@ -213,13 +206,11 @@ impl Life {
                 | 1,
             energy: 0.84,
             comfort: 0.76,
-            blink: 2.4,
-            blink_length: 0.16,
             period: 4.2,
             pace: 1.,
             next: 1.5,
             height: 1.,
-            blink_depth: [1.; 2],
+            stretch: Spring { x: 1., v: 0. },
             ..Self::default()
         }
     }
@@ -254,7 +245,17 @@ impl Life {
         self.awake_for_music() && self.quiet < self.doze_at + 1.
     }
     pub(super) fn awake_for_music(&self) -> bool {
-        self.sleep.x < 0.08 && self.nap.x < 0.08 && self.jostle < 0.36
+        self.sleep.x < 0.08
+            && self.nap.x < 0.08
+            && self.jostle < 0.36
+            && self.bud_time == 0.
+            && self.bud_amount < 0.08
+    }
+    pub(super) fn hear_rhythm(&mut self) {
+        // Music can catch her as she drifts off, without a startled wake.
+        if self.sleep.x < 0.72 && self.bud_time == 0. && self.quiet > 0. {
+            self.quiet = 0.;
+        }
     }
     pub(super) fn inquisitive(&self) -> f32 {
         (self.curiosity.x * 0.68 + self.energy * 0.33 + 0.38 * (1. - self.comfort)).clamp(0., 1.)
@@ -268,6 +269,15 @@ impl Life {
         self.comfort = (self.comfort + 0.24).min(1.);
         self.reward = 0.36 + 0.44 * self.rand();
     }
+    pub(super) fn finish_roll(&mut self, side: f32) {
+        self.stretch.v -= 1.12;
+        self.tilt.v += side * 0.97;
+        self.active_for = 0.58;
+        if !self.engaged && self.awake() > 0.8 {
+            self.reward = self.reward.max(0.52);
+            self.start_look(Look::Soft, side);
+        }
+    }
     pub fn interval(&self, motion: bool) -> u32 {
         if !motion {
             return 100;
@@ -276,9 +286,12 @@ impl Life {
             || self.bud.v.abs() > 0.06
             || self.expression.heart_time > 0.
             || self.expression.heart.v.abs() > 0.1
-            || self.blink < 0.09 && self.sleep.x < 0.85
+            || self.delight.v.abs() > 0.16
+            || self.lids.animating()
             || self.gaze.iter().any(|g| g.v.abs() > 0.13)
-            || self.roll.v.abs() > 0.05
+            || self.carry.v.abs() > 0.05
+            || self.nap.v.abs() > 0.025
+            || self.tilt.v.abs() > 0.12
             || self.stretch.v.abs() > 0.06
             || self.petals.iter().any(|p| p.v.abs() > 0.22)
         {
@@ -296,9 +309,20 @@ impl Life {
 
     pub fn update(&mut self, dt: f32, i: Input) {
         let dt = dt.min(0.16);
+        let engaged = i.busy || i.iris.engaged();
+        if engaged && !self.engaged {
+            self.wake();
+            self.bud_time = 0.;
+        }
+        self.engaged = engaged;
+        self.dialogue.update(dt, i.iris, i.voice);
         self.bud_time = (self.bud_time - dt).max(0.);
-        let bud = f32::from(i.huddle || self.bud_time > 0.);
         let held = i.grip.is_some();
+        let just_released = !held && self.was_held;
+        if held {
+            self.bud_time = 0.;
+        }
+        let bud = f32::from(i.huddle || self.bud_time > 0.);
         let contact = i.impact.len();
         let excite = (i.motion * i.near).min(1.);
         let nature = i.traits;
@@ -310,7 +334,7 @@ impl Life {
             .min(1.);
         let springiness = 1. + 0.15 * nature.playful - 0.1 * nature.calm;
         let stress = if held {
-            (i.velocity - self.prev).len().min(2.) * 0.087
+            (i.velocity - self.prev).len().min(2.) * 0.034
         } else {
             0.
         };
@@ -326,11 +350,14 @@ impl Life {
         if held && !self.was_held {
             self.reward = (0.44 + 0.16 * nature.playful) * self.comfort;
         }
+        if just_released && self.prev.len() < 0.65 && self.shy.x > 0.45 {
+            self.reward = self.reward.max(0.52 * self.comfort);
+        }
         let expression = &mut self.expression;
         expression.heart_cooldown = (expression.heart_cooldown - dt).max(0.);
         expression.heart_time = (expression.heart_time - dt).max(0.);
         expression.gentle_release = (expression.gentle_release - dt).max(0.);
-        if i.menu || i.reduced || held || i.busy || contact > 0.55 {
+        if i.menu || i.reduced || held || engaged || contact > 0.55 {
             expression.gentle_release = 0.;
             expression.heart_time = 0.;
         } else {
@@ -397,12 +424,19 @@ impl Life {
         {
             self.wake();
         }
-        if self.busy && !i.busy {
+        if self.busy
+            && !i.busy
+            && !engaged
+            && i.iris.tender == 0.
+            && i.iris.serious == 0.
+            && i.iris.worried == 0.
+            && i.iris.tired == 0.
+        {
             self.answer()
         }
         self.busy = i.busy;
         self.was_held = held;
-        if held || i.busy || i.airborne || excite > 0.08 || i.voice > 0.14 || i.returning_user {
+        if held || engaged || i.airborne || excite > 0.08 || i.voice > 0.14 || i.returning_user {
             self.quiet = 0.
         } else if i.dance.content < 0.1 {
             self.quiet += dt
@@ -456,27 +490,7 @@ impl Life {
             self.breath -= std::f32::consts::TAU;
             self.period = 3.1 + self.rand() * 1.9 + self.sleep.x * 1.8;
         }
-        self.blink -= dt;
-        if self.blink < -self.blink_length {
-            self.blink = if self.again {
-                0.12
-            } else {
-                1.9 + self.rand() * 5.4
-            };
-            self.again = !self.again && self.rand() < 0.13;
-            let timing = self.rand();
-            self.blink_length = 0.13 + 0.07 * timing + self.sleep.x * 0.2;
-            self.blink_skew = (2. * timing - 1.) * 0.022;
-            self.blink_depth = if self.shy.x > 0.36 && timing < 0.18 {
-                if self.fixation.0 < 0. {
-                    [1., 0.22]
-                } else {
-                    [0.22, 1.]
-                }
-            } else {
-                [1.; 2]
-            };
-        }
+        self.update_lids(dt, &i);
         let active = if i.reduced { 0. } else { 1. };
         // The tips follow the moving core with their own springs. Smooth and
         // bound the velocity so frame timing and pose changes cannot kick them.
@@ -491,7 +505,7 @@ impl Life {
             self.dance_angular_velocity + (angular - self.dance_angular_velocity) * blend;
         self.dance_shift = shift;
         self.dance_rotation = rotation;
-        let dance_lag = if i.menu || held || i.airborne || i.busy {
+        let dance_lag = if i.menu || held || i.airborne || engaged {
             0.
         } else {
             active
@@ -502,7 +516,7 @@ impl Life {
             * if i.low_battery { 0.66 } else { 1. }
             * (1. - 0.23 * nature.rest - 0.16 * nature.comfort - 0.09 * nature.calm)
                 .clamp(0.65, 1.32);
-        let ambient_rest = if held || i.busy || i.voice > 0.14 {
+        let ambient_rest = if held || engaged || i.voice > 0.14 {
             0.
         } else {
             i.ambient_rest
@@ -550,8 +564,25 @@ impl Life {
                 self.active_for = 3.8;
             }
         }
+        let dialogue = &self.dialogue;
+        let present = if held || i.airborne || i.menu {
+            0.
+        } else {
+            active
+        };
+        let attend = present * dialogue.listen;
+        let speaking = present * dialogue.speak;
+        let accent = present * dialogue.syllable;
+        let attention = (attend + speaking).min(1.);
         if i.busy {
             target = target * 0.35 + V(self.bias * 0.5, -0.52, 0.)
+        } else {
+            target = target * (1. - 0.84 * attention)
+                + V(
+                    -0.15 * attend + 0.13 * dialogue.playful,
+                    -0.22 * attend - 0.10 * speaking,
+                    0.,
+                );
         }
         if let Some(direction) = i.inspect_target {
             target = direction.limit(1.) * 0.76;
@@ -570,8 +601,8 @@ impl Life {
         };
         target =
             target * (1. - self.shy.x * 0.78) + V(-self.fixation.0 * 0.55, 0.51, 0.) * self.shy.x;
-        let speed = i.velocity;
-        let acceleration = (speed - self.prev).limit(4.);
+        let speed = i.velocity.limit(7.);
+        let acceleration = (speed - self.prev).limit(if held || just_released { 1.35 } else { 3. });
         self.prev = speed;
         let platform_acceleration = i.acceleration.limit(80.) * active;
         let n = (dt * 120.).ceil().max(1.) as usize;
@@ -592,20 +623,42 @@ impl Life {
             self.petals[k].v += active * (impulse * 2.35 - acceleration.1 * 0.19 * top);
         }
         for _ in 0..n {
+            self.carry.seek(f32::from(held), 17., 1., h);
             self.bud
                 .seek(bud, if bud > self.bud.x { 4.8 } else { 3.4 }, 0.96, h);
             self.delight.seek(
-                (self.reward * (1.52 + 0.26 * nature.playful)).max(gesture.relief * 0.85),
+                (self.reward * (1.52 + 0.26 * nature.playful))
+                    .max(gesture.relief * 0.85)
+                    .max(i.iris.joy * (0.32 + 0.58 * dialogue.smile_hold.min(1.))),
                 10.,
                 0.88,
                 h,
             );
-            self.shy.seek(bashful, 4.1, 0.91, h);
-            self.squint.seek((self.jostle - 0.2).max(0.), 7., 0.83, h);
+            self.shy.seek(
+                (bashful + present * dialogue.tender * 0.45).min(1.),
+                4.1,
+                0.91,
+                h,
+            );
+            self.squint.seek(
+                (self.jostle - 0.2).max(dialogue.serious * 0.68),
+                7.,
+                0.83,
+                h,
+            );
             self.pondering
                 .seek(if i.busy { 1. } else { gesture.thought }, 5.6, 0.87, h);
-            self.wide
-                .seek((self.startle * 1.74 + i.voice * 0.37).min(1.), 16., 0.82, h);
+            self.wide.seek(
+                (self.startle * 1.74
+                    + i.voice * 0.24
+                    + 0.42 * attend
+                    + 0.60 * dialogue.response
+                    + 0.75 * dialogue.pause)
+                    .min(1.),
+                16.,
+                0.82,
+                h,
+            );
             self.warm.seek(
                 (self.delight.x + 0.7 * self.shy.x + 0.23 * self.speech.x).min(1.),
                 3.8,
@@ -613,8 +666,12 @@ impl Life {
                 h,
             );
             self.stretch_out.seek(gesture.stretch, 5.2, 0.79, h);
-            self.posture
-                .seek(self.bias * agency, 2.4 * self.pace, 0.91, h);
+            self.posture.seek(
+                self.bias * agency * (1. - attention),
+                2.4 * self.pace,
+                0.91,
+                h,
+            );
             self.sleep
                 .seek(tired, if tired > self.sleep.x { 2.1 } else { 8. }, 0.98, h);
             // A bud closes its lids independently of the slower sleep pose.
@@ -662,6 +719,9 @@ impl Life {
                     + 0.24 * self.curiosity.x
                     + 0.54 * self.wide.x
                     + 0.31 * self.delight.x
+                    + 0.38 * attend
+                    + 0.26 * speaking
+                    + 0.32 * accent
                     + i.ambient_lift
                     - 0.25 * self.gaze[1].x)
                     .clamp(-0.2, 1.)
@@ -682,8 +742,12 @@ impl Life {
                 1.,
                 h,
             );
-            self.nod
-                .seek(self.gaze[1].x * 0.30 + 0.085 * self.shy.x, 6.1, 0.84, h);
+            self.nod.seek(
+                self.gaze[1].x * 0.30 + 0.085 * self.shy.x + 0.09 * accent - 0.05 * speaking,
+                8.5,
+                0.84,
+                h,
+            );
             self.yaw
                 .seek(x * 0.43 + self.posture.x * 0.082 * idle, 6.8, 0.81, h);
             self.tilt.seek(
@@ -692,8 +756,14 @@ impl Life {
                 } else {
                     (x * 0.15
                         + self.posture.x * (0.14 + 0.16 * self.interest) * idle
-                        + speed.0 * 0.042
+                        // Lean into travel. Absolute turns would unwind when
+                        // the sleep blend scales an accumulated angle to zero.
+                        + speed.0 * (0.053 - 0.034 * self.carry.x)
                         + self.pondering.x * 0.13
+                        + self.lids.motion.tilt * present
+                        - 0.15 * attend
+                        + 0.075 * speaking
+                        + present * (0.17 * dialogue.playful - 0.14 * dialogue.pause)
                         - self.shy.x * 0.12
                         + i.explore * 0.09
                         + 0.12 * i.balance.clamp(-1., 1.)
@@ -705,22 +775,16 @@ impl Life {
                 0.66,
                 h,
             );
-            self.roll.seek(i.roll, 14., 0.78, h);
             self.core_lag[0].seek(-0.0013 * platform_acceleration.0, 7.4, 0.91, h);
             self.core_lag[1].seek(-0.0013 * platform_acceleration.1, 7.4, 0.91, h);
-            let reach = if held {
-                0.13 + speed.len() * 0.025
-            } else if i.airborne {
-                0.08
-            } else {
-                0.
-            };
+            let reach =
+                self.carry.x * (0.023 + speed.len() * 0.004) + 0.046 * f32::from(i.airborne);
             let goal = 1.
                 + active
                     * (reach
                         + 0.018 * breath
                         + 0.08 * self.startle
-                        + 0.065 * self.speech.x
+                        + 0.027 * self.speech.x
                         + 0.045 * self.interest * agency
                         + 0.31 * self.stretch_out.x
                         + i.dance.body
@@ -728,8 +792,12 @@ impl Life {
                         - 0.055 * self.shy.x
                         - 0.055 * self.reward
                         - 0.074 * gesture.relief);
-            self.stretch
-                .seek(goal, 12. * springiness, 0.54 / springiness, h);
+            self.stretch.seek(
+                goal,
+                12. * springiness,
+                (0.66 + 0.23 * self.carry.x) / springiness,
+                h,
+            );
             for (k, p) in self.petals.iter_mut().enumerate() {
                 let side = [-1., 0.25, 1., -0.87, 0.9, -0.17][k];
                 let drift = (self.breath * 0.73 + k as f32 * 1.71).sin() * 0.034;
@@ -741,7 +809,6 @@ impl Life {
                 // Shyness lifts the near cheek; a huddle draws both sides in.
                 let cover = (expression.retreat.x * 0.54
                     + 0.26 * self.shy.x * (0.5 - 0.5 * side * self.fixation.0)
-                    + 0.88 * self.bud.x.clamp(0., 1.)
                     - 0.30 * expression.lift.x)
                     .clamp(0., 1.)
                     * body_motion
@@ -770,7 +837,8 @@ impl Life {
                     h,
                 );
                 self.bend[k] = tip.x.clamp(-0.21, 0.21);
-                let petal = if k < 3 { 0.56 } else { 0.20 } * (side * gesture.petal).max(0.);
+                let petal = if k < 3 { 0.56 } else { 0.20 }
+                    * (side * (gesture.petal + 0.78 * i.dance.flourish)).max(0.);
                 let open = 0.18
                     + self.twitch.x * side
                     + active
@@ -782,15 +850,20 @@ impl Life {
                             - self.shy.x * 0.28
                             - 0.18 * self.squint.x
                             - 0.21 * i.crouch
-                            + local_grip * 0.32
+                            + local_grip * 0.12
                             + self.bend[k] * side * 0.53
                             + 0.24 * self.reward
                             + 0.23 * self.startle
-                            + self.speech.x * 0.39
+                            + self.speech.x * 0.24
+                            + if k < 3 {
+                                0.20 * attend + 0.13 * accent
+                            } else {
+                                0.
+                            }
                             + 0.28 * self.interest * idle * agency
                             + side
                                 * (self.yaw.x * 0.56 + self.posture.x * 0.12 * idle
-                                    - speed.0 * 0.043)
+                                    - speed.0 * 0.024)
                             + if i.busy { 0.15 * side - 0.14 } else { 0. });
                 p.seek(
                     open,
@@ -802,125 +875,59 @@ impl Life {
             }
         }
         if contact > 0. {
-            self.stretch.v -= i.impact.1.abs() * 3.8 * active;
+            self.stretch.v -= i.impact.1.abs() * 2.45 * active;
         }
         // Blend the whole expression back to neutral before adding sleep motion.
         let nap = self.nap.x.clamp(0., 1.);
-        let expressive = 1. - nap;
         let bud = self.bud.x.clamp(0., 1.);
+        let expressive = (1. - nap) * (1. - bud);
         self.bud_amount = bud;
-        self.height =
-            1. + expressive * (self.stretch.x.clamp(0.56, 1.42) - 1.) + nap * 0.013 * breath
-                - 0.085 * bud;
+        let stretch = (self.stretch.x - 1.).clamp(-0.18, 0.25) * (1. - 0.65 * self.carry.x);
+        self.height = 1. + expressive * stretch + nap * 0.009 * breath + 0.006 * bud * breath;
         // Let the rhythm lead while music is present. The presence envelope
         // also brings the ordinary head motion back gradually after playback.
         let idle_head = 1. - 0.55 * i.dance.content.clamp(0., 1.) * active;
         // The remaining roll below bends the core a little relative to the body.
-        self.angle = expressive * (idle_head * self.tilt.x + active * (self.roll.x + i.dance.roll));
+        // A whole turn is an explicit gesture. Scaling it by sleep or bud
+        // weights would replay it backwards every time those poses change.
+        self.angle =
+            expressive * (idle_head * self.tilt.x + active * i.dance.roll) + active * i.spin;
         self.turn = expressive
             * (idle_head * (self.yaw.x + self.curiosity.x * self.posture.x * 0.26)
                 + active * i.dance.yaw);
         self.pitch = expressive * (idle_head * self.nod.x + active * i.dance.pitch);
         for (k, opening) in self.opening.iter_mut().enumerate() {
-            let relax = [0.09, 0.12, 0.11, 0.48, 0.43, 0.045][k];
-            *opening = 0.18 + expressive * (*opening - 0.18) + nap * relax;
+            *opening = 0.18 + expressive * (*opening - 0.18);
             self.bend[k] *= expressive;
         }
-        // Both lids follow the existing blink schedule, each with its own
-        // start, duration and depth. Attention can lift either lid separately.
-        let surprise = self.wide.x;
-        let joy = self.delight.x.clamp(0., 1.);
-        let shy = self.shy.x;
-        let frown = self.squint.x;
-        let thought = self.pondering.x;
-        let curious = self.curiosity.x;
-        let awake = (1. - self.sleep.x).clamp(0., 1.) * (1. - 0.92 * bud);
-        // Let surprise and physical interaction reopen the eyes as the
-        // musical expression recedes. Sleep keeps its own lid motion.
-        let music_expression = active
-            * (1. - 0.75 * surprise)
-            * (1. - 0.45 * frown)
-            * (1. - f32::from(held || i.busy || i.menu));
-        let ease = i.dance.ease * music_expression;
-        let attention = i.dance.focus * music_expression * (1. - ease);
-        let aperture = 1.
-            + active
-                * (0.26 * surprise + 0.086 * curious - 0.47 * frown - 0.28 * shy - 0.22 * thought);
-        let smile = ((joy * 1.15 - 0.18).max(0.)
-            + music_expression * (0.36 * i.dance.delight + 0.10 * ease))
-            .clamp(0., 1.)
-            * awake
-            * active;
-        let glance = self.gaze[0].x;
-        let asymmetry = (thought * 0.18
-            + (self.posture.x - glance) * 0.19 * curious
-            + 0.08 * attention * glance)
-            * active;
-        for (k, eye) in self.eyes.iter_mut().enumerate() {
-            let side = 2. * k as f32 - 1.;
-            let delay = (side * self.blink_skew).max(0.);
-            let phase = ((-self.blink - delay) / (self.blink_length - delay)).clamp(0., 1.);
-            let blink = (std::f32::consts::PI * phase).sin().max(0.) * self.blink_depth[k];
-            // A slight difference between lids softens the closing and
-            // reopening of a sustained listening expression.
-            let lid_ease = (ease * (1. - side * 0.025 * (1. - ease))).clamp(0., 1.);
-            let reactive = (aperture - 0.16 * attention)
-                * (1. + side * asymmetry)
-                * (1. - blink * active)
-                * (1. - 0.98 * lid_ease);
-            let open = (awake * (nap + expressive * reactive)).clamp(0., 1.32);
-            let closed = (1. - open).max(smile).clamp(0., 1.);
-            let expression = active * awake;
-            *eye = Eye {
-                aperture: open * (1. - smile),
-                width: 0.055
-                    * (1.
-                        + expression
-                            * (0.21 * surprise - 0.09 * shy + 0.08 * frown + side * glance * 0.11))
-                    + closed * 0.036,
-                angle: expression
-                    * (side * (0.32 * shy - 0.4 * frown + 0.08 * joy)
-                        + glance * (0.13 * curious + 0.06 * thought + 0.12 * attention)),
-                curve: closed * (0.054 - 0.116 * smile)
-                    - expression * (0.021 * joy + 0.018 * curious * side * glance),
-                offset: V(
-                    expressive * glance * (0.036 + 0.016 * expression * focus)
-                        + expression * i.dance.yaw * 0.08
-                        + side * expression * (0.012 * surprise - 0.009 * shy),
-                    expressive * self.gaze[1].x * 0.039
-                        + (0.034 * shy - 0.024 * surprise - 0.013 * curious) * expression
-                        - expressive * side * asymmetry * 0.04
-                        + expression * i.dance.pitch * 0.05,
-                    0.,
-                ),
-            };
-        }
+        self.update_face(&i, focus);
+        let awake = self.awake();
+
         let expression = &self.expression;
         let retreat = expression.retreat.x.clamp(0., 1.);
         let lift = expression.lift.x * (1. - retreat);
-        let weight = nap * nap;
+        // Settle onto the cushions first. The face follows a little later.
+        let weight = nap * nap * (3. - 2. * nap) * (1. - bud);
         let lean = self.sleep_lean.x;
         let nest = weight * lean;
         self.core_offset = V(
-            0.069 * expression.lead.x + 0.032 * retreat * self.nest,
-            -0.101 * lift + 0.125 * retreat,
-            0.065 * lift - 0.135 * retreat,
+            0.069 * expression.lead.x + 0.032 * retreat * self.nest - 0.042 * attend,
+            -0.101 * lift + 0.125 * retreat - 0.052 * accent,
+            0.065 * lift - 0.135 * retreat + 0.055 * attend,
         ) * expressive
             + (V(self.core_lag[0].x, self.core_lag[1].x, 0.).limit(0.15) + shift * active)
                 * expressive
-            + V(0.085 * nest, weight * (0.095 - 0.009 * breath), 0.);
+            + V(0.155 * nest, weight * (0.112 - 0.012 * breath), 0.)
+            + V(0.044, 0.004, 0.) * bud;
         self.core_squash = expressive * (0.045 * retreat - 0.095 * lift + active * i.dance.squash);
-        let tilt = (7. * (lean / 0.74).clamp(-1., 1.)
-            + 8. * ((lean.abs() - 0.74) / 0.26).clamp(0., 1.) * lean.signum())
-        .to_radians();
-        self.core_roll = weight * (tilt + 0.012 * breath + 0.09 * self.twitch.x)
+        self.core_roll = weight * (0.36 * lean + 0.016 * breath + 0.09 * self.twitch.x)
             + expressive * active * 0.25 * i.dance.roll;
         self.heart = expressive * expression.heart.x.clamp(0., 1.) * active;
         self.fold = expression
             .folds
             .map(|fold| expressive * fold.x.clamp(0., 1.));
         self.tint = V(9., 1.5, -4.) * (self.warm.x * awake);
-        self.cradle = weight;
+        self.cradle = nap * (1. - bud);
         self.sleep_cover = self.cover.x.clamp(0., 2.);
         self.launch_bias = if i.airborne {
             1. - i.lift * i.lift * (3. - 2. * i.lift)
@@ -934,7 +941,7 @@ impl Life {
         if let Some(grip) = i.grip {
             self.pin = V::default();
             self.pull = grip;
-            self.pin = (grip - self.deform(grip)).limit(0.35);
+            self.pin = (grip - self.deform(grip)).limit(0.085);
         }
     }
     // A damped lattice in camera space. Contact impulses spread through neighbours,
@@ -967,21 +974,20 @@ impl Life {
                 if step == 0 {
                     let local = V(i.impact.0 * pos.0, i.impact.1 * pos.1, 0.);
                     node.v = node.v
-                        - a * (0.57 * (1. - weight))
-                        - i.impact * (local.0.max(local.1).max(0.) * 4.1);
+                        - a * ((0.43 - 0.24 * self.carry.x) * (1. - weight))
+                        - i.impact * (local.0.max(local.1).max(0.) * 2.6);
                 }
                 let drag = if i.grip.is_some() && !i.reduced {
-                    (V(0., 0.12, 0.) - i.velocity * 0.041) * (1. - weight)
-                        - V(0., weight * 0.08, 0.)
+                    (V(0., 0.032, 0.) - i.velocity.limit(7.) * 0.009) * (1. - weight)
                 } else {
                     V::default()
                 };
                 node.v = node.v
                     + ((drag - node.p) * 156. + tension * 54.
-                        - node.v * 12.
+                        - node.v * (15. + 5. * self.carry.x)
                         - platform_acceleration * (0.65 * (1. - weight)))
                         * h;
-                node.p = (node.p + node.v * h).limit(0.44);
+                node.p = (node.p + node.v * h).limit(0.18 - 0.09 * self.carry.x);
             }
         }
     }
@@ -999,7 +1005,7 @@ impl Life {
         let offset = self.pull - V(p.0, p.1, 0.);
         d = d + self.pin * (1. / (1. + offset.dot(offset) * 3.1));
         let lean = self.curiosity.x * self.posture.x * (1. - p.1) * 0.105;
-        let expressive = 1. - self.nap.x.clamp(0., 1.);
+        let expressive = (1. - self.nap.x.clamp(0., 1.)) * (1. - self.bud_amount);
         V(
             p.0 / self.height.sqrt() + expressive * lean,
             p.1 * self.height,
@@ -1013,6 +1019,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn peek_opens_one_eye_first_and_yields_to_reduced_motion() {
+        let mut life = Life::for_preview(false);
+        life.start_look(Look::Peek, -1.);
+        let mut input = Input::default();
+        for _ in 0..30 {
+            life.update(1. / 60., input);
+        }
+        assert!(life.eyes[0].lid < 0.01 && life.eyes[1].lid > 0.99);
+        input.reduced = true;
+        life.update(1. / 60., input);
+        assert!(life.eyes.iter().all(|eye| eye.lid == 0.));
+        assert!(!life.lids.animating());
+    }
+
+    #[test]
+    fn a_smile_reopens_and_gives_way_to_sleep() {
+        let mut life = Life::for_preview(false);
+        let mut input = Input::default();
+        input.iris.joy = 1.;
+        let mut squeezes = 0;
+        let mut closed = false;
+        for _ in 0..54 {
+            life.update(1. / 60., input);
+            let squint = life.eyes[0].lid > 0.32;
+            squeezes += usize::from(squint && !closed);
+            closed = squint;
+        }
+        assert_eq!(squeezes, 2);
+        let smiling = life.eyes[0];
+        assert!(smiling.cheek > 0.9 && smiling.width > 0.07);
+        for _ in 0..72 {
+            life.update(1. / 60., input);
+        }
+        assert!(life.eyes[0].height + life.eyes[0].cap > 0.05);
+        input.rest = 1.;
+        for _ in 0..240 {
+            life.update(1. / 60., input);
+        }
+        assert!(life.eyes.iter().all(|eye| eye.lid > 0.99));
+        assert_eq!(life.blush, 0.);
+    }
+
+    #[test]
+    fn carry_throw_and_rest_keep_the_silhouette_upright() {
+        let mut life = Life::for_preview(false);
+        for frame in 0..500 {
+            let mut input = Input::default();
+            if frame < 110 {
+                input.grip = Some(V(0.55, -0.5, 0.));
+                input.velocity = V(if frame % 28 < 14 { 7. } else { -7. }, 4., 0.);
+            } else if frame < 230 {
+                input.airborne = true;
+                input.velocity = V(7., 1., 0.);
+            } else if frame < 400 {
+                input.rest = 1.;
+            }
+            let angle = life.angle;
+            life.update(1. / 60., input);
+            assert!(life.angle.abs() < 0.62 && (life.angle - angle).abs() < 0.08);
+            if frame < 110 {
+                assert!((life.height - 1.).abs() < 0.10);
+            }
+        }
+        assert!(life.angle.abs() < 0.02);
+    }
+
+    #[test]
     fn bud_curls_and_unfolds_without_entering_sleep() {
         let mut life = Life::new();
         life.curl_bud(2.);
@@ -1020,13 +1093,13 @@ mod tests {
             life.update(1. / 60., Input::default());
         }
         assert!(life.bud.x > 0.9);
-        assert!(life.fold[3] > 0.3 && life.fold[4] > 0.3);
-        assert!(life.eyes[0].aperture < 0.2);
+        assert!(life.bud_amount > 0.9 && life.cradle < 0.01);
+        assert!(life.eyes[0].height + life.eyes[0].cap < 0.04);
         for _ in 0..240 {
             life.update(1. / 60., Input::default());
         }
         assert!(life.bud.x.abs() < 0.02);
-        assert!(life.eyes[0].aperture > 0.5);
+        assert!(life.eyes[0].height + life.eyes[0].cap > 0.06);
     }
 
     #[test]

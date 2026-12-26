@@ -271,6 +271,10 @@ export function ChatPage({
   const interruptedUtteranceIdsRef = useRef<Set<string>>(new Set());
   const activeNativeUtteranceIdRef = useRef<string | null>(null);
   const nativeVoiceActiveRef = useRef(false);
+  const nativeVoiceStateRevisionRef = useRef(0);
+  const nativeVoiceLocalChangeAtRef = useRef(0);
+  const nativeMicRequestRevisionRef = useRef(0);
+  const nativeSoundRequestRevisionRef = useRef(0);
   const lastNativeVolumeRef = useRef(1.0);
   messagesRef.current = messages;
 
@@ -847,6 +851,9 @@ export function ChatPage({
     voicePauseRevision.current++;
     cancelPendingBargeIn();
     if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+      nativeVoiceLocalChangeAtRef.current = Date.now();
+      nativeVoiceStateRevisionRef.current++;
+      nativeMicRequestRevisionRef.current++;
       nativeVoiceActiveRef.current = false;
       void stopNativeVoice().catch(() => undefined);
     }
@@ -855,7 +862,7 @@ export function ChatPage({
     vadRecorderRef.current = null;
     pcmInputRef.current = null;
     setLiveConversation(false);
-    setMicrophoneMuted(false);
+    if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
     clearLiveSttTranscript();
     setVoiceState(current => current === "thinking" ? current : "idle");
     notify.dismiss("voice-microphone-startup");
@@ -983,18 +990,30 @@ export function ChatPage({
     [browserSpeechSupported, settings?.voice_language, settings?.voice_playback_rate, soundMuted, stopVoicePlayback],
   );
 
-  const toggleSoundMute = useCallback(() => {
-    setSoundMuted((current) => {
-      const next = !current;
-      if (activeAudioRef.current) activeAudioRef.current.muted = next;
-      livePlayerRef.current?.setMuted(next);
-      if (next && typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
-      if (useNativeVoiceRef.current) {
-        void setNativeVoiceVolume(next ? 0 : lastNativeVolumeRef.current).catch(() => undefined);
-      }
-      return next;
-    });
+  const setSoundMutedFromNative = useCallback((muted: boolean) => {
+    soundMutedRef.current = muted;
+    setSoundMuted(muted);
+    if (activeAudioRef.current) activeAudioRef.current.muted = muted;
+    livePlayerRef.current?.setMuted(muted);
+    if (muted && typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
   }, []);
+
+  const toggleSoundMute = useCallback(() => {
+    const previous = soundMutedRef.current;
+    const next = !previous;
+    const actionRevision = ++nativeSoundRequestRevisionRef.current;
+    nativeVoiceLocalChangeAtRef.current = Date.now();
+    const stateRevision = ++nativeVoiceStateRevisionRef.current;
+    setSoundMutedFromNative(next);
+    if (useNativeVoiceRef.current) {
+      void setNativeVoiceVolume(next ? 0 : lastNativeVolumeRef.current).catch(() => {
+        if (nativeSoundRequestRevisionRef.current !== actionRevision
+          || nativeVoiceStateRevisionRef.current !== stateRevision) return;
+        setSoundMutedFromNative(previous);
+        setError("Не удалось переключить звук Iris");
+      });
+    }
+  }, [setSoundMutedFromNative]);
 
   const ensureLivePlayer = useCallback(() => {
     if (!livePlayerRef.current) {
@@ -1290,6 +1309,9 @@ export function ChatPage({
     await player?.unlock();
     await liveSocketRef.current.connect();
   }, [applyPlaybackSubtitleSegment, clearAvatarSubtitleTimer, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLivePlayer, flushPendingTextDeltas, queueTextDelta, refreshTimelineMessages, resetPlaybackSegmentRefs, sessionId, showMemoryUpdates, speakTextInBrowser, startAvatarSubtitleFallback, stopVoicePlayback]);
+
+  const ensureLiveOutputRef = useRef(ensureLiveOutput);
+  ensureLiveOutputRef.current = ensureLiveOutput;
 
   useEffect(() => () => {
     chatRevisionRef.current++;
@@ -1700,28 +1722,35 @@ export function ChatPage({
   useEffect(() => {
     if (!useNativeVoice || !sessionId) return;
     let cancelled = false;
+    const revision = nativeVoiceStateRevisionRef.current;
     void getNativeVoiceState()
       .then((state) => {
-        if (cancelled) return;
+        if (cancelled || revision !== nativeVoiceStateRevisionRef.current) return;
         if (state.volume > 0.001) {
           lastNativeVolumeRef.current = state.volume;
         }
-        setSoundMuted(state.volume <= 0.001);
-        if (state.active) {
-          nativeVoiceActiveRef.current = true;
+        const active = state.native_voice_active ?? state.active;
+        const muted = state.muted;
+        const soundMuted = state.sound_muted ?? (state.volume <= 0.001);
+        setSoundMutedFromNative(soundMuted);
+        nativeVoiceActiveRef.current = active;
+        setLiveConversation(active);
+        setMicrophoneMuted(muted);
+        if (active) {
           setIsStarted(true);
-          setLiveConversation(true);
-          setMicrophoneMuted(state.muted);
           setVoiceState(state.iris_speaking ? "speaking" : "idle");
-          updateConversationStatus(state.muted ? "Микрофон выключен" : "Микрофон включён");
-          void ensureLiveOutput(false).catch(() => undefined);
+          updateConversationStatus(muted ? "Микрофон выключен" : "Микрофон включён");
+          void ensureLiveOutputRef.current(false).catch(() => undefined);
+        } else {
+          setVoiceState("idle");
+          updateConversationStatus("Live выключен");
         }
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [ensureLiveOutput, sessionId, updateConversationStatus, useNativeVoice]);
+  }, [sessionId, setSoundMutedFromNative, updateConversationStatus, useNativeVoice]);
 
   useEffect(() => {
     if (!useNativeVoice || !sessionId) return;
@@ -1734,11 +1763,28 @@ export function ChatPage({
         continue;
       }
       if (event.type === "voice.state") {
-        const active = event.metadata?.active === true;
+        const eventTime = Date.parse(event.created_at);
+        if (Number.isFinite(eventTime) && eventTime < nativeVoiceLocalChangeAtRef.current) continue;
+        nativeVoiceStateRevisionRef.current++;
+        const active = typeof event.metadata?.native_voice_active === "boolean"
+          ? event.metadata.native_voice_active
+          : event.metadata?.active === true;
         const muted = event.metadata?.muted === true;
+        const volume = typeof event.metadata?.volume === "number" ? event.metadata.volume : undefined;
+        const soundMuted = typeof event.metadata?.sound_muted === "boolean"
+          ? event.metadata.sound_muted
+          : volume !== undefined && volume <= 0.001;
+        if (volume !== undefined && volume > 0.001) lastNativeVolumeRef.current = volume;
+        const soundRequestRevision = nativeSoundRequestRevisionRef.current;
+        const micRequestRevision = nativeMicRequestRevisionRef.current;
         nativeVoiceActiveRef.current = active;
         setLiveConversation(active);
-        setMicrophoneMuted(active ? muted : false);
+        setMicrophoneMuted(muted);
+        if (typeof event.metadata?.sound_muted === "boolean" || volume !== undefined) {
+          setSoundMutedFromNative(soundMuted);
+          nativeSoundRequestRevisionRef.current = soundRequestRevision + 1;
+        }
+        nativeMicRequestRevisionRef.current = micRequestRevision + 1;
         if (active) {
           setIsStarted(true);
           void ensureLiveOutput(false).catch(() => undefined);
@@ -1834,13 +1880,16 @@ export function ChatPage({
         setVoiceState("idle");
       }
     }
-  }, [applyPlaybackSubtitleSegment, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLiveOutput, events, microphoneMuted, sessionId, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
+  }, [applyPlaybackSubtitleSegment, clearLiveSttTranscript, clearPlaybackSubtitleState, ensureLiveOutput, events, microphoneMuted, sessionId, setSoundMutedFromNative, updateConversationStatus, updateLiveSttTranscript, useNativeVoice]);
 
   const toggleLive = async () => {
     if (!sessionId || liveConnectingRef.current || microphoneStarting || voicePausedRef.current) return;
     if (liveConversation) {
       cancelPendingBargeIn();
       if (useNativeVoiceRef.current) {
+        nativeVoiceLocalChangeAtRef.current = Date.now();
+        nativeVoiceStateRevisionRef.current++;
+        nativeMicRequestRevisionRef.current++;
         nativeVoiceActiveRef.current = false;
         await stopNativeVoice().catch(() => undefined);
       }
@@ -1848,7 +1897,7 @@ export function ChatPage({
       pcmInputRef.current?.close();
       pcmInputRef.current = null;
       vadRecorderRef.current = null;
-      setMicrophoneMuted(false);
+      if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
       setLiveConversation(false);
       setVoiceState("idle");
       updateConversationStatus("Live выключен");
@@ -1868,7 +1917,7 @@ export function ChatPage({
     pcmInputRef.current?.close();
     pcmInputRef.current = null;
     vadRecorderRef.current = null;
-    setMicrophoneMuted(false);
+    if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
     setLiveConversation(false);
     try {
       let nextReadiness = voiceModelsReady(readiness) ? readiness : await getReadiness(false).catch(() => readiness);
@@ -1955,11 +2004,15 @@ export function ChatPage({
         );
         await ensureLiveOutput(false);
         if (captureWasPaused()) return;
+        nativeVoiceLocalChangeAtRef.current = Date.now();
+        const stateRevision = ++nativeVoiceStateRevisionRef.current;
+        nativeMicRequestRevisionRef.current++;
         const nativeState = await startNativeVoice(sessionId);
         if (captureWasPaused()) {
           await stopNativeVoice().catch(() => undefined);
           return;
         }
+        if (nativeVoiceStateRevisionRef.current !== stateRevision) return;
         nativeVoiceActiveRef.current = true;
         setLiveConversation(true);
         setMicrophoneMuted(Boolean(nativeState.muted));
@@ -2112,7 +2165,7 @@ export function ChatPage({
         return;
       }
       setLiveConversation(true);
-      setMicrophoneMuted(false);
+      if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
       if (captureWasPaused()) return;
       updateConversationStatus("Микрофон включён");
       notify.success(
@@ -2127,7 +2180,7 @@ export function ChatPage({
       pcmInputRef.current?.close(!captureWasPaused());
       vadRecorderRef.current = null;
       pcmInputRef.current = null;
-      setMicrophoneMuted(false);
+      if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
       const rawMsg = vadError instanceof Error ? vadError.message : "";
       let userMsg = "Live-режим недоступен";
       if (rawMsg.includes("WebSocket") || rawMsg.includes("closed before")) {
@@ -2160,9 +2213,17 @@ export function ChatPage({
     if (voicePausedRef.current || !liveConversation) return;
     if (!useNativeVoiceRef.current && !vadRecorderRef.current) return;
     const nextMuted = !microphoneMuted;
+    const previousMuted = microphoneMuted;
+    const actionRevision = ++nativeMicRequestRevisionRef.current;
+    nativeVoiceLocalChangeAtRef.current = Date.now();
+    const stateRevision = ++nativeVoiceStateRevisionRef.current;
     if (nextMuted) cancelPendingBargeIn();
     if (useNativeVoiceRef.current) {
       void setNativeVoiceMute(nextMuted).catch(() => {
+        if (nativeMicRequestRevisionRef.current !== actionRevision
+          || nativeVoiceStateRevisionRef.current !== stateRevision) return;
+        setMicrophoneMuted(previousMuted);
+        updateConversationStatus(previousMuted ? "Микрофон выключен" : "Микрофон включён");
         setError("Не удалось переключить микрофон");
       });
     } else {
@@ -2221,6 +2282,9 @@ export function ChatPage({
     clearLiveSttTranscript();
     cancelPendingBargeIn();
     if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+      nativeVoiceLocalChangeAtRef.current = Date.now();
+      nativeVoiceStateRevisionRef.current++;
+      nativeMicRequestRevisionRef.current++;
       nativeVoiceActiveRef.current = false;
       void stopNativeVoice().catch(() => undefined);
     }
@@ -2229,7 +2293,7 @@ export function ChatPage({
     pcmInputRef.current = null;
     vadRecorderRef.current = null;
     setLiveConversation(false);
-    setMicrophoneMuted(false);
+    if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
     interruptAssistantSpeech();
     stopVoicePlayback();
     setVoiceState("idle");
@@ -2258,6 +2322,9 @@ export function ChatPage({
       // that was still playing in the previous dialog.
       cancelPendingBargeIn();
       if (useNativeVoiceRef.current && nativeVoiceActiveRef.current) {
+        nativeVoiceLocalChangeAtRef.current = Date.now();
+        nativeVoiceStateRevisionRef.current++;
+        nativeMicRequestRevisionRef.current++;
         nativeVoiceActiveRef.current = false;
         void stopNativeVoice().catch(() => undefined);
       }
@@ -2266,7 +2333,7 @@ export function ChatPage({
       pcmInputRef.current = null;
       vadRecorderRef.current = null;
       setLiveConversation(false);
-      setMicrophoneMuted(false);
+      if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
       interruptAssistantSpeech();
       if (currentEmotion && currentEmotion !== "neutral") {
         setPersistentEmotion(currentEmotion);

@@ -449,6 +449,7 @@ impl Analyzer {
         let phases = period.ceil() as usize;
         for phase in 0..phases {
             let (mut total, mut weight, mut hits, mut i) = (0., 0_f32, 0, 0);
+            let mut recent_hits = 0;
             loop {
                 let offset = phase + (i as f32 * period).round() as usize;
                 if offset + 3 > n - oldest {
@@ -464,12 +465,27 @@ impl Analyzer {
                 let w = 1. - 0.55 * offset as f32 / HISTORY as f32;
                 total += strength * w;
                 weight += w;
-                hits += usize::from(strength > 0.085);
+                let hit = usize::from(strength > 0.085);
+                hits += hit;
+                // Speech can briefly sound periodic. Require the same grid
+                // to have evidence in both halves of the analysis window.
+                if offset * 2 < n - oldest {
+                    recent_hits += hit;
+                }
                 i += 1;
             }
             let score = total / weight.max(1.);
             average += score;
-            if hits >= 4 && hits * 5 >= i * 3 && score > best.0 {
+            // Once locked, let the existing confidence envelope handle
+            // short breaks instead of requiring a new lock on each fill.
+            let tracking = self
+                .pulse
+                .is_some_and(|p| (period / p.period - 1.).abs() < 0.07);
+            if hits >= 4
+                && hits * 5 >= i * 3
+                && (tracking || (recent_hits >= 2 && hits - recent_hits >= 2))
+                && score > best.0
+            {
                 best = (score, phase);
             }
         }
@@ -482,6 +498,16 @@ impl Analyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_a_brief_periodic_run_without_older_support() {
+        let mut analyzer = Analyzer::new();
+        // A short sequence of evenly spaced syllables can resemble a beat.
+        for beat in 0..6 {
+            analyzer.history[499 - beat * 50] = [0.8, 0.4, 0.2];
+        }
+        assert!(analyzer.fit_phase(499, 0, 50.).is_none());
+    }
 
     #[test]
     fn tracks_regular_bass_attacks_and_releases_on_pause() {

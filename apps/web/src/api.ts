@@ -406,8 +406,12 @@ export type NativeAudioDevices = {
 
 export type NativeVoiceState = {
   active: boolean;
+  /** Current native WASAPI session. Older cores only provide active. */
+  native_voice_active?: boolean;
   muted: boolean;
   volume: number;
+  /** Current output mute state. Older cores only provide volume. */
+  sound_muted?: boolean;
   phase: string;
   iris_speaking: boolean;
   speech_energy: number;

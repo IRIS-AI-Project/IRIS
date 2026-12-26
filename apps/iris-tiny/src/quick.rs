@@ -1,5 +1,9 @@
 //! Each online action starts one request for the current selection. No secrets or selected text on disk.
-use crate::{ipc_client::{IpcClient, QuickOutcome}, selection::Source, win};
+use crate::{
+    ipc_client::{IpcClient, QuickOutcome},
+    selection::Source,
+    win,
+};
 use serde_json::{Value, json};
 use std::{
     ptr::{null, null_mut},
@@ -12,14 +16,21 @@ use windows_sys::Win32::{
 
 #[derive(Default)]
 pub struct Quick {
+    probe: Option<(std::time::Instant, Receiver<Result<Source, String>>)>,
+    snapshot: Option<Source>,
+    custom: Option<String>,
+    instant: bool,
     reading: Option<Receiver<Result<Source, String>>>,
     source: Option<Source>,
     action: u32,
     pub needs_input: bool,
+    pub partial: bool,
     result: String,
     pending: Option<Receiver<Result<String, String>>>,
 }
 pub const CLIPBOARD: u32 = 46;
+pub const OTHER_FIX: u32 = 2005;
+pub const CUSTOM: u32 = 3000;
 pub const FIRST: u32 = 40;
 pub const CLEAN: u32 = 50;
 pub const UPPER: u32 = 51;
@@ -56,7 +67,10 @@ pub const LANGUAGE: u32 = 89;
 pub const REPLY_FRIENDLY: u32 = 90;
 
 pub fn is_action(cmd: u32) -> bool {
-    matches!(cmd, FIRST..=TRANSLATE | NATURAL..=REPLY_FRIENDLY) || is_local(cmd)
+    (CUSTOM..CUSTOM + 128).contains(&cmd)
+        || cmd == OTHER_FIX
+        || matches!(cmd, FIRST..=TRANSLATE | NATURAL..=REPLY_FRIENDLY)
+        || is_local(cmd)
 }
 
 pub fn is_local(cmd: u32) -> bool {
@@ -106,6 +120,7 @@ pub const COPY: u32 = 44;
 pub const RESET: u32 = 45;
 #[derive(Default, Clone)]
 pub struct Feedback {
+    pub original: Option<String>,
     pub text: String,
     pub buttons: [&'static str; 3],
 }
@@ -113,11 +128,50 @@ impl Feedback {
     fn message(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            original: None,
             buttons: ["", "", "Закрыть"],
         }
     }
 }
 impl Quick {
+    pub fn prime(&mut self, target: HWND) {
+        let (tx, rx) = mpsc::channel();
+        let window = target as usize;
+        self.probe = Some((std::time::Instant::now(), rx));
+        std::thread::spawn(move || {
+            let _ = tx.send(Source::capture(window as HWND));
+        });
+    }
+    pub fn context(&mut self) -> Option<bool> {
+        let (start, rx) = self.probe.as_ref()?;
+        let source = match rx.try_recv() {
+            Ok(Ok(s)) => Some(s),
+            Err(TryRecvError::Empty) if start.elapsed() < std::time::Duration::from_millis(650) => {
+                return None;
+            }
+            _ => None,
+        };
+        self.probe = None;
+        self.snapshot = source;
+        Some(self.snapshot.is_some())
+    }
+    pub fn captured_selection(&self) -> bool {
+        self.source.is_some()
+    }
+    pub fn prepare(&mut self, cmd: u32, menu: &crate::bloom_menu::Menu) {
+        if self.busy() || !is_action(cmd) {
+            return;
+        }
+        self.instant = match cmd {
+            FIRST => menu.instant,
+            OTHER_FIX => !menu.instant,
+            _ => false,
+        };
+        self.custom = cmd
+            .checked_sub(CUSTOM)
+            .and_then(|i| menu.custom.get(i as usize))
+            .map(|c| c.instruction.clone());
+    }
     fn ipc_action_name(action: u32) -> &'static str {
         match action {
             FIRST => "fix",
@@ -169,12 +223,17 @@ impl Quick {
     }
 
     fn process(&mut self, captured: Result<Source, String>, ipc: Option<&IpcClient>) -> Feedback {
+        let task = self
+            .custom
+            .clone()
+            .unwrap_or_else(|| instruction(self.action).to_owned());
+        let local_task = task.clone();
         self.process_with(
             captured,
-            |text, action| ipc?.send_quick_action(
-                Self::ipc_action_name(action), text, Some(instruction(action).to_owned()),
-            ),
-            |text, action| generate(text, instruction(action)),
+            |text, action| {
+                ipc?.send_quick_action(Self::ipc_action_name(action), text, Some(task.clone()))
+            },
+            move |text, _| generate(text, &local_task),
         )
     }
 
@@ -190,6 +249,7 @@ impl Quick {
             Err(e) => {
                 return Feedback {
                     text: e,
+                    original: None,
                     buttons: ["", "Из буфера", "Закрыть"],
                 };
             }
@@ -202,17 +262,11 @@ impl Quick {
                 .split('\u{fffc}')
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let text = if source.clipboard {
-                parts.collect::<Vec<_>>().join("\n")
-            } else {
-                parts
-                    .max_by_key(|s| s.chars().filter(|c| c.is_alphabetic()).count())
-                    .unwrap_or_default()
-                    .to_owned()
-            };
+            let text = parts.collect::<Vec<_>>().join("\n");
             if text.is_empty() {
                 return Feedback {
                     text: "Не вижу текста. Скопируйте фрагмент и нажмите «Из буфера».".into(),
+                    original: None,
                     buttons: ["", "Из буфера", "Закрыть"],
                 };
             }
@@ -246,13 +300,17 @@ impl Quick {
                 rx.recv_timeout(std::time::Duration::from_secs(45))
                     .unwrap_or(QuickOutcome::DisconnectedAfterAccept)
             });
-            let _ = tx.send(Self::run_via_ipc_or_standalone(outcome, || fallback(&text, action)));
+            let _ = tx.send(Self::run_via_ipc_or_standalone(outcome, || {
+                fallback(&text, action)
+            }));
         });
         self.progress()
     }
 
     fn captured(&mut self, result: Result<Source, String>, ipc: Option<&IpcClient>) -> Feedback {
+        self.partial = result.as_ref().is_ok_and(|s| s.text.contains('\u{fffc}'));
         if matches!(self.action, ASK | LANGUAGE)
+            || self.partial
             || !result.as_ref().is_ok_and(|s| !s.text.trim().is_empty())
         {
             self.source = result.ok().filter(|s| !s.text.trim().is_empty()).map(|s| {
@@ -293,7 +351,10 @@ impl Quick {
             self.process_with(
                 Ok(source),
                 |text, _| ipc?.send_quick_ask(&task, Some(text.to_owned())),
-                { let task = task.clone(); move |text, _| generate(text, &task) },
+                {
+                    let task = task.clone();
+                    move |text, _| generate(text, &task)
+                },
             )
         } else {
             self.process(Ok(source), ipc)
@@ -329,7 +390,31 @@ impl Quick {
         };
         self.pending = None;
         Some(match response {
+            Ok(text) if text.trim().is_empty() || text.contains('\0') => {
+                Feedback::message("Не удалось получить текст правки.")
+            }
             Ok(text) => {
+                if self.instant
+                    && self.action == FIRST
+                    && !text.trim().is_empty()
+                    && let Some(source) = self.source.as_ref().filter(|s| s.replaceable())
+                {
+                    if source.text == text {
+                        return Some(Feedback::message("Изменения не нужны."));
+                    }
+                    if source.replace(&text).is_ok() {
+                        self.source = None;
+                        return Some(Feedback::message("Текст заменён"));
+                    }
+                    // A provider can fail to confirm a successful write. Never retry.
+                    self.source = None;
+                    self.result = text;
+                    return Some(Feedback {
+                        original: None,
+                        text: format!("Проверьте поле. Замена не подтверждена.\n\n{}", self.result),
+                        buttons: ["", "Копировать", "Закрыть"],
+                    });
+                }
                 self.result = text;
                 self.output()
             }
@@ -339,6 +424,11 @@ impl Quick {
     fn output(&self) -> Feedback {
         Feedback {
             text: self.result.clone(),
+            original: self
+                .source
+                .as_ref()
+                .filter(|_| self.action == FIRST)
+                .map(|s| s.text.clone()),
             buttons: [
                 if !matches!(
                     self.action,
@@ -354,7 +444,13 @@ impl Quick {
             ],
         }
     }
-    pub fn run(&mut self, cmd: u32, target: HWND, owner: HWND, ipc: Option<&IpcClient>) -> Feedback {
+    pub fn run(
+        &mut self,
+        cmd: u32,
+        target: HWND,
+        owner: HWND,
+        ipc: Option<&IpcClient>,
+    ) -> Feedback {
         if cmd == RESET {
             *self = Self::default();
             return Feedback::default();
@@ -367,22 +463,50 @@ impl Quick {
             if !is_action(action) {
                 return Feedback::default();
             }
-            *self = Self::default();
-            self.action = action;
+            let snapshot = self.snapshot.take();
+            let probe = self.probe.take();
+            *self = Self {
+                custom: self.custom.take(),
+                instant: self.instant,
+                ..Self::default()
+            };
+            self.action = if action == OTHER_FIX { FIRST } else { action };
+            if self.action >= CUSTOM && self.custom.is_none() {
+                return Feedback::message("Команда недоступна.");
+            }
             if cmd == CLIPBOARD {
                 return self.process(Source::clipboard(), ipc);
             }
             let (tx, rx) = mpsc::channel();
             let window = target as usize;
             std::thread::spawn(move || {
-                let _ = tx.send(Source::capture(window as HWND));
+                let verify = |source: Source| {
+                    if !source.can_revalidate() {
+                        // Providers without an identity can only supply a fresh read-only fragment.
+                        Source::capture(window as HWND).map(|s| Source::fragment(s.text, false))
+                    } else if source.still_current() {
+                        Ok(source)
+                    } else {
+                        Err("Выделение изменилось.".into())
+                    }
+                };
+                let result = if let Some(source) = snapshot {
+                    verify(source)
+                } else if let Some((_, rx)) = probe {
+                    rx.recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap_or_else(|_| Err("Чтение прервано".into()))
+                        .and_then(verify)
+                } else {
+                    Source::capture(window as HWND)
+                };
+                let _ = tx.send(result);
             });
             self.reading = Some(rx);
             return self.progress();
         }
-        let Some(source) = &self.source else {
+        if cmd == REPLACE && self.source.is_none() {
             return Feedback::default();
-        };
+        }
         if self.result.is_empty() || !matches!(cmd, COPY | REPLACE) {
             return Feedback::default();
         }
@@ -396,7 +520,11 @@ impl Quick {
             .map_err(|e| e.to_string())
             .map(|_| "Скопировано")
         } else {
-            source.replace(&self.result).map(|_| "Текст заменён")
+            self.source
+                .as_ref()
+                .unwrap()
+                .replace(&self.result)
+                .map(|_| "Текст заменён")
         };
         match status {
             Ok(note) if cmd == COPY => {
@@ -408,16 +536,25 @@ impl Quick {
                 self.source = None;
                 Feedback::message(note)
             }
-            Err(e) => Feedback {
-                text: e,
-                buttons: ["", "Копировать", "Закрыть"],
-            },
+            Err(e) => {
+                if cmd == REPLACE {
+                    // A failed confirmation is not permission to repeat the write.
+                    self.source = None;
+                }
+                Feedback {
+                    text: format!("{e}\n\n{}", self.result),
+                    original: None,
+                    buttons: ["", "Копировать", "Закрыть"],
+                }
+            }
         }
     }
 }
 fn instruction(action: u32) -> &'static str {
     match action {
-        FIRST => "Исправь орфографию, грамматику, пунктуацию и опечатки.",
+        FIRST => {
+            "Исправь только орфографию, грамматику, пунктуацию и опечатки. Не меняй стиль, сленг и формулировки. Сохрани все абзацы."
+        }
         NATURAL => "Сделай речь естественной, убери канцеляризмы.",
         FORMAL => "Перепиши в официально-деловом стиле.",
         FRIENDLY => "Перепиши в дружелюбном тоне.",
@@ -615,15 +752,19 @@ fn browser_objects_never_reach_translation() {
         ..Quick::default()
     };
     let mixed = "\u{fffc}0:01 / 10:00\u{fffc}\u{fffc}OpenAI’s Sky Is Falling\u{fffc}";
-    let view = quick.process_with(Ok(Source::fragment(mixed.into(), false)), |text, action| {
-        assert_eq!(action, TRANSLATE);
-        assert_eq!(text, "OpenAI’s Sky Is Falling");
-        None
-    }, |text, action| {
-        assert_eq!(action, 42);
-        assert_eq!(text, "OpenAI’s Sky Is Falling");
-        Ok("Перевод".into())
-    });
+    let view = quick.process_with(
+        Ok(Source::fragment(mixed.into(), false)),
+        |text, action| {
+            assert_eq!(action, TRANSLATE);
+            assert_eq!(text, "0:01 / 10:00\nOpenAI’s Sky Is Falling");
+            None
+        },
+        |text, action| {
+            assert_eq!(action, 42);
+            assert_eq!(text, "0:01 / 10:00\nOpenAI’s Sky Is Falling");
+            Ok("Перевод".into())
+        },
+    );
     assert_eq!(view.text, "Перевожу…");
     assert!(quick.pending.is_some());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -646,7 +787,10 @@ fn ipc_disconnect_after_accept_never_duplicates_action() {
         called = true;
         Ok("fallback".into())
     });
-    assert!(!called, "must not fall back to standalone after IPC acceptance");
+    assert!(
+        !called,
+        "must not fall back to standalone after IPC acceptance"
+    );
     assert!(res.is_err());
 
     let mut called_unavail = false;
@@ -657,10 +801,10 @@ fn ipc_disconnect_after_accept_never_duplicates_action() {
     assert!(called_unavail);
     assert_eq!(res_unavail.unwrap(), "standalone-ok");
 
-    let res_ok = Quick::run_via_ipc_or_standalone(
-        QuickOutcome::Result(Ok("ipc-ok".into())),
-        || Ok("standalone-unused".into()),
-    );
+    let res_ok =
+        Quick::run_via_ipc_or_standalone(QuickOutcome::Result(Ok("ipc-ok".into())), || {
+            Ok("standalone-unused".into())
+        });
     assert_eq!(res_ok.unwrap(), "ipc-ok");
 }
 #[test]
@@ -669,13 +813,13 @@ fn object_only_and_single_fragment() {
         action: UPPER,
         ..Quick::default()
     };
-    let empty = quick.process(Ok(Source::fragment("\u{fffc} \u{fffc}".into(), false)), None);
+    let empty = quick.process(
+        Ok(Source::fragment("\u{fffc} \u{fffc}".into(), false)),
+        None,
+    );
     assert_eq!(empty.buttons[1], "Из буфера");
     let single = quick.process(
-        Ok(Source::fragment(
-            "\u{fffc}abc\nxyz\u{fffc}".into(),
-            false,
-        )),
+        Ok(Source::fragment("\u{fffc}abc\nxyz\u{fffc}".into(), false)),
         None,
     );
     assert_eq!(single.text, "ABC\nXYZ");
@@ -690,9 +834,17 @@ fn pending_action_cannot_double_submit_or_restore_closed_panel() {
         pending: Some(rx),
         ..Quick::default()
     };
-    assert_eq!(quick.run(42, null_mut(), null_mut(), None).text, "Перевожу…");
+    assert_eq!(
+        quick.run(42, null_mut(), null_mut(), None).text,
+        "Перевожу…"
+    );
     assert!(quick.reading.is_none());
-    assert!(quick.run(RESET, null_mut(), null_mut(), None).text.is_empty());
+    assert!(
+        quick
+            .run(RESET, null_mut(), null_mut(), None)
+            .text
+            .is_empty()
+    );
     assert!(tx.send(Ok("late reply".into())).is_err());
     assert!(quick.poll(None).is_none());
 }
@@ -784,15 +936,64 @@ fn input_waits_for_explicit_submission() {
     }
 }
 
-
 #[test]
 fn offline_and_invalid_edits_never_reach_ipc() {
-    for (action, text) in [(CLEAN, "abc   def".into()), (LAYOUT, "ghbdtn".into()),
-        (TRANSLATE, "x".repeat(12_001)), (ASK, "x".repeat(12_001)), (TRANSLATE, " ".into())] {
-        let mut quick = Quick { action, ..Quick::default() };
-        quick.process_with(Ok(Source::fragment(text, true)),
+    for (action, text) in [
+        (CLEAN, "abc   def".into()),
+        (LAYOUT, "ghbdtn".into()),
+        (TRANSLATE, "x".repeat(12_001)),
+        (ASK, "x".repeat(12_001)),
+        (TRANSLATE, " ".into()),
+    ] {
+        let mut quick = Quick {
+            action,
+            ..Quick::default()
+        };
+        quick.process_with(
+            Ok(Source::fragment(text, true)),
             |_, _| panic!("should not send to Core"),
-            |_, _| panic!("should not send to provider"));
+            |_, _| panic!("should not send to provider"),
+        );
         assert!(!quick.busy());
     }
+}
+
+#[test]
+fn correction_mode_is_scoped_to_one_click() {
+    let mut menu = crate::bloom_menu::Menu::default();
+    let mut q = Quick::default();
+    for instant in [false, true] {
+        menu.instant = instant;
+        q.prepare(FIRST, &menu);
+        assert_eq!(q.instant, instant);
+        q.prepare(OTHER_FIX, &menu);
+        assert_ne!(q.instant, instant);
+        q.prepare(FIRST, &menu);
+        assert_eq!(q.instant, instant);
+        q.prepare(TRANSLATE, &menu);
+        assert!(!q.instant);
+    }
+    menu.custom.push(crate::bloom_menu::Custom {
+        id: "custom:1".into(),
+        name: "Конспект".into(),
+        instruction: "Сократи".into(),
+        icon: 1,
+    });
+    q.prepare(CUSTOM, &menu);
+    assert_eq!(q.custom.as_deref(), Some("Сократи"));
+    assert_eq!(Quick::ipc_action_name(CUSTOM), "rewrite");
+    assert!(!q.instant);
+}
+
+#[test]
+fn partial_selection_needs_confirmation_and_never_grants_write_access() {
+    let mut quick = Quick {
+        action: FIRST,
+        instant: true,
+        ..Quick::default()
+    };
+    quick.captured(Ok(Source::fragment("один\u{fffc}два".into(), false)), None);
+    assert!(quick.needs_input && quick.partial && !quick.busy());
+    assert_eq!(quick.input().1, "один\nдва");
+    assert_eq!(quick.output().buttons, ["", "Копировать", "Закрыть"]);
 }

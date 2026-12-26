@@ -205,6 +205,92 @@ fn wrap_rows(part: usize, amount: f32, sphere: &[V]) -> [WrapRow; L + 1] {
     })
 }
 
+// Pose each cushion as a whole around its own middle. The front one stays
+// the same size even when the head comes to rest behind its upper edge.
+struct PadPose {
+    pivot: V,
+    center: V,
+    roll: (f32, f32),
+    yaw: (f32, f32),
+}
+
+impl PadPose {
+    fn place(&self, p: V) -> V {
+        self.center + (p - self.pivot).rotate(self.roll).yaw(self.yaw)
+    }
+}
+
+fn rest_poses(life: &Life) -> [PadPose; 6] {
+    let nap = life.cradle;
+    let side = life.sleep_side();
+    let nestle = life.sleep_cover * 0.5;
+    let bud = life.bud_amount;
+    let pose = |pivot: V, pillow: V, closed: V, rest_roll: f32, bud_roll: f32, yaw: f32| PadPose {
+        pivot,
+        center: pivot + pillow * nap + closed * bud,
+        roll: (rest_roll * nap + bud_roll * bud).sin_cos(),
+        yaw: (yaw * bud).sin_cos(),
+    };
+    let shoulder = |sign: f32| {
+        let under_cheek = (sign * side).max(0.);
+        V(
+            sign * (0.03 - 0.045 * nestle),
+            0.022 - 0.050 * nestle + 0.045 * under_cheek,
+            0.046 + 0.046 * under_cheek,
+        )
+    };
+    [
+        pose(
+            V(-0.43, -0.07, -0.4),
+            V(-0.06, 0.125, 0.),
+            V(0.13, -0.095, -0.025),
+            -0.21,
+            0.0,
+            0.,
+        ),
+        pose(
+            V(0.14, -0.18, -0.52),
+            V(0.08 * side, 0.26, 0.),
+            V(-0.045, 0.048, -0.13),
+            0.21 * side,
+            -0.06,
+            0.,
+        ),
+        pose(
+            V(0.53, 0.08, -0.36),
+            V(0.036, 0.08, 0.),
+            V(-0.17, -0.18, -0.015),
+            0.16,
+            -0.12,
+            0.,
+        ),
+        pose(
+            V(-0.59, 0.33, 0.33),
+            shoulder(-1.),
+            V(0.19, -0.14, 0.34),
+            -0.19,
+            -0.015,
+            0.12,
+        ),
+        pose(
+            V(0.52, 0.40, 0.30),
+            shoulder(1.),
+            V(-0.185, -0.23, 0.39),
+            0.19,
+            0.065,
+            -0.14,
+        ),
+        pose(
+            V(-0.10, 0.66, 0.72),
+            V(0.064 * side, -0.014 - 0.038 * nestle, 0.035),
+            V(0.059, -0.147, 0.24),
+            0.075 * side,
+            -0.08,
+            0.,
+        ),
+    ]
+}
+
 struct Core {
     center: V,
     width: f32,
@@ -292,8 +378,8 @@ impl Renderer {
             prev_bounds: [0, 0, 0, 0],
         }
     }
-    // Orthographic camera looking along -Z. Recompute normals after skinning,
-    // including on folded petals and curved eyelids.
+    // Orthographic camera looking along -Z. Cushion and face normals
+    // follow the final deformed mesh. Eye shading stays in local space.
     pub fn draw(
         &mut self,
         life: &Life,
@@ -343,22 +429,8 @@ impl Renderer {
         let turn = life.turn.sin_cos();
         let tilt = life.angle.sin_cos();
         let pitch = life.pitch.sin_cos();
-        // C, D and E share the same mesh. Interpolate offsets once per draw.
-        let cover = life.sleep_cover;
-        let d = cover.min(1.);
-        let e = (cover - 1.).max(0.);
-        let blend = |c: f32, middle: f32, deep: f32| {
-            life.cradle * (c + (middle - c) * d + (deep - middle) * e)
-        };
-        let core = Core::new(life, blend(0.097, 0.119, 0.142));
-        let side_in = blend(0.078, 0.088, 0.101);
-        let side_up = blend(0.194, 0.231, 0.267);
-        let front_up = blend(0.133, 0.171, 0.206);
-        let front_width = blend(0., 0.055, 0.078);
-        let front_depth = blend(0., 0.065, 0.081);
-        let front_shoulder = blend(0., 0.014, 0.020);
-        let eye_clearance = blend(0., 0., 0.050);
-        let seam = blend(0.038, 0.048, 0.058);
+        let pads = (life.cradle + life.bud_amount > 0.0001).then(|| rest_poses(life));
+        let core = Core::new(life, 0.045 * life.cradle + 0.25 * life.bud_amount);
         let eye_angles = life.eyes.map(|eye| eye.angle.sin_cos());
         let project = |p: V| {
             let p = p.yaw(turn);
@@ -385,89 +457,17 @@ impl Renderer {
                         life.bend[part],
                         &wraps[part][index / U],
                     );
-                    // Draw the free ends around the face as the bud closes.
-                    // The roots stay attached to the calyx.
-                    let curl = life.bud_amount * ((1. - q.1) * 0.5).powi(2);
-                    match part {
-                        3 => {
-                            petal.0 += 0.22 * curl;
-                            petal.1 -= 0.07 * curl;
-                            petal.2 += 0.06 * curl;
-                        }
-                        4 => {
-                            petal.0 -= 0.22 * curl;
-                            petal.1 -= 0.07 * curl;
-                            petal.2 += 0.06 * curl;
-                        }
-                        5 => {
-                            petal.1 -= 0.21 * curl;
-                            petal.2 += 0.09 * curl;
-                        }
-                        _ => {
-                            petal.0 += (core.center.0 - petal.0) * 0.12 * curl;
-                            petal.1 += 0.10 * curl;
-                        }
-                    }
                     if part == 5 {
-                        // Wrap in depth without pulling the lip into a point.
                         let shoulder = q.0 * q.0;
                         petal.1 += shoulder * (0.039 + 0.052 * q.1);
                         petal.0 += q.0 * 0.031 * q.1 * q.1;
                         petal.2 += 0.038 * shoulder;
-                        // The lip yields locally where the head rests against it.
-                        let across = (petal.0 - core.center.0) / 0.38;
-                        let pressure = life.cradle
-                            * (1. - across * across).max(0.).powi(2)
-                            * ((1. - q.1) * 0.5).powi(2);
-                        petal.1 += 0.075 * pressure
-                            - front_up * (0.65 + 0.35 * (1. - q.1) * 0.5)
-                            - front_shoulder * shoulder;
-                        petal.2 -= 0.045 * pressure + front_depth * (0.7 + 0.3 * shoulder);
-                        petal.0 += front_width * q.0;
-                        // Keep more volume near the rounded ends as the petal curls.
-                        petal.1 += front_width * 0.65 * shoulder * q.1;
-                        petal.2 += front_width * 0.55 * shoulder * q.2;
-                        // Extend only the lower lip directly under the head.
-                        // The front crest and ends retain their original shapes.
-                        let across = (petal.0 - core.center.0) / 0.53;
-                        let lower = ((1. + q.1) * 0.5).powi(2);
-                        let overlap = seam * lower * (1. - across * across).max(0.).powi(2);
-                        petal.1 += overlap;
-                        petal.2 += 0.20 * overlap;
                     } else if part == 3 || part == 4 {
                         petal.2 += 0.034 * q.2 * (1. - q.1 * q.1);
                         petal.1 -= 0.018 * q.0 * q.0;
-                        let free_end = (1. - q.1) * 0.5;
-                        let flex = free_end * (1. + 0.4 * (1. - free_end));
-                        let load = life.cradle * flex;
-                        if part == 3 {
-                            // Shorten the tip more than the broad middle of the blade.
-                            petal.0 += 0.16 * load * free_end;
-                            petal.1 += 0.10 * load;
-                        }
-                        let cheek = if part == 3 { -1. } else { 1. };
-                        petal.0 -= cheek * (0.065 * load + side_in * flex);
-                        petal.1 += (-cheek * q.0).max(0.) * eye_clearance * flex
-                            - 0.048 * load
-                            - side_up * flex;
-                        if part == 4 {
-                            // Tuck the lower half behind the front petal during sleep.
-                            let lower = (1. - free_end).powi(2) * life.cradle;
-                            petal.0 -= 0.075 * lower;
-                            petal.1 -= 0.17 * lower;
-                        }
-                        let weight = load * (cheek * life.sleep_side()).max(0.);
-                        petal.1 += 0.085 * weight;
-                        petal.2 -= 0.08 * weight;
-                    } else {
-                        let t = (1. + q.1) * 0.5;
-                        let relax = life.cradle * (1. - t * t);
-                        let fall = if part == 1 { 0.27 } else { 0.15 };
-                        petal.0 += 0.15 * relax * (core.center.0 - petal.0);
-                        petal.1 += fall * relax;
-                        petal.2 -= fall * 0.55 * relax;
                     }
-                    petal
+                    pads.as_ref()
+                        .map_or(petal, |poses| poses[part].place(petal))
                 } else if part == 6 {
                     core.skin(V(
                         q.0 * RADII.0 * (1. - 0.033 * q.1),
@@ -477,11 +477,13 @@ impl Renderer {
                 } else {
                     let eye = life.eyes[part - 7];
                     let sign = if part == 7 { -1. } else { 1. };
+                    // Closing a lid turns the oval into a short, round-ended
+                    // stroke. Only the lower half rises when she smiles.
+                    let end = q.0 * (7. / (1. + 6. * q.0 * q.0)).sqrt();
                     let profile = V(
-                        q.0 * eye.width,
-                        q.1 * (0.02 + 0.035 * eye.aperture)
-                            + self.eye_caps[index / U] * 0.052 * eye.aperture
-                            + (0.5 - q.0 * q.0) * eye.curve,
+                        eye.width * (q.0 + 0.74 * eye.lid * (end - q.0)),
+                        (q.1 - 0.45 * eye.cheek * q.1.max(0.).powi(2)) * eye.height
+                            + self.eye_caps[index / U] * eye.cap,
                         0.,
                     )
                     .rotate(eye_angles[part - 7]);
@@ -494,7 +496,10 @@ impl Renderer {
                             - (y / RADII.1).powi(2))
                         .max(0.)
                         .sqrt();
-                    core.skin(V(x, y, z + 0.007 + 0.036 * q.2))
+                    // The lids tuck behind the closing cushions together,
+                    // before just a black corner can peek through the seam.
+                    let tuck = ((life.bud_amount - 0.61) / 0.18).clamp(0., 1.);
+                    core.skin(V(x, y, z + 0.007 + 0.036 * q.2 - 0.052 * tuck))
                 };
                 v.p = project(p);
                 if v.p.1 > bottom {
@@ -552,12 +557,31 @@ impl Renderer {
             for j in 0..=L {
                 for k in 0..U {
                     let idx = j * U + k;
+                    if part >= 7 {
+                        // A faint satin gradient follows the oval, fading out as
+                        // it closes so even a one-pixel blink stays solid ink.
+                        let q = self.sphere[idx];
+                        let tone = (0.38 * q.2 - 0.42 * q.0 - 0.55 * q.1 - 0.24)
+                            * (1. - life.eyes[part - 7].lid);
+                        mesh[idx].color = V(56., 46., 68.) + V(13., 12., 14.) * tone;
+                        continue;
+                    }
                     let m = j.clamp(1, L - 1) * U;
                     let dx = mesh[m + (k + 1) % U].p - mesh[m + (k + U - 1) % U].p;
                     let dy = mesh[m + k + U].p - mesh[m + k - U].p;
                     let normal = dx.cross(dy).unit();
-                    if normal.2 > -0.24 || part >= 7 {
+                    if normal.2 > -0.24 {
                         mesh[idx].color = shade(normal, mesh[idx].p, part, &lobes) + tint;
+                        let q = self.sphere[idx];
+                        if part == 6 && life.blush > 0.005 && q.2 > 0. {
+                            // Diffuse warmth painted in skin coordinates, so it
+                            // stays on the cheeks as the head tips and turns.
+                            let x = (q.0.abs() - 0.45) / 0.26;
+                            let y = (q.1 - 0.25) / 0.16;
+                            let blush = (1. - x * x - y * y).max(0.).powi(2) * life.blush;
+                            mesh[idx].color =
+                                mesh[idx].color + (V(255., 125., 148.) - mesh[idx].color) * blush;
+                        }
                     } else {
                         mesh[idx].color = matte_dark;
                     }
@@ -651,7 +675,6 @@ fn resolve_rect<const S: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     #[ignore = "Writes visual inspection images to artifacts/bloom-poses"]
     fn export_pose_previews() {
@@ -661,11 +684,33 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/bloom-poses");
         fs::create_dir_all(&dir).unwrap();
         let size = 280usize;
-        for name in ["idle", "sleep", "bud", "curious"] {
-            let mut life = Life::new();
-            let input = match name {
-                "sleep" => Input {
-                    rest: 1.,
+        for (name, frames) in [
+            ("idle", 90),
+            ("sit", 240),
+            ("settling", 53),
+            ("sleep", 360),
+            ("sleep-right", 360),
+            ("curling", 20),
+            ("bud", 100),
+            ("carried", 65),
+            ("curious", 90),
+            ("listen", 76),
+            ("speak", 52),
+            ("playful", 27),
+            ("think", 75),
+            ("tender", 84),
+            ("unfold", 90),
+            ("peek", 40),
+        ] {
+            let mut life = Life::for_preview(name == "sleep-right");
+            let mut input = match name {
+                "sit" | "settling" | "sleep" | "sleep-right" => Input {
+                    rest: if name == "sit" { 0.48 } else { 1. },
+                    ..Default::default()
+                },
+                "carried" => Input {
+                    grip: Some(V(0.52, -0.22, 0.)),
+                    velocity: V(5., -4., 0.),
                     ..Default::default()
                 },
                 "curious" => Input {
@@ -681,14 +726,42 @@ mod tests {
                 },
                 _ => Input::default(),
             };
-            if name == "bud" {
+            match name {
+                "listen" => {
+                    input.iris.phase = iris_ipc::IrisBloomPhase::Listening;
+                    input.iris.user_speaking = true;
+                }
+                "speak" => {
+                    input.iris.phase = iris_ipc::IrisBloomPhase::Speaking;
+                    input.voice = 0.72;
+                }
+                "playful" => {
+                    input.iris.playful = 0.95;
+                    input.iris.joy = 0.72;
+                }
+                "tender" => {
+                    input.iris.tender = 0.95;
+                    input.iris.joy = 0.54;
+                }
+                "think" => input.busy = true,
+                "unfold" => life.curl_bud(1.),
+                _ => {}
+            }
+            if matches!(name, "bud" | "curling" | "peek") {
                 life.curl_bud(12.);
             }
-            for _ in 0..if name == "sleep" { 600 } else { 90 } {
+            for _ in 0..frames {
                 life.update(1. / 60., input);
             }
             let mut pixels = vec![0u32; size * size];
-            Renderer::new().draw(&life, size, 90., &mut pixels, false, f32::INFINITY);
+            Renderer::new().draw(
+                &life,
+                size,
+                90.,
+                &mut pixels,
+                input.grip.is_none(),
+                f32::INFINITY,
+            );
             // A top-down 32-bit BMP with an opaque background for inspection.
             let mut bmp = Vec::new();
             let bytes = (size * size * 4) as u32;
@@ -723,7 +796,7 @@ mod tests {
             life.update(
                 0.05,
                 super::super::life::Input {
-                    roll: i as f32 * 0.25,
+                    velocity: V(i as f32 * 2., 0., 0.),
                     ..Default::default()
                 },
             );
@@ -736,8 +809,7 @@ mod tests {
     }
 }
 
-// Diffuse colour ramps in display space. A broad upper-left key fades
-// into cool fill, without a specular or emissive component.
+// Shadow and lit colours in display space, from the rear pads to the face.
 const MATTE: [(V, V); 7] = [
     (V(182., 139., 193.), V(255., 247., 243.)),
     (V(147., 98., 186.), V(246., 227., 255.)),
@@ -748,14 +820,10 @@ const MATTE: [(V, V); 7] = [
     (V(167., 128., 163.), V(255., 248., 243.)),
 ];
 fn shade(n: V, p: V, part: usize, lobes: &[[V; 3]; 7]) -> V {
-    let key = n.dot(V(-0.568, -0.766, 0.303)).clamp(-1., 1.);
-    if part >= 7 {
-        let soft = n.dot(V(-0.29, -0.36, 0.886)).max(0.).powi(8);
-        return V(40., 35., 47.)
-            + V(36., 34., 30.) * ((key + 1.) * 0.5).powi(3)
-            + V(24., 23., 25.) * soft;
-    }
+    const KEY: V = V(-0.568, -0.766, 0.303);
+    let key = n.dot(KEY).clamp(-1., 1.);
     let mut contact = 0.;
+    let mut shadow = 0f32;
     for (i, centres) in lobes.iter().enumerate() {
         if i == part {
             continue;
@@ -764,19 +832,32 @@ fn shade(n: V, p: V, part: usize, lobes: &[[V; 3]; 7]) -> V {
         let mut shade = 0f32;
         for &c in centres {
             let d = c - p;
-            let near = (1. - d.dot(d) * inv_r2).max(0.);
-            shade = shade.max(near * near * (0.51 + n.dot(d)).max(0.));
+            let dist2 = d.dot(d);
+            // A cushion in front also softens the surface just behind its edge.
+            let front = d.2.max(0.);
+            let near = (1. - (dist2 - 0.52 * front * front) * inv_r2).max(0.);
+            shade = shade.max(near * near * (0.45 + n.dot(d)).max(0.));
+            // Distance to the key ray, with a soft falloff for distant blockers.
+            let along = d.dot(KEY).max(0.);
+            let cover = (1. - (dist2 - 0.81 * along * along) * inv_r2).max(0.);
+            shadow = shadow.max(cover * cover * along);
         }
         contact += shade;
     }
     let (dark, light) = MATTE[part];
-    let diffuse = (0.50 + key * 0.445 + 0.065 * n.2 - 0.052 * p.1).clamp(0., 1.);
+    let diffuse = (0.456 + 0.457 * key + 0.09 * n.2 - 0.046 * p.1).clamp(0., 1.);
     let weight = if part == 6 {
-        0.62 * diffuse + 0.38 * diffuse.sqrt()
+        0.43 * diffuse + 0.57 * diffuse.sqrt()
     } else {
         diffuse
     };
-    dark + (light - dark) * weight - V(64., 70., 58.) * (contact / (1. + 0.65 * contact))
+    let occlusion = contact / (1. + contact);
+    let base = dark + (light - dark) * weight - V(132., 150., 111.) * occlusion;
+    // Broad highlights and cool reflected light fade inside folds.
+    let soft = n.dot(V(-0.385, -0.515, 0.765)).max(0.).powi(12);
+    let rim = (1. - n.2.max(0.)).powi(2) * (0.60 + 0.35 * n.0 - 0.20 * n.1);
+    base + (V(8., 7., 5.) * soft + V(42., 33., 45.) * rim) * (1. - occlusion)
+        - V(54., 63., 42.) * (shadow * (0.52 + 0.48 * key))
 }
 fn triangle([a, b, c]: [Vertex; 3], w: usize, z: &mut [f32], dst: &mut [u32]) {
     let e = b.p - a.p;

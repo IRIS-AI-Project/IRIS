@@ -73,7 +73,7 @@ fn ink(color: u32, opacity: f32) -> Paint<'static> {
 pub(super) fn fill(c: &mut PixmapMut, path: &Path, tr: Transform, color: u32, opacity: f32) {
     c.fill_path(path, &ink(color, opacity), FillRule::Winding, tr, None);
 }
-pub(super) fn icon(c: &mut PixmapMut, i: usize, tr: Transform, opacity: f32) {
+pub(super) fn icon(c: &mut PixmapMut, i: usize, tr: Transform, color: u32, opacity: f32) {
     let mut p = PathBuilder::new();
     match i {
         // Languages
@@ -164,12 +164,12 @@ pub(super) fn icon(c: &mut PixmapMut, i: usize, tr: Transform, opacity: f32) {
         ..Default::default()
     };
     if let Some(path) = p.finish() {
-        c.stroke_path(&path, &ink(BASE, opacity), &stroke, tr, None);
+        c.stroke_path(&path, &ink(color, opacity), &stroke, tr, None);
     }
 }
 
 #[derive(Default)]
-pub(super) struct Labels(HashMap<(&'static str, u8, u8), Mask>);
+pub(super) struct Labels(HashMap<(String, u8, u8), Mask>);
 pub(super) struct Mask {
     width: usize,
     height: usize,
@@ -182,7 +182,7 @@ impl Labels {
     pub(super) fn draw(
         &mut self,
         c: &mut PixmapMut,
-        label: &'static str,
+        label: &str,
         font: f32,
         width: u8,
         scale: f32,
@@ -195,13 +195,28 @@ impl Labels {
         if opacity < 0.05 {
             return;
         }
-        let mask = match self.0.entry((label, font as u8, width)) {
+        let mask = match self.0.entry((label.to_owned(), font as u8, width)) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 // Cache 4x coverage for consistent stroke weight at small sizes.
-                let Some(mask) = (0..7)
+                let mask = (0..7)
                     .find_map(|i| Mask::new(label, font - i as f32 * 0.5, scale, width.into(), 4))
-                else {
+                    .or_else(|| {
+                        let mut shortened = label.to_owned();
+                        while shortened.pop().is_some() {
+                            if let Some(mask) = Mask::new(
+                                &format!("{shortened}…"),
+                                font - 2.,
+                                scale,
+                                width.into(),
+                                4,
+                            ) {
+                                return Some(mask);
+                            }
+                        }
+                        None
+                    });
+                let Some(mask) = mask else {
                     return;
                 };
                 e.insert(mask)

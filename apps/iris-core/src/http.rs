@@ -466,11 +466,7 @@ async fn voice_volume(State(core): State<Arc<Core>>, Json(body): Json<Value>) ->
     let vol = body["volume"]
         .as_f64()
         .ok_or_else(|| HttpError::invalid("volume number required"))?;
-    let clamped = vol.clamp(0.0, 1.5);
-    let mut patch = Map::new();
-    patch.insert("voice_volume".into(), json!(clamped));
-    core.patch_settings(patch).await?;
-    Ok(Json(core.voice.state_json()))
+    Ok(Json(core.set_voice_volume(vol).await?))
 }
 
 async fn voice_latency(State(core): State<Arc<Core>>, Query(q): Query<EventQuery>) -> Json<Value> {
@@ -643,7 +639,7 @@ async fn avatar_stop(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> 
 }
 
 async fn avatar_test_emotion(State(core): State<Arc<Core>>, Json(body): Json<Value>) -> Json<Value> {
-    Json(core.avatar.set_emotion(
+    Json(core.set_avatar_emotion(
         body["session_id"].as_str(),
         body["emotion"].as_str().unwrap_or("neutral"),
         body["intensity"].as_f64().unwrap_or(0.8),
@@ -749,8 +745,7 @@ async fn dispatch_feed_events(
                     d.speech_starts += 1;
                     d.last_stage = Some("speech_started".into());
                 });
-                core.voice
-                    .set_phase(iris_ipc::IrisBloomPhase::Listening, false);
+                core.voice.user_speech_started();
                 if !send(
                     socket,
                     json!({"type": "voice.input.speech_started", "generation": generation}),
@@ -1038,16 +1033,22 @@ async fn voice_input_socket(
                                     d.non_silent_frames += 1;
                                 }
                             });
+                            let was_speaking = input.speaking();
                             match input.feed_detailed(&canonical).await {
                                 Ok(events) => {
+                                    let ended = !input.speaking() && (was_speaking || !events.is_empty());
                                     if !events.is_empty() {
                                         generation += 1;
                                         if !dispatch_feed_events(&mut socket, &core, &session, generation, events).await {
                                             break;
                                         }
                                     }
+                                    if ended {
+                                        core.voice.user_speech_ended();
+                                    }
                                 }
                                 Err(err) => {
+                                    core.voice.user_speech_ended();
                                     let msg = err.to_string();
                                     core.voice.update_diagnostics(|d| {
                                         d.errors += 1;
@@ -1390,12 +1391,7 @@ async fn voice_socket(
                                 }
                                 Some("playback.finished") => {
                                     core.voice.set_browser_speaking(false);
-                                    let next = if core.voice.is_any_voice_active() {
-                                        iris_ipc::IrisBloomPhase::Listening
-                                    } else {
-                                        iris_ipc::IrisBloomPhase::Idle
-                                    };
-                                    core.voice.set_phase(next, false);
+                                    core.voice.finish_playback(false);
                                     core.voice.update_diagnostics(|d| {
                                         d.playback_finished += 1;
                                         d.last_stage = Some("playback_finished".into());
@@ -1494,7 +1490,12 @@ async fn voice_socket(
                 }
             }
         }
-        core.voice.set_browser_speaking(false);
+        if core.voice.is_browser_speaking() {
+            core.voice.set_browser_speaking(false);
+            if !core.voice.shared.is_speaking() {
+                core.voice.finish_playback(true);
+            }
+        }
         drop(subscription);
         core.live_disconnected(&session).await;
     }))
