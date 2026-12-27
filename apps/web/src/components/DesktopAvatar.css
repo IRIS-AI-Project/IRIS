@@ -39,7 +39,7 @@ html.desktop-avatar-root, .desktop-avatar-root body, .desktop-avatar-root #root 
 .desktop-avatar-composer { position: relative; border-radius: inherit; corner-shape: inherit; }
 .desktop-avatar-composer textarea { --field-surface: linear-gradient(transparent, transparent); --field-edge: var(--field-surface) !important; --field-border-current: 0px !important; --field-depth: 0 0 0 transparent; --rim-halo: 0 0 0 transparent; --field-padding: 20px 60px 20px 20px;
   display: block; box-sizing: border-box; width: 100%; height: 160px; min-height: 160px; resize: none; border: 0; border-radius: var(--radius-md); corner-shape: var(--corner-shape); color: var(--color-text);
-  font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif); font-size: 18px; font-weight: 500; line-height: 1.55;
+  font-family: var(--font-subtitles, var(--font-ui)); font-size: 18px; font-weight: 500; line-height: 1.55;
 }
 .desktop-avatar-composer > button { position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 18px; corner-shape: var(--corner-shape); }
 .desktop-avatar-error { display: flex; align-items: start; gap: 8px; padding: 12px 14px; pointer-events: auto; font: 400 12px/1.5 var(--font-ui); color: var(--color-text-soft); overflow-wrap: anywhere; }
@@ -66,7 +66,7 @@ html.desktop-avatar-root, .desktop-avatar-root body, .desktop-avatar-root #root 
 }
 .desktop-avatar-captions p {
   margin: 0;
-  font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif);
+  font-family: var(--font-subtitles, var(--font-ui));
   font-size: 18px;
   font-weight: 700;
   line-height: 24px;

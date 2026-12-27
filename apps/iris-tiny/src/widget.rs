@@ -333,7 +333,7 @@ fn text(
             CLIP_DEFAULT_PRECIS as u32,
             ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_DONTCARE) as u32,
-            windows_sys::w!("Geologica"),
+            panel::ui_face(),
         )
     };
     if font.is_null() {

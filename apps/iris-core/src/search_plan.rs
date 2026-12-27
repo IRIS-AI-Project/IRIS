@@ -213,7 +213,8 @@ mod tests {
         let input = candidate(&s, &m, false).unwrap();
         assert_eq!(input["previous"], json!([m[1]["content"]]));
         assert!(!input.to_string().contains("guess"));
-        for blocked in ["Не ищи больше", "поищи в моих заметках", "найди пароль"]
+        for blocked in ["Не ищи больше", "поищи в моих заметках", "найди пароль",
+            "Ирис, «поищи новости»", "Только не используй интернет"]
         {
             m.last_mut().unwrap()["content"] = json!(blocked);
             assert!(candidate(&s, &m, false).is_none());

@@ -32,7 +32,6 @@ pub struct Reply {
     pub candidates: Value,
     pub companion: Value,
     pub opinion: Option<Value>,
-    pub coding_delegation: Option<f64>,
     pub continuity: Option<Value>,
     pub dialogue_style: Option<String>,
     pub usage: Option<Value>,
@@ -217,10 +216,58 @@ impl Provider {
     }
     pub async fn generate<F>(
         &self,
+        messages: Vec<Value>,
+        live: bool,
+        memory: bool,
+        skills: &crate::skills::Skills<'_>,
+        mut on_delta: F,
+    ) -> std::result::Result<Reply, ProviderError>
+    where
+        F: FnMut(&str, &Value) + Send,
+    {
+        if let Some(answer) = &skills.answer {
+            return Ok(local_reply(
+                answer.text.clone(),
+                answer.metadata.clone(),
+                &mut on_delta,
+            ));
+        }
+        let mut receipt = None;
+        let mut started = false;
+        let result = self
+            .generate_response(
+                messages,
+                live,
+                memory,
+                skills,
+                &mut receipt,
+                |text, meta| {
+                    started |= !text.is_empty();
+                    on_delta(text, meta);
+                },
+            )
+            .await;
+        // Never repeat a side effect to recover a missing final answer.
+        if skills.requires_call() && result.is_err() && !started && !skills.cancel.is_cancelled() {
+            let text = if receipt.is_some() {
+                "Напоминание сохранено."
+            } else {
+                "Не удалось сохранить напоминание. Проверь подключение и настройки напоминаний."
+            };
+            let meta =
+                receipt.unwrap_or_else(|| json!({"name":"create_reminder","status":"failed"}));
+            return Ok(local_reply(text.into(), meta, &mut on_delta));
+        }
+        result
+    }
+
+    async fn generate_response<F>(
+        &self,
         mut messages: Vec<Value>,
         live: bool,
         memory: bool,
         skills: &crate::skills::Skills<'_>,
+        receipt: &mut Option<Value>,
         mut on_delta: F,
     ) -> std::result::Result<Reply, ProviderError>
     where
@@ -254,8 +301,7 @@ impl Provider {
         } else {
             body["response_format"] = json!({"type": "json_object"});
         }
-        skills.register(&mut body, live);
-        let mut invoked = false;
+        skills.register(&mut body);
         loop {
             let mut request = self.client.post(self.endpoint.clone()).json(&body);
             if let Some(key) = self.key.as_deref().filter(|key| !key.trim().is_empty()) {
@@ -270,7 +316,7 @@ impl Provider {
                 });
             }
             let mut stream = response.bytes_stream();
-            if live {
+            if body["stream"] == true {
                 let mut parser = SseParser::default();
                 let mut directives = DirectiveFilter::default();
                 let mut text = String::new();
@@ -305,6 +351,9 @@ impl Provider {
                                 )?;
                             }
                             let mut companion = directives.companion();
+                            if let Some(meta) = receipt.as_ref() {
+                                companion["skill"] = meta.clone();
+                            }
                             if skills.web {
                                 let search = crate::skills::sources(&streamed_message);
                                 text = verified_web_reply(&pending_web_text, &search);
@@ -324,7 +373,6 @@ impl Provider {
                                 candidates: Value::Null,
                                 companion,
                                 opinion: directives.opinion.take(),
-                                coding_delegation: directives.coding_delegation.take(),
                                 continuity: None,
                                 dialogue_style: None,
                                 usage,
@@ -344,14 +392,11 @@ impl Provider {
                             if skills.web {
                                 append_stream_metadata(&mut streamed_message, &choice["delta"]);
                             }
-                            if choice["delta"]
-                                .get("tool_calls")
-                                .is_some_and(|value| !value.is_null())
-                            {
-                                return Err(ProviderError {
-                                    kind: ErrorKind::UnsupportedFeature,
-                                    message: "Вызовы инструментов пока недоступны",
-                                });
+                            if choice["delta"].get("tool_calls").is_some_and(|v| {
+                                !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
+                            }) {
+                                // No client function is registered for the final stream.
+                                return Err(invalid_response());
                             }
                             if let Some(content) = choice["delta"]["content"].as_str() {
                                 let visible = directives.feed(content);
@@ -398,7 +443,11 @@ impl Provider {
                     .as_array()
                     .filter(|v| !v.is_empty())
                 {
-                    if invoked || calls.len() != 1 || choice["finish_reason"] != "tool_calls" {
+                    if !skills.requires_call()
+                        || receipt.is_some()
+                        || calls.len() != 1
+                        || choice["finish_reason"] != "tool_calls"
+                    {
                         return Err(invalid_response());
                     }
                     let call = &calls[0];
@@ -407,6 +456,12 @@ impl Provider {
                         .filter(|s| !s.is_empty() && s.len() <= 128)
                         .ok_or_else(invalid_response)?;
                     let result = skills.invoke(call).await.ok_or_else(invalid_response)?;
+                    if result["status"] != "scheduled" {
+                        return Err(invalid_response());
+                    }
+                    *receipt = Some(
+                        json!({"name":"create_reminder", "status":"scheduled", "id":result["id"]}),
+                    );
                     let history = body["messages"].as_array_mut().unwrap();
                     history.push(choice["message"].clone());
                     history.push(
@@ -415,9 +470,17 @@ impl Provider {
                     let map = body.as_object_mut().unwrap();
                     map.remove("tool_choice");
                     map.remove("tools");
-                    body["response_format"] = json!({"type":"json_object"});
-                    invoked = true;
+                    if live {
+                        body["stream"] = json!(true);
+                        body["stream_options"] = json!({"include_usage":true});
+                    } else {
+                        body["response_format"] = json!({"type":"json_object"});
+                    }
                     continue;
+                }
+                if skills.requires_call() && receipt.is_none() {
+                    // Ignore a promise that was not backed by a successful tool call.
+                    return Err(invalid_response());
                 }
                 if choice["finish_reason"]
                     .as_str()
@@ -471,15 +534,17 @@ impl Provider {
                 if let Some(search) = web_search {
                     companion["web_search"] = search;
                 }
+                if let Some(meta) = receipt.as_ref() {
+                    companion["skill"] = meta.clone();
+                }
                 let opinion = turn.get("opinion").filter(|v| v.is_object()).cloned();
-                let coding_delegation = turn["coding_delegation"]["confidence"].as_f64();
                 let continuity = turn.get("continuity").filter(|v| v.is_object()).cloned();
                 let dialogue_style = turn["dialogue_style"]["mode"]
                     .as_str()
                     .filter(|m| crate::dialogue::valid_style(m))
                     .map(str::to_owned);
                 return Ok(Reply {
-                    candidates: if memory && !invoked && !skills.web {
+                    candidates: if memory && receipt.is_none() && !skills.web {
                         turn["memory_candidates"].clone()
                     } else {
                         Value::Null
@@ -487,13 +552,26 @@ impl Provider {
                     text: reply,
                     companion,
                     opinion,
-                    coding_delegation,
                     continuity,
                     dialogue_style,
                     usage: value.get("usage").filter(|value| !value.is_null()).cloned(),
                 });
             }
         }
+    }
+}
+
+fn local_reply(text: String, meta: Value, on_delta: &mut impl FnMut(&str, &Value)) -> Reply {
+    let companion = json!({"intent":meta["name"],"skill":meta,"emotion":"neutral","gesture":"auto","intensity":1.0});
+    on_delta(&text, &companion);
+    Reply {
+        text,
+        companion,
+        candidates: Value::Null,
+        opinion: None,
+        continuity: None,
+        dialogue_style: None,
+        usage: None,
     }
 }
 
@@ -579,7 +657,6 @@ struct DirectiveFilter {
     gesture: String,
     intensity: f64,
     opinion: Option<Value>,
-    coding_delegation: Option<f64>,
 }
 
 impl Default for DirectiveFilter {
@@ -590,7 +667,6 @@ impl Default for DirectiveFilter {
             gesture: "auto".into(),
             intensity: 1.0,
             opinion: None,
-            coding_delegation: None,
         }
     }
 }
@@ -625,16 +701,6 @@ impl DirectiveFilter {
                             if let Some(v) = extract_json(payload) {
                                 if self.opinion.is_none() {
                                     self.opinion = Some(v);
-                                }
-                            }
-                        }
-                    } else if low.starts_with("coding_delegate ") {
-                        for attr in tag.split_whitespace().skip(1) {
-                            if let Some((k, v)) = attr.split_once('=') {
-                                if k.eq_ignore_ascii_case("confidence") {
-                                    if let Ok(c) = v.parse::<f64>() {
-                                        self.coding_delegation = Some(c.clamp(0.0, 1.0));
-                                    }
                                 }
                             }
                         }
@@ -681,7 +747,10 @@ impl DirectiveFilter {
 
     fn finish(&mut self) -> String {
         let pending = std::mem::take(&mut self.pending);
-        if pending.starts_with("[[avatar ") || pending.starts_with("[[voice ") {
+        if pending.starts_with("[[avatar ")
+            || pending.starts_with("[[voice ")
+            || pending.starts_with("[[coding_delegate")
+        {
             String::new()
         } else {
             pending

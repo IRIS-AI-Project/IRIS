@@ -30,6 +30,7 @@ pub mod models;
 pub mod opinions;
 pub mod pipe_ipc;
 mod provider;
+mod program_intent;
 mod recall;
 mod reminder_http;
 mod reminders;

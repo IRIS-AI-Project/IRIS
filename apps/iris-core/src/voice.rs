@@ -1920,7 +1920,7 @@ impl Core {
                                         let turn_core = core.clone();
                                         let turn_session = session_for_loop.clone();
                                         active_turn_task = Some(tokio::spawn(async move {
-                                            if let Err(err) = turn_core
+                                            let response = turn_core
                                                 .chat(
                                                     Chat {
                                                         session_id: turn_session.clone(),
@@ -1929,8 +1929,17 @@ impl Core {
                                                     },
                                                     true,
                                                 )
-                                                .await
+                                                .await;
+                                            if let Ok(ref response) = response
+                                                && response["status"] == "editor"
                                             {
+                                                turn_core.events.publish(
+                                                    "ui.open_editor", "info", "Запрошена правка текста",
+                                                    json!({"editor_intent":response["editor_intent"],
+                                                        "editor_revision":response["editor_revision"]}),
+                                                );
+                                            }
+                                            if let Err(err) = response {
                                                 let msg = err.detail.to_owned();
                                                 turn_core.voice.update_diagnostics(|d| {
                                                     d.errors += 1;

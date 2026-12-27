@@ -279,6 +279,10 @@ pub fn is_foreground(hwnd: usize) -> bool {
     unsafe { GetForegroundWindow() == handle(hwnd) }
 }
 
+pub fn foreground_source() -> Option<Focus> {
+    external_focus(unsafe { GetForegroundWindow() })
+}
+
 pub fn source(host: &WebviewWindow, allow_bookmark: bool) -> Option<Focus> {
     let foreground = unsafe { GetForegroundWindow() };
     if allow_bookmark

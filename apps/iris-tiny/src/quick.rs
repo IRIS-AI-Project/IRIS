@@ -146,8 +146,10 @@ impl Quick {
         let (start, rx) = self.probe.as_ref()?;
         let source = match rx.try_recv() {
             Ok(Ok(s)) => Some(s),
-            Err(TryRecvError::Empty) if start.elapsed() < std::time::Duration::from_millis(650) => {
-                return None;
+            Err(TryRecvError::Empty) => {
+                // Show the default menu after the UI deadline, while keeping
+                // the probe available for the action the user may choose.
+                return (start.elapsed() >= std::time::Duration::from_millis(650)).then_some(false);
             }
             _ => None,
         };
@@ -483,7 +485,11 @@ impl Quick {
                 let verify = |source: Source| {
                     if !source.can_revalidate() {
                         // Providers without an identity can only supply a fresh read-only fragment.
-                        Source::capture(window as HWND).map(|s| Source::fragment(s.text, false))
+                        let current = Source::capture(window as HWND)?;
+                        if current.text != source.text {
+                            return Err("Выделение изменилось.".into());
+                        }
+                        Ok(Source::fragment(current.text, false))
                     } else if source.still_current() {
                         Ok(source)
                     } else {
@@ -493,9 +499,10 @@ impl Quick {
                 let result = if let Some(source) = snapshot {
                     verify(source)
                 } else if let Some((_, rx)) = probe {
-                    rx.recv_timeout(std::time::Duration::from_secs(2))
-                        .unwrap_or_else(|_| Err("Чтение прервано".into()))
-                        .and_then(verify)
+                    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                        Ok(Ok(source)) => verify(source),
+                        _ => Source::capture(window as HWND),
+                    }
                 } else {
                     Source::capture(window as HWND)
                 };
@@ -848,6 +855,24 @@ fn pending_action_cannot_double_submit_or_restore_closed_panel() {
     assert!(tx.send(Ok("late reply".into())).is_err());
     assert!(quick.poll(None).is_none());
 }
+#[test]
+fn slow_probe_remains_available_after_menu_deadline() {
+    let (tx, rx) = mpsc::channel();
+    let mut quick = Quick {
+        probe: Some((
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+            rx,
+        )),
+        ..Quick::default()
+    };
+    assert_eq!(quick.context(), Some(false));
+    assert!(quick.probe.is_some());
+    tx.send(Ok(Source::fragment("выделение".into(), false)))
+        .unwrap();
+    assert_eq!(quick.context(), Some(true));
+    assert!(quick.snapshot.is_some());
+}
+
 #[test]
 fn capture_failure_does_not_trigger_implicit_fallback() {
     let mut quick = Quick {

@@ -324,6 +324,11 @@ impl DocumentService {
         let doc = self.get(session, id)?;
         Ok(document_context(&doc, question))
     }
+    pub fn has_current(&mut self, session: &str) -> bool {
+        self.prune();
+        self.docs.values().any(|d| d.session_id == session)
+    }
+
     pub fn current_file_id(&mut self, session: &str) -> Option<String> {
         self.prune();
         self.docs

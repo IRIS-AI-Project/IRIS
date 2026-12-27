@@ -20,8 +20,13 @@ fn error(status: StatusCode, detail: &str) -> Reply {
 fn ok(value: Value) -> Reply {
     ([(header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
 }
-fn presence_state() -> &'static Mutex<Option<(uuid::Uuid, bool, bool, Instant)>> {
-    static STATE: OnceLock<Mutex<Option<(uuid::Uuid, bool, bool, Instant)>>> = OnceLock::new();
+struct EditorWindow {
+    id: uuid::Uuid,
+    presence: Presence,
+    expires: Instant,
+}
+fn presence_state() -> &'static Mutex<Option<EditorWindow>> {
+    static STATE: OnceLock<Mutex<Option<EditorWindow>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(None))
 }
 pub fn routes() -> Router<Arc<Core>> {
@@ -32,10 +37,7 @@ pub fn routes() -> Router<Arc<Core>> {
             "/environment/status",
             axum::routing::get(environment_status),
         )
-        .route(
-            "/environment/search/check",
-            post(environment_search_check),
-        )
+        .route("/environment/search/check", post(environment_search_check))
         .route("/skills/external-web-search", patch(external))
         .route("/skills/text-editor", patch(toggle))
         .route(
@@ -154,17 +156,16 @@ async fn presence(
     if !matches(&s, p.revision) {
         return error(StatusCode::CONFLICT, "Сессия редактора закрыта.");
     }
-    *presence_state().lock().unwrap() = Some((
+    *presence_state().lock().unwrap() = Some(EditorWindow {
         id,
-        p.has_draft,
-        p.pending_source,
-        Instant::now() + Duration::from_secs(75),
-    ));
+        presence: p,
+        expires: Instant::now() + Duration::from_secs(75),
+    });
     ok(json!({}))
 }
 async fn clear(Path(id): Path<uuid::Uuid>) -> Reply {
     let mut state = presence_state().lock().unwrap();
-    if state.as_ref().is_some_and(|p| p.0 == id) {
+    if state.as_ref().is_some_and(|p| p.id == id) {
         *state = None;
     }
     ok(json!({}))
@@ -265,6 +266,37 @@ async fn edit(
 mod tests {
     use super::*;
     #[test]
+    fn editor_handoff_identifies_the_source_before_the_editor_opens() {
+        let text = "Ирис, переведи выделенный текст на английский";
+        let result = active_editor_intent(Some(7), text).unwrap();
+        assert_eq!(
+            result["editor_intent"],
+            json!({"source":"selection","instruction":text,"example":""})
+        );
+        assert_eq!(result["editor_revision"], 7);
+        assert_eq!(
+            edit_request("Сократи черновик", true, false).unwrap().0,
+            "draft"
+        );
+        assert_eq!(
+            edit_request("Сократи черновик", false, false).unwrap().0,
+            "clarify"
+        );
+        assert!(active_editor_intent(None, text).is_none());
+        for phrase in [
+            "не исправляй текст",
+            "расскажи про редактор",
+            "«переведи выделенное»",
+            "Переведи текст: привет",
+            "Переведи текст «выделенное слово»",
+            "Переведи текст: selection",
+            "Исправь код",
+        ] {
+            assert!(edit_request(phrase, true, false).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
     fn privacy_and_revision() {
         assert!(forbidden("Исправь, без интернета"));
         assert!(!matches(
@@ -284,7 +316,7 @@ async fn skills(State(core): State<Arc<Core>>) -> Reply {
     };
     let available = core.status().await["api_key_configured"] == true;
     ok(
-        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":s["external_search_provider"],"tavily_configured":core.tavily.is_some()},"plugins":{"coding-agent":crate::coding::plugin(crate::coding::enabled(&core).await)}}),
+        json!({"text_editor":catalog(&s,available),"reminders":s["reminders_enabled"],"reminders_installed":true,"web_search":available&&s["web_search_enabled"]==true&&s["web_search_provider"]=="deepseek"&&s["web_search_free_only"]==false,"external_web_search":{"provider":s["external_search_provider"],"tavily_configured":core.tavily.is_some()},"plugins":{"coding-agent":crate::coding::plugin(&core).await}}),
     )
 }
 #[derive(Deserialize)]
@@ -327,38 +359,117 @@ async fn environment_status(State(core): State<Arc<Core>>) -> Reply {
     ok(core.environment.status(&s).await)
 }
 
-async fn environment_search_check(State(core): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
-    let Some(provider @ ("deepseek" | "brave" | "tavily" | "serper")) = input["provider"].as_str() else {
+async fn environment_search_check(
+    State(core): State<Arc<Core>>,
+    Json(input): Json<Value>,
+) -> Reply {
+    let Some(provider @ ("deepseek" | "brave" | "tavily" | "serper")) = input["provider"].as_str()
+    else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "Invalid search provider");
     };
     let Ok(s) = core.settings().await else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "Settings unavailable");
     };
-    ok(core.environment.search_check(provider, &s, core.tavily.as_deref()).await)
+    ok(core
+        .environment
+        .search_check(provider, &s, core.tavily.as_deref())
+        .await)
 }
 
-pub fn active_editor_intent(settings: &Value, user_text: &str) -> (Option<&'static str>, Option<u64>) {
-    if settings["text_editor_enabled"] != true {
-        return (None, None);
-    }
-    let alive = presence_state()
+pub fn active_editor_intent(revision: Option<u64>, user_text: &str) -> Option<Value> {
+    let revision = revision?;
+    let (draft, pending) = presence_state()
         .lock()
         .unwrap()
         .as_ref()
-        .is_some_and(|(_, has_draft, _, exp)| *has_draft && *exp > Instant::now());
-    if !alive {
-        return (None, None);
+        .filter(|w| w.presence.revision == revision && w.expires > Instant::now())
+        .map_or((false, false), |w| {
+            (w.presence.has_draft, w.presence.pending_source)
+        });
+    let (source, instruction) = edit_request(user_text, draft, pending)?;
+    Some(json!({
+        "status":"editor", "editor_revision":revision,
+        "editor_intent":{"source":source, "instruction":instruction, "example":""},
+        "reply":"", "utterance_id":"", "voice_request_id":"", "transcript":user_text,
+        "corrections":[], "memory_updates":[]
+    }))
+}
+
+fn edit_request(text: &str, draft: bool, pending: bool) -> Option<(&'static str, &str)> {
+    let text = text.trim();
+    if text.chars().count() > 3000 || text.contains(['\n', '\r']) {
+        return None;
     }
-    let lower = user_text.to_lowercase();
-    let rev = settings["text_editor_revision"].as_u64();
-    if ["редактор", "исправь текст", "перепиши текст", "отредактируй", "упрости текст", "переведи текст"]
-        .iter()
-        .any(|p| lower.contains(p))
+    let lower = text.to_lowercase();
+    let request = crate::skills::command_body(&lower).trim_end_matches(['.', '!', '?']);
+    if request.contains([':', '«', '"', '“']) {
+        return None;
+    }
+    if matches!(
+        request,
+        "открой редактор" | "открой редактор текста" | "open text editor"
+    ) {
+        return Some((if draft { "draft" } else { "clarify" }, ""));
+    }
+    let selection = request.contains("выделенн")
+        || request.contains("выделение")
+        || request.contains("selected text")
+        || request.contains("selection");
+    let draft_named = request.contains("черновик")
+        || request.contains("в редакторе")
+        || request.contains("draft");
+    if pending
+        && matches!(
+            request,
+            "выделение" | "выделенный текст" | "то что выделено"
+        )
     {
-        (Some("edit_text"), rev)
-    } else {
-        (None, None)
+        return Some(("selection", ""));
     }
+    let verb = request.split_whitespace().next()?;
+    if !matches!(
+        verb,
+        "исправь"
+            | "исправить"
+            | "поправь"
+            | "проверь"
+            | "перепиши"
+            | "отредактируй"
+            | "отредактировать"
+            | "упрости"
+            | "сократи"
+            | "сократить"
+            | "переведи"
+            | "перевести"
+            | "перефразируй"
+            | "отформатируй"
+            | "edit"
+            | "fix"
+            | "rewrite"
+            | "translate"
+            | "shorten"
+            | "simplify"
+    ) || request.contains("не надо")
+        || request.contains("не нужно")
+    {
+        return None;
+    }
+    let source = if selection && !draft_named {
+        "selection"
+    } else if draft_named && !selection {
+        if draft { "draft" } else { "clarify" }
+    } else if selection || request.split_whitespace().any(|w| w == "текст") {
+        if draft && !selection {
+            "draft"
+        } else {
+            "clarify"
+        }
+    } else if draft && (request == verb || request.ends_with(" ошибки")) {
+        "draft"
+    } else {
+        return None;
+    };
+    Some((source, text))
 }
 async fn external(State(core): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
     let Some(provider @ ("free" | "tavily" | "off")) = input["provider"].as_str() else {

@@ -227,15 +227,23 @@ impl Palette {
         self.down = None;
     }
     pub fn context(&mut self, selected: bool) {
-        if self.has_selection.is_some() {
+        if self.has_selection == Some(selected) || self.has_selection == Some(true) {
             return;
         }
-        self.has_selection = Some(selected);
-        if let Some(Hit::Sector(i)) = self.down
-            && self.ring[i as usize].0.1 == 0
+        // The default ring may already be visible when a cold accessibility
+        // provider finishes. Never turn a press on one command into a release
+        // on its replacement, including a child at the same fan position.
+        let changed = |page: u32| self.menu.sectors[page as usize].len() == 2;
+        if matches!(self.down, Some(Hit::Sector(i) | Hit::Child(i, _)) if changed(i))
+            || (matches!(self.down, Some(Hit::Media(_))) && self.page.is_some_and(changed))
         {
             self.down = None;
         }
+        if self.page.is_some_and(changed) {
+            self.page = None;
+        }
+        self.fans.retain(|fan| !changed(fan.page));
+        self.has_selection = Some(selected);
         self.ring = layout::resolve(&self.menu, Some(selected), self.voice);
         self.dirty = true;
     }
@@ -777,6 +785,20 @@ fn centered_fan() {
         }
     }
 }
+#[test]
+fn late_selection_updates_the_ring_without_retargeting_a_click() {
+    let mut menu = Palette::new().unwrap();
+    menu.context(false);
+    assert_eq!(menu.ring[1].0.1, panel::EDITOR);
+    menu.navigate(Some(1));
+    menu.down = Some(Hit::Child(1, 0));
+    menu.context(true);
+    assert_eq!(menu.ring[1].0.1, quick::NATURAL);
+    assert!(menu.down.is_none() && menu.page.is_none() && menu.fans.is_empty());
+    menu.context(false);
+    assert_eq!(menu.ring[1].0.1, quick::NATURAL);
+}
+
 #[test]
 fn native_radial_clicks() {
     let mut menu = Palette::new().unwrap();

@@ -19,7 +19,33 @@ const popular: PackageResult[] = [
   { name: "Git", id: "Git.Git" },
 ];
 
-export function ProgramsDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+const aliases = [
+  ["блокнот", "notepad"], ["калькулятор", "calculator"],
+  ["хром", "гугл хром", "chrome", "google chrome"],
+  ["файрфокс", "фаерфокс", "firefox", "mozilla firefox"],
+  ["эдж", "edge", "microsoft edge"], ["опера", "opera"],
+  ["яндекс", "яндекс браузер", "yandex browser", "yandex"],
+  ["filezilla", "filezilla client", "файлзилла"],
+  ["телеграм", "телеграмм", "telegram", "telegram desktop"],
+  ["дискорд", "discord"], ["стим", "steam"],
+  ["вс код", "ви эс код", "vs code", "vscode", "visual studio code"],
+];
+const browsers = ["google chrome", "mozilla firefox", "microsoft edge", "opera", "brave", "yandex browser", "яндекс браузер"];
+const normalize = (value: string) => value.trim().toLowerCase().replace(/\s+/g, " ");
+function spokenNames(query: string) {
+  const key = normalize(query);
+  if (key === "браузер" || key === "browser") return browsers;
+  return aliases.find(group => group.includes(key)) ?? (key ? [key] : []);
+}
+
+// Only exact names and known aliases can trigger the confirmation dialog.
+export function resolveSpokenProgram(query: string, programs: Program[]): Program | undefined {
+  const names = spokenNames(query);
+  const matches = programs.filter(program => names.includes(normalize(program.name)));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function ProgramsDialog({ open, onClose, request }: { open: boolean; onClose: () => void; request?: { query: string; revision: number } }) {
   const [action, setAction] = useState<Action>("launch");
   const [query, setQuery] = useState("");
   const [programs, setPrograms] = useState<Program[]>([]);
@@ -29,10 +55,12 @@ export function ProgramsDialog({ open, onClose }: { open: boolean; onClose: () =
   const [busy, setBusy] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const loading = useRef(false);
+  const handledRequest = useRef<number | undefined>(undefined);
   const local = action === "launch";
   const Icon = icons[action];
   const text = query.trim();
-  const matches = (name: string) => name.toLocaleLowerCase().includes(text.toLocaleLowerCase());
+  const names = local ? spokenNames(text) : [];
+  const matches = (name: string) => normalize(name).includes(normalize(text)) || names.includes(normalize(name));
   const localRows = programs.filter(p => matches(p.name)).slice(0, 40);
   const suggestions = action === "install" ? popular.filter(p => matches(p.name) || matches(p.id)) : [];
   const exact = /^[a-z0-9][a-z0-9_+-]*(\.[a-z0-9_+-]+)+$/i.test(text);
@@ -54,6 +82,15 @@ export function ProgramsDialog({ open, onClose }: { open: boolean; onClose: () =
       return "";
     });
   }
+
+  useEffect(() => {
+    if (!open || !request) return;
+    setAction("launch");
+    setQuery(request.query);
+    setPackages(null);
+    setStatus("");
+    setError("");
+  }, [open, request]);
 
   useEffect(() => {
     if (!open) return;
@@ -90,11 +127,22 @@ export function ProgramsDialog({ open, onClose }: { open: boolean; onClose: () =
     });
   }
 
+  useEffect(() => {
+    if (!open || !request?.query || handledRequest.current === request.revision ||
+        !local || busy || query !== request.query || !programs.length) return;
+    handledRequest.current = request.revision;
+    const match = resolveSpokenProgram(request.query, programs);
+    if (match) execute(match.key, match.name);
+  }, [open, request, local, busy, query, programs]);
+
   const field = <div className="spotlight-search-field">
     <Search size={20} aria-hidden="true" />
     <input ref={input} autoFocus aria-label="Название программы или ID пакета" maxLength={128}
       value={query} readOnly={busy} placeholder={local ? "Найти в меню «Пуск»" : "Название или ID пакета WinGet"}
-      onChange={event => { setQuery(event.target.value); setPackages(null); setStatus(""); setError(""); }}
+      onChange={event => {
+        if (request) handledRequest.current = request.revision;
+        setQuery(event.target.value); setPackages(null); setStatus(""); setError("");
+      }}
       onKeyDown={event => {
         if (event.key !== "Enter" || event.nativeEvent.isComposing || busy || event.repeat) return;
         event.preventDefault();

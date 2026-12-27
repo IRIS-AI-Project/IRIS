@@ -312,7 +312,7 @@ export function SkillsPage({
       id: "external_web_search", kind: "connectable", surface: 4,
       title: "Внешний веб-поиск",
       description: "Добавляет веб-поиск для моделей без встроенного поиска.",
-      note: searchNeedsKey ? "Без ключа поиск использует открытые источники." : undefined,
+      note: searchNeedsKey ? "Добавьте ключ Tavily или выберите открытые источники." : undefined,
       icon: IconTravelMapEarth1,
       isActive: activeById.external_web_search,
       state: searchNeedsKey ? "warning" : externalSearch && externalSearch.provider !== "off" ? "active" : "idle",

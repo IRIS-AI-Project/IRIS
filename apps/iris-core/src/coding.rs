@@ -22,6 +22,10 @@ use std::{
 use tokio::{io::AsyncReadExt, process::Command, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
+#[path = "coding_chat.rs"]
+mod chat;
+pub(crate) use chat::chat_action;
+
 const IMAGE: &str = "neuroasist-coding:1.0.0";
 const DOCKERFILE: &str = include_str!("../../backend/docker/coding.Dockerfile");
 
@@ -102,6 +106,7 @@ impl Agent {
         {
             t.cancel()
         }
+        self.wake.notify_one();
     }
     pub async fn stop(&self) {
         if let Some(t) = self.image_prepare.lock().unwrap().take() {
@@ -182,41 +187,24 @@ pub async fn enabled(c: &Core) -> bool {
         .await
         .unwrap_or(false)
 }
-pub async fn enqueue_from_chat(c: &Core, session_id: &str, objective: &str) -> Option<String> {
-    if c.coding.key.is_none() || !(3..=12000).contains(&objective.trim().chars().count()) {
-        return None;
+fn accepting(p: &crate::storage::Profile) -> bool {
+    p.settings.coding_enabled() && p.settings.coding_disabling_mode().is_none()
+}
+
+// Waiting for user input cannot drain without a new instruction. Keep those
+// tasks saved, and finish disabling once all runnable tasks have completed.
+fn finish_wait(p: &mut crate::storage::Profile) -> crate::core::Result<()> {
+    if p.settings.coding_disabling_mode().as_deref() == Some("wait") {
+        let busy: bool = p.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running'))",
+            [], |r| r.get(0),
+        )?;
+        if !busy {
+            p.settings.set_coding_with_mode(false, None)
+                .map_err(|(k, d)| Error::new(k, d))?;
+        }
     }
-    let session = session_id.to_owned();
-    let obj = objective.trim().to_owned();
-    let k = id();
-    let key = k.clone();
-    let ok = c
-        .store
-        .call(move |p| {
-            let s = p.settings.public();
-            if !p.settings.coding_enabled()
-                || p.settings.coding_disabling_mode().is_some()
-                || s["coding_auto_delegate"] != true
-            {
-                return Ok(false);
-            }
-            let tx = p.db.transaction()?;
-            tx.execute(
-                "INSERT INTO coding_tasks(id,session_id,objective,model,project_root,workspace_name,context_files_json,status,cancellation_requested,created_at,updated_at) VALUES(?1,?2,?3,?4,'',?5,'[]','pending',0,?6,?6)",
-                params![key, session, obj, s["coding_model"].as_str(), s["coding_workspace_name"].as_str(), now()],
-            )?;
-            queue(&tx, &key)?;
-            tx.commit()?;
-            Ok(true)
-        })
-        .await
-        .ok()?;
-    if ok {
-        c.coding.wake.notify_one();
-        Some(k)
-    } else {
-        None
-    }
+    Ok(())
 }
 async fn docker(args: &[&str]) -> bool {
     let mut cmd = Command::new(docker_bin());
@@ -350,6 +338,16 @@ fn event(db: &rusqlite::Connection, key: &str, kind: &str, msg: &str) -> rusqlit
     db.execute("INSERT INTO coding_task_events(task_id,type,level,message,payload_json,created_at) VALUES(?,?,'info',?,'{}',?)",params![key,kind,msg,now()])?;
     Ok(())
 }
+fn cancel_queued_jobs(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE background_jobs SET status='cancelled',lease_owner=NULL,lease_until=NULL,completed_at=?1,updated_at=?1
+         WHERE type='coding_task' AND status IN ('pending','running')
+         AND EXISTS (SELECT 1 FROM coding_tasks t WHERE t.status='cancelled'
+                     AND background_jobs.idempotency_key='coding-task:' || t.id)",
+        [now()],
+    )?;
+    Ok(())
+}
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Create {
@@ -389,6 +387,7 @@ async fn create(
     let k = id();
     let key = k.clone();
     c.store.call(move|p|{
+ if !accepting(p) { return Err(Error::conflict("Coding Agent is disabling")); }
  let tx=p.db.transaction()?;
  tx.execute("INSERT INTO coding_tasks(id,session_id,objective,model,project_root,workspace_name,context_files_json,status,cancellation_requested,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',0,?8,?8)",params![key,input.session_id,input.objective,s["coding_model"].as_str(),root.unwrap_or_default().to_string_lossy(),s["coding_workspace_name"].as_str(),json!(input.context_files).to_string(),now()])?;
  queue(&tx,&key)?;tx.commit()?;Ok(())
@@ -417,6 +416,7 @@ async fn resume(c: Arc<Core>, k: String, text: Option<String>) -> Reply {
     }
     let key = k.clone();
     c.store.call(move|p|{
+ if !accepting(p) { return Err(Error::conflict("Coding Agent is disabling")); }
  let tx=p.db.transaction()?;
  let state:String=tx.query_row("SELECT status FROM coding_tasks WHERE id=?",[&key],|r|r.get(0))?;
  if let Some(t)=text{
@@ -510,19 +510,30 @@ async fn clear_tasks(State(c): State<Arc<Core>>) -> Reply {
     Ok(Json(json!({"deleted": cleared.len()})))
 }
 pub fn start(c: &Arc<Core>) {
-    if c.coding.key.is_none() {
-        return;
-    }
     let owner = c.clone();
     *c.coding.worker.lock().unwrap() = Some(tokio::spawn(async move {
         let stop = owner.shutdown_token();
-        if enabled(&owner).await {
-            let _=owner.store.call(|p|{
-        p.db.execute("UPDATE coding_tasks SET status='failed',error_text='Interrupted isolated task. Verify workspace before retry.',completed_at=?1,updated_at=?1 WHERE status='running'",[now()])?;
-        Ok(())}).await;
+        let _=owner.store.call(|p|{
+            p.db.execute("UPDATE coding_tasks SET status=CASE WHEN cancellation_requested=1 THEN 'cancelled' ELSE 'failed' END,error_text='Interrupted isolated task. Verify workspace before retry.',completed_at=?1,updated_at=?1 WHERE status='running'",[now()])?;
+            finish_wait(p)
+        }).await;
+        if owner.coding.key.is_none() {
+            // A persisted drain cannot finish without credentials. Preserve
+            // queued tasks and leave the plugin disabled until it is configured.
+            let _ = owner.store.call(|p| {
+                if p.settings.coding_disabling_mode().as_deref() == Some("wait") {
+                    p.settings.set_coding_with_mode(false, None)
+                        .map_err(|(k, d)| Error::new(k, d))?;
+                }
+                Ok(())
+            }).await;
         }
         while !stop.is_cancelled() {
-            if enabled(&owner).await {
+            let _ = owner.store.call(|p| {
+                cancel_queued_jobs(&p.db)?;
+                finish_wait(p)
+            }).await;
+            if owner.coding.key.is_some() && enabled(&owner).await {
                 let claimed=owner.store.call(|p|{
  if !p.settings.coding_enabled(){return Ok(None)}
  let tx=p.db.transaction()?;
@@ -541,15 +552,11 @@ pub fn start(c: &Arc<Core>) {
  let cancelled=tx.query_row("SELECT cancellation_requested FROM coding_tasks WHERE id=?",[&key],|r|r.get::<_,bool>(0))?;
  let state=if cancelled||token.is_cancelled(){"cancelled"}else{state};
  tx.execute("UPDATE coding_tasks SET status=?1,result_json=?2,patch_text=?3,updated_at=?4,completed_at=CASE WHEN ?1='waiting_for_input' THEN NULL ELSE ?4 END,error_text=CASE WHEN ?1='failed' THEN 'Isolated task failed; check Docker image, credentials and project permissions' ELSE NULL END WHERE id=?5",params![state,result.to_string(),patch,now(),key])?;
- tx.execute("UPDATE background_jobs SET status='completed',completed_at=?1,updated_at=?1 WHERE type='coding_task' AND idempotency_key=?2",params![now(),format!("coding-task:{key}")])?;
+ tx.execute("UPDATE background_jobs SET status=?3,completed_at=?1,updated_at=?1 WHERE type='coding_task' AND idempotency_key=?2",params![now(),format!("coding-task:{key}"),if state=="cancelled"{"cancelled"}else{"completed"}])?;
  event(&tx,&key,&format!("task.{state}"),state)?;
- if p.settings.coding_disabling_mode().as_deref() == Some("wait") {
-  let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running','waiting_for_input'))",[],|r|r.get(0))?;
-  if !busy {
-   let _ = p.settings.set_coding_with_mode(false, None);
-  }
- }
- tx.commit()?;Ok(())
+ tx.commit()?;
+ finish_wait(p)?;
+ Ok(())
  }).await;
                     continue;
                 }
@@ -611,6 +618,8 @@ async fn execute(
         .context("Task")?;
     ensure!(
         !token.is_cancelled()
+            && c.coding.key.is_some()
+            && enabled(c).await
             && t["cancellation_requested"] != true
             && docker(&["image", "inspect", IMAGE]).await,
         "Docker unavailable"
@@ -777,8 +786,13 @@ async fn execute(
     anyhow::bail!("Iteration limit")
 }
 
-pub fn plugin(enabled: bool) -> Value {
-    json!({"id":"coding-agent","title":"Coding Agent","experimental":true,"enabled":enabled,"disabling":false})
+pub async fn plugin(c: &Core) -> Value {
+    let (enabled, mode) = c.store
+        .call(|p| Ok((p.settings.coding_enabled(), p.settings.coding_disabling_mode())))
+        .await
+        .unwrap_or((false, None));
+    json!({"id":"coding-agent","title":"Coding Agent","experimental":true,
+        "enabled":enabled,"disabling":mode.is_some(),"disabling_mode":mode})
 }
 async fn toggle_plugin(
     State(c): State<Arc<Core>>,
@@ -792,6 +806,7 @@ async fn toggle_plugin(
         .as_bool()
         .ok_or_else(|| reject_code(StatusCode::UNPROCESSABLE_ENTITY, "invalid_state", "Invalid plugin state"))?;
     let when_active = input["when_active"].as_str().unwrap_or("").to_owned();
+    let has_key = c.coding.key.is_some();
     let res = c.store.call(move |p| {
         let busy: bool = p.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM coding_tasks WHERE status IN ('pending','running','waiting_for_input'))",
@@ -805,12 +820,17 @@ async fn toggle_plugin(
                         "UPDATE coding_tasks SET cancellation_requested=1,status=CASE WHEN status='running' THEN status ELSE 'cancelled' END,updated_at=? WHERE status IN ('pending','running','waiting_for_input')",
                         [now()],
                     )?;
+                    cancel_queued_jobs(&p.db)?;
                     p.settings.set_coding_with_mode(false, None).map_err(|(k, d)| Error::new(k, d))?;
-                    return Ok((false, Some("stop".to_owned()), false));
+                    return Ok(false);
                 }
                 "wait" => {
+                    if !has_key {
+                        return Err(Error::conflict("coding_credentials_missing"));
+                    }
                     p.settings.set_coding_with_mode(true, Some("wait")).map_err(|(k, d)| Error::new(k, d))?;
-                    return Ok((true, Some("wait".to_owned()), true));
+                    finish_wait(p)?;
+                    return Ok(p.settings.coding_enabled());
                 }
                 _ => {
                     return Err(Error::conflict("skill_busy"));
@@ -818,15 +838,22 @@ async fn toggle_plugin(
             }
         }
         p.settings.set_coding_with_mode(flag, None).map_err(|(k, d)| Error::new(k, d))?;
-        Ok((p.settings.coding_enabled(), None, false))
+        Ok(p.settings.coding_enabled())
     }).await;
-    let (status, mode, disabling) = match res {
+    let status = match res {
         Ok(v) => v,
         Err(e) if e.detail == "skill_busy" => {
             return Err(reject_code(
                 StatusCode::CONFLICT,
                 "skill_busy",
                 "Stop or wait for active tasks before disabling Coding Agent",
+            ));
+        }
+        Err(e) if e.detail == "coding_credentials_missing" => {
+            return Err(reject_code(
+                StatusCode::CONFLICT,
+                "coding_credentials_missing",
+                "Coding API key required to drain tasks. Stop the tasks or configure the key.",
             ));
         }
         Err(e) => {
@@ -841,14 +868,7 @@ async fn toggle_plugin(
         token.cancel()
     }
     c.coding.wake.notify_one();
-    Ok(Json(json!({
-        "id": "coding-agent",
-        "title": "Coding Agent",
-        "experimental": true,
-        "enabled": status,
-        "disabling": disabling,
-        "disabling_mode": mode,
-    })))
+    Ok(Json(plugin(&c).await))
 }
 async fn register(State(c): State<Arc<Core>>, Json(input): Json<Value>) -> Reply {
     let raw = PathBuf::from(

@@ -162,6 +162,18 @@ pub async fn open_text_editor(
     if !(from_avatar || from_voice) {
         return Err(CLOSED.into());
     }
+    open_editor(app, Some(window), revision, voice, from_avatar).await
+}
+
+pub async fn open_for_voice(app: AppHandle, revision: u64, intent: VoiceIntent) -> Result<u64, String> {
+    let host = app.get_webview_window("main");
+    open_editor(app, host, revision, Some(intent), false).await
+}
+
+async fn open_editor(
+    app: AppHandle, window: Option<WebviewWindow>, revision: u64, voice: Option<VoiceIntent>, from_avatar: bool,
+) -> Result<u64, String> {
+    let from_voice = voice.is_some();
     if !enabled(&app, revision) {
         return Err(CLOSED.into());
     }
@@ -169,7 +181,10 @@ pub async fn open_text_editor(
         return Err("Указание для редактора слишком длинное.".into());
     }
     #[cfg(windows)]
-    let focus = selection::source(&window, from_avatar || from_voice);
+    let focus = match window.as_ref() {
+        Some(host) => selection::source(host, true),
+        None => selection::foreground_source(),
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<EditorState>();
         let _opening = state.opening.lock().map_err(|_| CLOSED)?;

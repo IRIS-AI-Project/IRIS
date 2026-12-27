@@ -701,7 +701,7 @@ fn layout_cue(text: &str, dpi: u32, duration_secs: f32) -> Option<CueLayout> {
     let line_gap = p(LINE_GAP_DP);
     let font_h = p(FONT_DP);
 
-    let font = panel::native_font_with_face(dpi, FONT_DP, 450, windows_sys::w!("Geologica"));
+    let font = panel::native_font(dpi, FONT_DP, 450);
     if font.is_null() {
         return None;
     }
@@ -848,6 +848,19 @@ unsafe extern "system" fn bubble_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_font_renders_cyrillic_across_monitor_changes() {
+        // Cargo runs this binary without a sibling .ttf file.
+        let family = windows::core::PCWSTR(panel::ui_face());
+        assert_eq!(unsafe { family.to_string() }.unwrap(), "Geologica");
+        let layout = |dpi| layout_cue("Привет, Ёжик! Iris", dpi, 2.0).unwrap();
+        let first = layout(96);
+        assert_eq!(first.words.len(), 3);
+        assert!(first.words.iter().all(|word| word.mask.iter().any(|a| *a > 0)));
+        assert!(layout(144).words[0].h > first.words[0].h);
+        assert_eq!(layout(96).words[0].mask, first.words[0].mask);
+    }
 
     #[test]
     fn split_cues_respects_boundaries_and_max_len() {

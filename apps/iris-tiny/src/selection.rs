@@ -93,7 +93,8 @@ use windows::Win32::{
         Accessibility::{
             CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
             IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
-            TextPatternRangeEndpoint_Start, UIA_TextPatternId, UIA_ValuePatternId,
+            TextPatternRangeEndpoint_Start, UIA_TextEditPatternId, UIA_TextPattern2Id,
+            UIA_TextPatternId, UIA_ValuePatternId,
         },
         Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         Input::KeyboardAndMouse::IsWindowEnabled,
@@ -211,29 +212,56 @@ fn find_element<T>(
     unsafe {
         // A collapsed range on a leaf can coexist with a selection on its document.
         let walker = automation.RawViewWalker().ok()?;
-        let mut element = automation
-            .GetFocusedElement()
-            .or_else(|_| automation.ElementFromHandle(handle(focus.field)))
-            .ok()?;
-        for _ in 0..20 {
-            let pid = element.CurrentProcessId().ok()? as u32;
-            if (pid != focus.process && pid != focus.window_process)
-                || element.CurrentIsPassword().ok()?.as_bool()
-                || !same_field(focus)
-            {
-                return None;
+        let mut checked_field = false;
+        // A virtual focus and the HWND can expose different providers.
+        // Never try the second route after a failed password or identity check.
+        for by_handle in [false, true] {
+            let mut element = if by_handle {
+                if focus.field == 0 || checked_field {
+                    break;
+                }
+                automation.ElementFromHandle(handle(focus.field)).ok()?
+            } else {
+                let Ok(element) = automation.GetFocusedElement() else {
+                    continue;
+                };
+                if focus.field == 0 && !element.CurrentHasKeyboardFocus().ok()?.as_bool() {
+                    return None;
+                }
+                element
+            };
+            let mut result = None;
+            let mut verified = false;
+            for _ in 0..20 {
+                let pid = element.CurrentProcessId().ok()? as u32;
+                if (pid != focus.process && pid != focus.window_process)
+                    || element.CurrentIsPassword().ok()?.as_bool()
+                    || !same_field(focus)
+                {
+                    return None;
+                }
+                let native = element.CurrentNativeWindowHandle().ok()?;
+                if !native.0.is_null() {
+                    if GetAncestor(native, GA_ROOT) != handle(focus.window) {
+                        return None;
+                    }
+                    verified = true;
+                    checked_field |= native == handle(focus.field);
+                }
+                if result.is_none() {
+                    result = accept(&element);
+                }
+                if result.is_some() && verified {
+                    return result;
+                }
+                if native == handle(focus.window) {
+                    break;
+                }
+                let Ok(parent) = walker.GetParentElement(&element) else {
+                    break;
+                };
+                element = parent;
             }
-            let native = element.CurrentNativeWindowHandle().ok()?;
-            if !native.0.is_null() && GetAncestor(native, GA_ROOT) != handle(focus.window) {
-                return None;
-            }
-            if let Some(result) = accept(&element) {
-                return Some(result);
-            }
-            if native == handle(focus.window) {
-                break;
-            }
-            element = walker.GetParentElement(&element).ok()?;
         }
         None
     }
@@ -297,7 +325,16 @@ fn capture_focus(window: HWND) -> Option<Focus> {
             return Some(focus);
         }
     }
-    None
+    // Some applications expose only a virtual UIA focus. Require the active
+    // window, keyboard focus and a matching native ancestor, and never write.
+    let gui = gui_info(thread)?;
+    (gui.hwndActive == window && gui.hwndFocus.0.is_null()).then_some(Focus {
+        window: window.0 as usize,
+        field: 0,
+        thread,
+        process,
+        window_process: process,
+    })
 }
 
 fn same_field(focus: Focus) -> bool {
@@ -305,8 +342,13 @@ fn same_field(focus: Focus) -> bool {
     let window = handle(focus.window);
     let mut process = 0;
     let mut window_process = 0;
-    unsafe {
-        GetWindowThreadProcessId(window, Some(&mut window_process));
+    let window_thread = unsafe { GetWindowThreadProcessId(window, Some(&mut window_process)) };
+    if focus.field == 0 {
+        return window_thread == focus.thread
+            && window_process == focus.window_process
+            && unsafe { GetForegroundWindow() == window && !IsIconic(window).as_bool() }
+            && gui_info(window_thread)
+                .is_some_and(|gui| gui.hwndActive == window && gui.hwndFocus.0.is_null());
     }
     let thread = unsafe { GetWindowThreadProcessId(field, Some(&mut process)) };
     if window_process != focus.window_process
@@ -435,8 +477,8 @@ fn capture(focus: Focus) -> Option<(Selection, Option<Target>)> {
         return None;
     }
     let field = handle(focus.field);
-    let mut native_allows_replace = true;
-    if is_edit(field) {
+    let mut native_allows_replace = focus.field != 0;
+    if focus.field != 0 && is_edit(field) {
         let style = safe_edit_style(field)?;
         native_allows_replace =
             style & ES_READONLY == 0 && unsafe { IsWindowEnabled(field).as_bool() };
@@ -496,8 +538,14 @@ fn capture(focus: Focus) -> Option<(Selection, Option<Target>)> {
     let (_apartment, client) = automation()?;
     let mut found = automation_selection(focus, &client);
     // Chromium can expose only the host until accessibility starts up.
-    for delay in [35, 85, 140] {
+    // Keep a single client alive while cold providers build their tree.
+    // The menu can already display its default actions during the last retry.
+    let started = std::time::Instant::now();
+    for delay in [35, 85, 140, 220, 350] {
         if found.is_some() || !same_field(focus) {
+            break;
+        }
+        if started.elapsed() >= std::time::Duration::from_millis(1200) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(delay));
@@ -571,13 +619,55 @@ struct AccessibleSelection {
     identity: Option<AutomationIdentity>,
     target: Option<(AutomationTarget, IUIAutomationElement)>,
 }
+fn multiple_ranges(
+    count: i32,
+    mut read: impl FnMut(i32) -> Option<String>,
+) -> Option<AccessibleSelection> {
+    if !(2..=32).contains(&count) {
+        return None;
+    }
+    let mut text = String::new();
+    let mut units = 0;
+    for i in 0..count {
+        let part = read(i)?;
+        units += part.encode_utf16().count() + usize::from(i != 0);
+        if units > MAX_SELECTED {
+            return None;
+        }
+        // Quick shows a preview for fragmented selections. Never allow
+        // replacing the field with the concatenation of disjoint ranges.
+        if i != 0 {
+            text.push('\u{fffc}');
+        }
+        text.push_str(&part);
+    }
+    text.chars()
+        .any(|c| !c.is_whitespace() && c != '\u{fffc}')
+        .then_some(AccessibleSelection {
+            text,
+            identity: None,
+            target: None,
+        })
+}
+
 fn automation_selection(focus: Focus, automation: &IUIAutomation2) -> Option<AccessibleSelection> {
     find_element(automation, focus, |element| unsafe {
-        let pattern: IUIAutomationTextPattern =
-            element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        let pattern: IUIAutomationTextPattern = element
+            .GetCurrentPatternAs(UIA_TextPatternId)
+            .or_else(|_| element.GetCurrentPatternAs(UIA_TextPattern2Id))
+            .or_else(|_| element.GetCurrentPatternAs(UIA_TextEditPatternId))
+            .ok()?;
         let selected = pattern.GetSelection().ok()?;
-        if selected.Length().ok()? != 1 {
-            return None;
+        let count = selected.Length().ok()?;
+        if count != 1 {
+            return multiple_ranges(count, |i| {
+                let range = selected.GetElement(i).ok()?;
+                let enclosing = range.GetEnclosingElement().ok()?;
+                if enclosing.CurrentIsPassword().ok()?.as_bool() {
+                    return None;
+                }
+                String::from_utf16(&range.GetText(MAX_SELECTED as i32 + 1).ok()?).ok()
+            });
         }
         let range = selected.GetElement(0).ok()?;
         let enclosing = range.GetEnclosingElement().ok()?;
@@ -809,6 +899,17 @@ mod tests {
         core::w,
     };
     #[test]
+    fn disjoint_ranges_are_bounded_and_preview_only() {
+        let ranges = multiple_ranges(2, |i| Some(["первая", "вторая"][i as usize].into())).unwrap();
+        assert_eq!(ranges.text, "первая\u{fffc}вторая");
+        assert!(ranges.identity.is_none() && ranges.target.is_none());
+        assert!(multiple_ranges(2, |i| (i == 0).then(|| "public".into())).is_none());
+        assert!(multiple_ranges(2, |_| Some(" ".into())).is_none());
+        assert!(multiple_ranges(2, |_| Some("😀".repeat(MAX_SELECTED / 4))).is_none());
+        assert!(multiple_ranges(33, |_| panic!()).is_none());
+    }
+
+    #[test]
     fn native_offsets_count_paragraphs_and_surrogates() {
         let text = "a\r\n😀b";
         let rich = edit_units(text, true);
@@ -936,6 +1037,7 @@ mod tests {
                         let _ = SetFocus(Some(password));
                     }
                     _ => {
+                        let _ = TranslateMessage(&message);
                         DispatchMessageW(&message);
                     }
                 }
@@ -1047,6 +1149,17 @@ mod tests {
             }
         };
         wait_for(&mut || unsafe { GetForegroundWindow() == root });
+        // Pick a local action immediately, before the ring has polled its
+        // first probe. This must use the original selection on the first try.
+        let mut quick = crate::quick::Quick::default();
+        quick.prime(root.0 as _);
+        quick.run(crate::quick::UPPER, root.0 as _, std::ptr::null_mut(), None);
+        let mut result = None;
+        wait_for(&mut || {
+            result = quick.poll(None);
+            result.is_some()
+        });
+        assert_eq!(result.unwrap().text, "СРОК 18 МАЯ");
         let source = Source::capture(root.0 as _).unwrap();
         assert_eq!(source.text, "Срок 18 мая");
         assert!(source.replaceable() && source.still_current());

@@ -2,11 +2,37 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { ProgramsDialog } from "./ProgramsDialog";
+import { ProgramsDialog, resolveSpokenProgram } from "./ProgramsDialog";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 afterEach(() => { cleanup(); invoke.mockReset(); });
+
+it("resolves only a unique exact spoken name and uses the native confirmation", async () => {
+  const chrome = { name: "Google Chrome", key: "chrome-key" };
+  expect(resolveSpokenProgram("Хром", [chrome])).toEqual(chrome);
+  expect(resolveSpokenProgram("Гугл Хром", [chrome])).toEqual(chrome);
+  expect(resolveSpokenProgram("браузер", [chrome, { name: "Mozilla Firefox", key: "ff" }])).toBeUndefined();
+  expect(resolveSpokenProgram("телеграм", [{ name: "Telegram", key: "tg" }])?.key).toBe("tg");
+  expect(resolveSpokenProgram("FileZilla", [
+    { name: "FileZilla Client", key: "client" }, { name: "FileZilla Server", key: "server" },
+  ])?.key).toBe("client");
+  expect(resolveSpokenProgram("Chrome", [chrome, { ...chrome, key: "other" }])).toBeUndefined();
+  expect(resolveSpokenProgram("Goog", [chrome])).toBeUndefined();
+  invoke.mockResolvedValueOnce([chrome]).mockResolvedValueOnce(false);
+  const request = { query: "Хром", revision: 1 };
+  const { rerender } = render(<ProgramsDialog open request={request} onClose={vi.fn()} />);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("program_action", { action: "launch", target: "chrome-key" }));
+  rerender(<ProgramsDialog open request={request} onClose={vi.fn()} />);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "program_action")).toHaveLength(1);
+});
+
+it("keeps ambiguous spoken requests in the picker", async () => {
+  invoke.mockResolvedValue([{ name: "Блокнот", key: "a" }, { name: "Блокнот", key: "b" }]);
+  render(<ProgramsDialog open request={{ query: "Блокнот", revision: 1 }} onClose={vi.fn()} />);
+  await screen.findAllByRole("button", { name: "Запустить Блокнот" });
+  expect(invoke.mock.calls.every(([cmd]) => cmd === "list_programs")).toBe(true);
+});
 
 it("launches by opaque key and reports a declined native prompt", async () => {
   invoke.mockResolvedValueOnce([{ name: "Блокнот", key: "opaque-key" }]).mockResolvedValueOnce(false);

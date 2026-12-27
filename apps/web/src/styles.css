@@ -1458,7 +1458,7 @@ select { appearance: auto; }
 
 .message.assistant {
   color: #ffffff;
-  font-family: var(--font-subtitles, "Shantell Sans", cursive, sans-serif);
+  font-family: var(--font-subtitles, var(--font-ui));
   font-size: calc(26px * var(--dock-scale, 1));
   font-weight: 700;
   line-height: 1.35;

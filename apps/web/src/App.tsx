@@ -247,6 +247,8 @@ function MainApp() {
     if (!showStartup) return preloadWorkspace();
   }, [showStartup]);
   const [programsDialog, setProgramsDialog] = useState<"open" | "closed">();
+  const [programsRequest, setProgramsRequest] = useState<{ query: string; revision: number }>();
+  const programsRevision = useRef(0);
   const [searchDialog, setSearchDialog] = useState<"open" | "closed">();
   const [changelogDialog, setChangelogDialog] = useState<"open" | "closed">();
   const handleOpenSearch = useCallback(() => setSearchDialog("open"), []);
@@ -260,12 +262,24 @@ function MainApp() {
     let active = true;
     const subscription = Promise.all([import("@tauri-apps/api/event"), import("@tauri-apps/api/core")])
       .then(async ([{ listen }, { invoke }]) => {
+        let taking = false;
+        let pending = false;
         const take = async () => {
           if (!active) return;
-          const requested = await invoke<boolean>("take_programs_request").catch(() => false);
-          if (requested && active) {
-            setSearchDialog("closed");
-            setProgramsDialog("open");
+          if (taking) { pending = true; return; }
+          taking = true;
+          try {
+            do {
+              pending = false;
+              const query = await invoke<string | null>("take_programs_request").catch(() => null);
+              if (typeof query === "string" && active) {
+                setSearchDialog("closed");
+                setProgramsRequest({ query, revision: ++programsRevision.current });
+                setProgramsDialog("open");
+              }
+            } while (pending && active);
+          } finally {
+            taking = false;
           }
         };
         const stop = await listen("iris-open-programs", take);
@@ -1128,7 +1142,7 @@ function MainApp() {
           )}
         </main>
         <Suspense fallback={null}>
-          {programsDialog && <ProgramsDialog open={programsDialog === "open"} onClose={() => setProgramsDialog("closed")} />}
+          {programsDialog && <ProgramsDialog open={programsDialog === "open"} request={programsRequest} onClose={() => { setProgramsDialog("closed"); setProgramsRequest(undefined); }} />}
           {searchDialog && programsDialog !== "open" && <GlobalSearch open={globalSearchOpen} developerMode={settings?.developer_mode_enabled ?? false} onClose={() => setSearchDialog("closed")} onSelect={destination => {
             if (destination.kind === "programs") setProgramsDialog("open");
             else if (destination.kind === "history") { setHistoryFocus(destination.focus); switchView("journal"); }

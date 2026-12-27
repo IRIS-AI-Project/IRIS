@@ -49,6 +49,11 @@ fn search_declined(lower: &str) -> bool {
         "не нужно искать",
         "не надо искать",
         "не гугли",
+        "не используй интернет",
+        "не используй поиск",
+        "не выходи в интернет",
+        "не обращайся к интернету",
+        "без веб-поиска",
         "без интернета",
         "не проверяй",
         "без поиска",
@@ -63,6 +68,7 @@ fn search_declined(lower: &str) -> bool {
 pub(crate) fn search_safe(phrase: &str) -> bool {
     !sensitive(phrase)
         && !search_declined(phrase)
+        && !crate::skills::command_body(phrase).starts_with(['«', '"', '“'])
         && ![
             "в памяти",
             "в истории",
@@ -267,7 +273,13 @@ impl Environment {
             "найди в сети",
             "проверь в интернете",
             "проверь в сети",
+            "посмотри в интернете",
+            "посмотри в сети",
+            "ищи в интернете",
+            "найди онлайн",
             "search the web",
+            "search for",
+            "look up",
         ]
         .iter()
         .any(|p| starts(p));
@@ -863,6 +875,8 @@ mod tests {
             "Ирис, можешь поискать статью?",
             "Сирис что сейчас происходит в мире",
             "поищи в интернете Rust",
+            "Ирис, посмотри в интернете расписание выставки",
+            "look up Rust",
             "https://example.org",
         ] {
             assert!(
@@ -878,6 +892,7 @@ mod tests {
             "она сказала поищи мем",
             "«поищи мем»",
             "найди мем без поиска",
+            "посмотри в сети, хотя не используй интернет",
             "поищи токен",
             "поищи в истории чата",
             "поискать бы что-нибудь",
@@ -913,7 +928,11 @@ impl Environment {
                 if !matches!(provider, "free" | "tavily") {
                     return None;
                 }
-                self.search(provider, key, &query, news, "", "").await
+                if provider == "tavily" && key.is_none_or(|key| key.trim().is_empty()) {
+                    return Some(json!({"provider":"tavily","status":"missing_key","results":[]}));
+                }
+                return Some(self.search(provider, key, &query, news, "", "").await
+                    .unwrap_or_else(|_| json!({"status":"error","provider":provider,"results":[]})));
             }
         };
         Some(result.unwrap_or_else(|_| json!({"status":"unavailable"})))

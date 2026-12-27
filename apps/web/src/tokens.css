@@ -148,7 +148,7 @@
 
   --font-ui: "Geologica", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-heading: "Days One", var(--font-ui);
-  --font-subtitles: "Shantell Sans", cursive, sans-serif;
+  --font-subtitles: "Geologica", "Segoe UI", sans-serif;
   --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
   --corner-shape: squircle;
   --corner-smoothing: 60%;

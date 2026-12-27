@@ -212,22 +212,7 @@ impl Panel {
             image.pixels().fill(0);
             unsafe {
                 let dc = image.dc;
-                let font = CreateFontW(
-                    -p(15),
-                    0,
-                    0,
-                    0,
-                    450,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET.into(),
-                    0,
-                    0,
-                    ANTIALIASED_QUALITY.into(),
-                    0,
-                    windows_sys::w!("Geologica"),
-                );
+                let font = native_font(self.dpi, 15, 450);
                 let prev = SelectObject(dc, font);
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0xffffff);
@@ -277,7 +262,7 @@ impl Panel {
                     p(13),
                     550,
                     0xffffff,
-                    windows_sys::w!("Geologica"),
+                    ui_face(),
                 );
             }
             unsafe {
@@ -690,8 +675,53 @@ pub(crate) unsafe fn shape_window(hwnd: HWND, w: i32, h: i32, dpi: u32) {
         }
     }
 }
+const GEOLOGICA: windows_sys::core::PCWSTR = windows_sys::w!("Geologica");
+
+// Keep the private font registered for the process lifetime, including when
+// Tiny runs directly from Cargo or the standalone executable is moved.
+pub(crate) fn ui_face() -> windows_sys::core::PCWSTR {
+    static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOADED.get_or_init(load_ui_font) {
+        GEOLOGICA
+    } else {
+        windows_sys::w!("Segoe UI")
+    }
+}
+
+fn load_ui_font() -> bool {
+    let data = include_bytes!("../../web/src/fonts/Geologica-Variable.ttf");
+    unsafe {
+        let mut count = 0;
+        let resource = AddFontMemResourceEx(
+            data.as_ptr().cast(), data.len() as u32, std::ptr::null(), &mut count,
+        );
+        if resource.is_null() || count == 0 {
+            return false;
+        }
+        // CreateFontW also succeeds on silent GDI substitution. Check the
+        // actual family and Cyrillic coverage before caching the choice.
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let font = native_font_with_face(96, 13, 450, GEOLOGICA);
+        let previous = SelectObject(dc, font);
+        let mut face = [0u16; 64];
+        let mut glyphs = [0u16; 4];
+        let valid = !previous.is_null()
+            && GetTextFaceW(dc, face.len() as i32, face.as_mut_ptr()) > 0
+            && face.into_iter().take_while(|c| *c != 0).eq("Geologica".encode_utf16())
+            && GetGlyphIndicesW(dc, windows_sys::w!("ИрЁя"), 4, glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS) == 4
+            && !glyphs.contains(&0xffff);
+        SelectObject(dc, previous);
+        DeleteObject(font);
+        DeleteDC(dc);
+        valid
+    }
+}
+
 pub(crate) fn native_font(dpi: u32, size: i32, weight: i32) -> HFONT {
-    native_font_with_face(dpi, size, weight, windows_sys::w!("Geologica"))
+    native_font_with_face(dpi, size, weight, ui_face())
 }
 
 pub(crate) fn native_font_with_face(

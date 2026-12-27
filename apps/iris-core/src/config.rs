@@ -373,6 +373,13 @@ impl Settings {
         self.revision
     }
 
+    // Admission runs on every utterance. Do not construct the public settings
+    // document (including its on-disk project list) just to route the editor.
+    pub fn editor_revision(&self) -> Option<u64> {
+        let s = &self.document["settings"];
+        (s["text_editor_enabled"] == true).then(|| s["text_editor_revision"].as_u64().unwrap_or(0))
+    }
+
     pub fn coding_enabled(&self) -> bool {
         if !env_bool("CODING_AGENT_ENABLED", true).unwrap_or(false) {
             return false;

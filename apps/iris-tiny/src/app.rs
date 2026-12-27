@@ -188,12 +188,6 @@ struct App {
 
 impl App {
     fn new(hwnd: HWND, config: Config) -> io::Result<Self> {
-        // Shared by the editor and widgets, independently of the radial menu.
-        let font = win::wide(config.exe.with_file_name("Geologica-Variable.ttf"));
-        unsafe {
-            use windows_sys::Win32::Graphics::Gdi::{AddFontResourceExW, FR_PRIVATE};
-            AddFontResourceExW(font.as_ptr(), FR_PRIVATE, null());
-        }
         let panel = Panel::new(hwnd)?;
         let tray = Tray::new(hwnd, config.exe.with_file_name("IrisTiny.ico"))?;
         let hosted_by_iris = std::env::args().any(|a| a == "--avatar-host");

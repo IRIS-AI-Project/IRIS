@@ -132,7 +132,24 @@ fn handle_event(app: &AppHandle, event: &serde_json::Value) {
         .or_else(|| event["type"].as_str())
         .unwrap_or("");
     match kind {
-        "ui.open_programs" => crate::programs::open(app),
+        "ui.open_editor" => {
+            let meta = &event["metadata"];
+            if let (Some(revision), Ok(intent)) = (
+                meta["editor_revision"].as_u64(),
+                serde_json::from_value(meta["editor_intent"].clone()),
+            ) {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = crate::text_editor::open_for_voice(app.clone(), revision, intent).await {
+                        let _ = app.notification().builder().title("Редактор текста · Iris").body(error).show();
+                    }
+                });
+            }
+        }
+        "ui.open_programs" => {
+            let query = event["metadata"]["query"].as_str().unwrap_or("");
+            crate::programs::open_query(app, query);
+        }
         "ui.open_main" => {
             crate::show_or_create_main_window(app);
         }

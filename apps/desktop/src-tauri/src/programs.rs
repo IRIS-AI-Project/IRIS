@@ -1,12 +1,10 @@
 //! Windows programs are managed only from the main local WebView. The chat,
-//! named pipe and command line may request navigation, never an operation.
+//! named pipe and command line may request navigation. Launching requires a
+//! catalog key and the native confirmation dialog in the main window.
 use crate::DesktopState;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, Window};
 
 #[cfg(windows)]
@@ -22,7 +20,7 @@ pub(crate) struct Program {
 }
 
 pub(crate) struct Programs {
-    requested: AtomicBool,
+    request: Mutex<Option<String>>,
     catalog: Mutex<Vec<Program>>,
     operation: Mutex<()>,
 }
@@ -30,7 +28,7 @@ pub(crate) struct Programs {
 impl Programs {
     pub fn new() -> Self {
         Self {
-            requested: AtomicBool::new(std::env::args().any(|a| a == "--programs")),
+            request: Mutex::new(std::env::args().any(|a| a == "--programs").then(String::new)),
             catalog: Mutex::default(),
             operation: Mutex::default(),
         }
@@ -38,24 +36,29 @@ impl Programs {
 }
 
 pub(crate) fn open(app: &AppHandle) {
+    open_query(app, "");
+}
+
+pub(crate) fn open_query(app: &AppHandle, query: &str) {
     if app.state::<DesktopState>().runtime().safe_mode {
         return;
     }
-    app.state::<Programs>()
-        .requested
-        .store(true, Ordering::Release);
+    if let Ok(mut pending) = app.state::<Programs>().request.lock() {
+        *pending = Some(query.chars().take(80).collect());
+    }
     crate::show_or_create_main_window(app);
     // A cold WebView also checks the latch after installing its listener.
     let _ = app.emit_to("main", "iris-open-programs", ());
 }
 
 #[tauri::command]
-pub(crate) fn take_programs_request(window: Window, app: AppHandle) -> bool {
-    window.label() == "main"
-        && app
-            .state::<Programs>()
-            .requested
-            .swap(false, Ordering::AcqRel)
+pub(crate) fn take_programs_request(window: Window, app: AppHandle) -> Option<String> {
+    if window.label() != "main" {
+        return None;
+    }
+    let state = app.state::<Programs>();
+    let request = state.request.lock().ok()?.take();
+    request
 }
 
 fn allowed(window: &Window) -> Result<(), String> {
