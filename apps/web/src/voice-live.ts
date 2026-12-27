@@ -444,11 +444,17 @@ export class VoiceSocketClient {
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve, reject) => {
       let opened = false;
+      const deadline = globalThis.setTimeout(() => {
+        reject(new Error("Voice WebSocket connection timed out"));
+        socket.close();
+      }, 10_000);
       const fail = () => {
+        globalThis.clearTimeout(deadline);
         if (!opened) reject(new Error("Live voice connection failed"));
       };
       socket.onopen = () => {
         if (this.socket !== socket || this.manuallyClosed) { socket.close(); return; }
+        globalThis.clearTimeout(deadline);
         opened = true;
         this.reconnectAttempt = 0;
         resolve();

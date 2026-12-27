@@ -66,7 +66,7 @@
   "voice_tts_voice": "ru_f1",
   "voice_tts_style": "auto",
   "voice_tts_expression_level": "natural",
-  "voice_playback_rate": 1.0,
+  "voice_playback_rate": 1.04,
   "voice_live_playback_prebuffer_segments": 1,
   "voice_live_playback_prebuffer_ms": 0,
   "voice_live_playback_start_lead_ms": 10,

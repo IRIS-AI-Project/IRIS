@@ -8,14 +8,14 @@
 
 use iris_ipc::{IpcMessage, IpcRequest, IrisBloomState, PROTOCOL_VERSION, read_frame, write_frame};
 use std::collections::HashMap;
-use std::fs::File;
-use std::os::windows::io::AsRawHandle;
+#[path = "ipc_client/duplex.rs"]
+mod duplex;
+use duplex::Duplex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 #[derive(Debug, Clone)]
 pub enum QuickOutcome {
@@ -179,7 +179,7 @@ fn run_loop(
             }
         }
 
-        let mut pipe = match iris_ipc::pipe::connect_client(&pipe_name, 250) {
+        let mut pipe = match Duplex::connect(&pipe_name) {
             Ok(p) => p,
             Err(_) => {
                 thread::sleep(backoff);
@@ -216,9 +216,7 @@ fn run_loop(
             continue;
         }
 
-        let Ok(mut reader) = pipe.try_clone() else {
-            continue;
-        };
+        let mut reader = pipe.clone();
         connected.store(true, Ordering::Release);
         backoff = Duration::from_millis(500);
 
@@ -322,29 +320,13 @@ fn run_loop(
                 });
             }
         }
-        drop(pipe);
-        {
-            let t = reader_thread;
-            // Closing the writer does not interrupt a read on its duplicate.
-            // Cancellation can race with the next ReadFile call.
-            for _ in 0..100 {
-                if t.is_finished() {
-                    break;
-                }
-                unsafe {
-                    CancelSynchronousIo(t.as_raw_handle() as _);
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            if t.is_finished() {
-                let _ = t.join();
-            }
-        }
+        pipe.cancel();
+        let _ = reader_thread.join();
     }
 }
 
 fn read_loop(
-    reader: &mut File,
+    reader: &mut Duplex,
     latest_state: Arc<Mutex<Option<IrisBloomState>>>,
     pending: Arc<Mutex<HashMap<String, (bool, Sender<QuickOutcome>)>>>,
     stop: Arc<AtomicBool>,

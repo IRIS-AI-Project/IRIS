@@ -112,7 +112,8 @@ export function Wheel({ menu, slot, selected, choose, focus }: Props) {
   const fixed = reserved(menu, items[0]);
   const fan = fixed ? [fixed, ...items.slice(1)] : items.slice(1);
   function slice(id: string, index: number, child: boolean) {
-    const angle = child ? slot * 60 + (index - (fan.length - 1) / 2) * 30 : index * 60;
+    const offset = fan[0] === "mic" ? [0, 42, -42, 72][index] : (index - (fan.length - 1) / 2) * 30;
+    const angle = child ? slot * 60 + offset : index * 60;
     const name = label(menu, id);
     const custom = menu.custom.find((c) => c.id === id);
     const Icon = custom ? icons[custom.icon][1] : (symbols[id] ?? FileText);
@@ -127,18 +128,23 @@ export function Wheel({ menu, slot, selected, choose, focus }: Props) {
       }
     };
     if (child && id === "mic") {
-      const [cx, cy] = point(222, angle);
-      const rotation = ((angle + 90) % 180) - 90;
+      const radians = (angle * Math.PI) / 180;
+      const cos = Math.cos(radians);
+      const reverse = cos < -0.001 || (Math.abs(cos) <= 0.001 && Math.sin(radians) < 0);
+      const step = reverse ? -14 : 14;
       return (
         <g key="media" role="button" aria-label="Микрофон и звук во время разговора"
           tabIndex={0} className="bm-slice bm-child" onClick={click} onKeyDown={keyDown}>
           <title>Микрофон и звук во время разговора</title>
           {[Mic, Headphones].map((Glyph, k) => {
-            const x = k ? 30 : -30;
-            return <g key={k} transform={`translate(${cx} ${cy}) rotate(${rotation}) translate(${x} 0)`}>
-              <rect className="bm-tile" x={-26} y={-26} width={52} height={52} rx={14}/>
-              <g transform={`rotate(${-rotation})`}><Glyph x={-12} y={-12} size={24}/></g>
-            </g>
+            const direction = angle + (k ? step : -step);
+            const [x, y] = point(234, direction);
+            return (
+              <g key={k}>
+                <path className="bm-tile" transform={`rotate(${direction})`} d={wedge(187, 281, 13)} />
+                <Glyph x={x - 14} y={y - 14} size={28} />
+              </g>
+            );
           })}
         </g>
       );

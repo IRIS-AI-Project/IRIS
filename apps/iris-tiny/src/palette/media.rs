@@ -1,55 +1,31 @@
 //! Two independently clickable controls in one fan position.
 use super::*;
 
-const RADIUS: f32 = 234.;
-const HALF: f32 = 26.;
-const OFFSET: f32 = 30.;
-const ROUND: f32 = 14.;
+// Continue the parent petal's ±27° rays with a 2° central gap.
+const OUTER: f32 = FAN_INNER + 104.;
+const RADIUS: f32 = (FAN_INNER + OUTER) * 0.5;
+const HALF_ANGLE: f32 = 13.;
+const OFFSET: f32 = 14.;
 
-fn centers(angle: f32) -> [(u32, f32, f32); 2] {
-    let (x, y) = polar(RADIUS, angle);
+fn slices(angle: f32) -> [(u32, f32); 2] {
     let (sin, cos) = angle.to_radians().sin_cos();
-    let sign = if cos < -0.001 || (cos.abs() <= 0.001 && sin < 0.) {
-        -1.
+    let offset = if cos < -0.001 || (cos.abs() <= 0.001 && sin < 0.) {
+        -OFFSET
     } else {
-        1.
+        OFFSET
     };
-    [(MUTE, -OFFSET), (SOUND, OFFSET)].map(|(cmd, d)| (cmd, x + d * cos * sign, y + d * sin * sign))
+    [(MUTE, angle - offset), (SOUND, angle + offset)]
 }
 
 pub(super) fn hit(angle: f32, dx: f32, dy: f32) -> Option<u32> {
-    let (sin, cos) = angle.to_radians().sin_cos();
-    for (cmd, x, y) in centers(angle) {
-        let (u, v) = (dx - x, dy - y);
-        let horizontal = (u * cos + v * sin).abs();
-        let vertical = (v * cos - u * sin).abs();
-        let corner = HALF - ROUND;
-        if (horizontal - corner)
-            .max(0.)
-            .hypot((vertical - corner).max(0.))
-            <= ROUND
-        {
-            return Some(cmd);
-        }
+    if !(FAN_INNER..=OUTER).contains(&dx.hypot(dy)) {
+        return None;
     }
-    None
-}
-
-fn tile() -> Path {
-    let mut p = PathBuilder::new();
-    let h = HALF;
-    let r = h - ROUND;
-    p.move_to(-r, -h);
-    p.line_to(r, -h);
-    p.quad_to(h, -h, h, -r);
-    p.line_to(h, r);
-    p.quad_to(h, h, r, h);
-    p.line_to(-r, h);
-    p.quad_to(-h, h, -h, r);
-    p.line_to(-h, -r);
-    p.quad_to(-h, -h, -r, -h);
-    p.close();
-    p.finish().unwrap()
+    let pointer = dx.atan2(-dy).to_degrees();
+    slices(angle).into_iter().find_map(|(cmd, a)| {
+        let delta = (pointer - a + 180.).rem_euclid(360.) - 180.;
+        (delta.abs() <= HALF_ANGLE).then_some(cmd)
+    })
 }
 
 pub(super) fn draw(
@@ -61,9 +37,9 @@ pub(super) fn draw(
     hot: Option<Hit>,
     opacity: f32,
 ) {
-    let (sin, cos) = angle.to_radians().sin_cos();
-    let shape = tile();
-    for (cmd, x, y) in centers(angle) {
+    let tr = transform(center, center, scale);
+    for (cmd, a) in slices(angle) {
+        let (x, y) = polar(RADIUS, a);
         let (off, icon) = if cmd == MUTE {
             (voice.mic_off, if voice.mic_off { MUTE } else { MIC_ON })
         } else {
@@ -82,9 +58,14 @@ pub(super) fn draw(
         };
         let x = center + x * scale;
         let y = center + y * scale;
-        let tr = Transform::from_row(cos * scale, sin * scale, -sin * scale, cos * scale, x, y);
-        fill(canvas, &shape, tr, bg, opacity);
-        child_icon(canvas, icon, transform(x, y, scale * 1.16), fg, opacity);
+        fill(
+            canvas,
+            &wedge(FAN_INNER, OUTER, a, HALF_ANGLE),
+            tr,
+            bg,
+            opacity,
+        );
+        child_icon(canvas, icon, transform(x, y, scale * 1.38), fg, opacity);
     }
 }
 
@@ -92,10 +73,15 @@ pub(super) fn draw(
 fn hit_targets_follow_the_fan_without_swallowing_the_gap() {
     for page in 0..6 {
         for count in 1..=4 {
-            let angle = page as f32 * 60. + fan(0, count).0;
+            let angle = page as f32 * 60. + (count - 1) as f32 * 15.;
             let (x, y) = polar(RADIUS, angle);
             assert_eq!(hit(angle, x, y), None);
-            for (cmd, x, y) in centers(angle) {
+            for (cmd, a) in slices(angle) {
+                let (x, y) = polar(RADIUS, a);
+                for r in [FAN_INNER - 1., OUTER + 1.] {
+                    let (u, v) = polar(r, a);
+                    assert_eq!(hit(angle, u, v), None);
+                }
                 for scale in [1., 1.25, 1.5, 2.] {
                     assert_eq!(
                         hit(
@@ -111,5 +97,13 @@ fn hit_targets_follow_the_fan_without_swallowing_the_gap() {
     }
     assert_eq!(hit(180., -30., 234.), Some(MUTE));
     assert_eq!(hit(180., 30., 234.), Some(SOUND));
-    assert_eq!(hit(180., 30., 278.), None);
+    for (sign, cmd) in [(1., MUTE), (-1., SOUND)] {
+        for r in [205., 245., 285.] {
+            for (degrees, expected) in [(0.5, None), (2., Some(cmd)), (26., Some(cmd)), (28., None)]
+            {
+                let (x, y) = polar(r, 180. + sign * degrees);
+                assert_eq!(hit(180., x, y), expected);
+            }
+        }
+    }
 }

@@ -1039,7 +1039,7 @@ export function SettingsPage({
             </div>
 
 
-            <AudioCheck checks={["voice"]} outputDeviceId={voiceOutputDeviceId} playbackRate={voicePlaybackRate} />
+            <AudioCheck checks={["voice"]} outputDeviceId={voiceOutputDeviceId} savingVoice={autosave.status === "saving"} />
           </div>
 
           {/* VOICE-RECOGNITION: Pronunciations Card */}
@@ -1362,24 +1362,51 @@ export function SettingsPage({
             const previous = liveSettings;
             setLiveSettings(current => ({ ...current, ...patch }));
             saveRuntimeSetting(patch, () => setLiveSettings(previous));
-          }}>              <label className="settings-field-full">
-                Участники
-                <CustomSelect
-                  value={liveSettings.live_conversation_participant_mode}
-                  onChange={(event) => updateLiveSetting(
-                    "live_conversation_participant_mode",
-                    event.target.value as LiveConversationSettings["live_conversation_participant_mode"],
-                  )}
-                >
-                  <option value="one_to_one">Один на один</option>
-                  <option value="group">Несколько собеседников</option>
-                </CustomSelect>
-              </label>
-              <p className="settings-card-subtitle">
-                {liveSettings.live_conversation_participant_mode === "group"
-                  ? "Iris различает обращение к ней и разговор между людьми по контексту. Может вспомнить услышанное в текущем разговоре, но не определяет людей по голосу."
-                  : "В режиме один на один ваши реплики считаются обращением к Iris. Для разговора с людьми рядом выберите несколько собеседников."}
-              </p></ConversationProfiles>}
+          }}>
+            <div className="settings-card-grid">
+              <div>
+                <label>
+                  Участники
+                  <CustomSelect
+                    value={liveSettings.live_conversation_participant_mode}
+                    onChange={(event) => updateLiveSetting(
+                      "live_conversation_participant_mode",
+                      event.target.value as LiveConversationSettings["live_conversation_participant_mode"],
+                    )}
+                  >
+                    <option value="one_to_one">Один на один</option>
+                    <option value="group">Несколько собеседников</option>
+                  </CustomSelect>
+                </label>
+                <p className="settings-card-subtitle">
+                  {liveSettings.live_conversation_participant_mode === "group"
+                    ? "Iris различает обращение к ней и разговор между людьми по контексту. Может вспомнить услышанное в текущем разговоре, но не определяет людей по голосу."
+                    : "В режиме один на один ваши реплики считаются обращением к Iris. Для разговора с людьми рядом выберите несколько собеседников."}
+                </p>
+              </div>
+              <div>
+                <label>
+                  Терпимость к паузам
+                  <CustomSelect
+                    id="conversation-pause"
+                    value={liveSettings.live_conversation_pause_tolerance}
+                    disabled={saving}
+                    onChange={(event) => updateLiveSetting(
+                      "live_conversation_pause_tolerance",
+                      event.target.value as LiveConversationSettings["live_conversation_pause_tolerance"],
+                    )}
+                  >
+                    <option value="short">Короткая</option>
+                    <option value="natural">Естественная</option>
+                    <option value="patient">Терпеливая</option>
+                  </CustomSelect>
+                </label>
+                <p className="settings-card-subtitle">
+                  С короткой паузой Iris отвечает быстрее. Если вы часто делаете паузы на полуслове, выберите «Терпеливая».
+                </p>
+              </div>
+            </div>
+          </ConversationProfiles>}
           {/* CONVERSATION: Card 1 - Format & Initiative */}
           <ConversationSettingsDetails hidden={activeSection !== "conversation"} reveal={focusTarget === "conversation-timing"}>
           <div className="settings-card" hidden={activeSection !== "conversation"}>
@@ -1473,21 +1500,6 @@ export function SettingsPage({
                 </CustomSelect>
               </label>
 
-              <label>
-                Терпимость к паузам
-                <CustomSelect
-                  value={liveSettings.live_conversation_pause_tolerance}
-                  disabled={saving}
-                  onChange={(event) => updateLiveSetting(
-                    "live_conversation_pause_tolerance",
-                    event.target.value as LiveConversationSettings["live_conversation_pause_tolerance"],
-                  )}
-                >
-                  <option value="short">Короткая</option>
-                  <option value="natural">Естественная</option>
-                  <option value="patient">Терпеливая</option>
-                </CustomSelect>
-              </label>
             </div>
           </div>
 

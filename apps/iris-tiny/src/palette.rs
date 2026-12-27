@@ -50,6 +50,13 @@ pub(super) const BUD: u32 = 2004;
 pub(super) fn action_title(cmd: u32) -> String {
     layout::title(cmd)
 }
+fn fan_slot(j: usize, items: &[Item]) -> (f32, f32) {
+    // Voice occupies the full petal. Put optional actions on its flanks.
+    if items.first().is_some_and(|item| item.1 == MUTE) {
+        return ([0., 42., -42., 72.][j], 13.5);
+    }
+    fan(j, items.len())
+}
 fn fan(j: usize, count: usize) -> (f32, f32) {
     ((j as f32 - (count as f32 - 1.) * 0.5) * 30., 13.5)
 }
@@ -364,7 +371,7 @@ impl Palette {
             && (SECTOR_EDGE..=FAN_HIT_EDGE).contains(&r)
         {
             for j in 0..self.items(page).len() {
-                let (offset, w) = fan(j, self.items(page).len());
+                let (offset, w) = fan_slot(j, self.items(page));
                 if self.items(page)[j].1 == MUTE {
                     if let Some(cmd) = media::hit(page as f32 * 60. + offset, dx, dy) {
                         return Some(Hit::Media(cmd));
@@ -509,9 +516,9 @@ impl Palette {
             fill(&mut canvas, &hit, fixed, 0, 1. / 255.);
             if let Some(page) = self.page {
                 for j in 0..sectors[page as usize].1.len() {
-                    let (offset, w) = fan(j, sectors[page as usize].1.len());
+                    let (offset, w) = fan_slot(j, &sectors[page as usize].1);
                     if sectors[page as usize].1[j].1 == MUTE {
-                        // Only the two rounded squares capture the pointer.
+                        // Only the two curved halves capture the pointer.
                         continue;
                     }
                     fill(
@@ -617,7 +624,7 @@ impl Palette {
                 for (j, Item(label, command, symbol)) in
                     sectors[f.page as usize].1.iter().enumerate()
                 {
-                    let (offset, w) = fan(j, sectors[f.page as usize].1.len());
+                    let (offset, w) = fan_slot(j, &sectors[f.page as usize].1);
                     let a = f.page as f32 * 60. + offset;
                     if *command == MUTE {
                         if let Some(voice) = self.voice {
@@ -684,7 +691,7 @@ impl Palette {
         }
         let gaze = match hot {
             Some(Hit::Sector(i)) => Some(i as f32 * 60.),
-            Some(Hit::Child(p, j)) => Some(p as f32 * 60. + fan(j, sectors[p as usize].1.len()).0),
+            Some(Hit::Child(p, j)) => Some(p as f32 * 60. + fan_slot(j, &sectors[p as usize].1).0),
             Some(Hit::Result(cmd)) => Some(if cmd == 0 { 0. } else { 180. }),
             Some(Hit::Media(_)) => Some(
                 ((cursor.x - self.anchor.x) as f32)
@@ -797,7 +804,7 @@ fn native_radial_clicks() {
             menu.navigate(Some(i as u32));
             click(&mut menu, 126., angle, *action);
             for (j, Item(_, cmd, _)) in children.iter().enumerate() {
-                click(&mut menu, 250., angle + fan(j, children.len()).0, *cmd);
+                click(&mut menu, 250., angle + fan_slot(j, children).0, *cmd);
             }
         }
     }

@@ -4,6 +4,11 @@
 Tests the REAL packaged iris-core.exe + iris-model.exe + Iris.exe against existing local
 models (e.g. D:\\irisss\\Iris-models) and a loopback OpenAI-compatible SSE stub server.
 Never uses paid APIs, real microphone, real speakers, user profile, or modifies weights.
+
+For a core-only timing run, pass APP_DIR MODELS_DIR --latency [natural|short|patient].
+All timestamps except STT compute and total duration are relative to the fixture's
+last audible frame. Responses use a fixed local word stream, one word per 60 ms.
+Estimated speech times assume a gapless local player starting at WAV arrival.
 """
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ import json
 import math
 import os
 import socket
+import statistics
 import struct
 import subprocess
 import sys
@@ -73,7 +79,7 @@ def linear_resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     return bytes(out)
 
 
-def verify_wav_bytes(data: bytes) -> dict[str, Any]:
+def verify_wav_bytes(data: bytes, *, measure_speech: bool = False) -> dict[str, Any]:
     with wave.open(io.BytesIO(data), "rb") as w:
         ch = w.getnchannels()
         sw = w.getsampwidth()
@@ -86,7 +92,12 @@ def verify_wav_bytes(data: bytes) -> dict[str, Any]:
     duration = nframes / sr
     samples = struct.unpack(f"<{nframes}h", raw)
     rms = math.sqrt(sum((s / 32768.0) ** 2 for s in samples) / max(1, nframes))
-    return {"sample_rate": sr, "channels": ch, "duration_s": round(duration, 3), "rms": round(rms, 4), "bytes": len(data)}
+    info = {"sample_rate": sr, "channels": ch, "duration_s": round(duration, 3), "rms": round(rms, 4), "bytes": len(data)}
+    if measure_speech:
+        start = next(i for i, sample in enumerate(samples) if abs(sample) >= 328)
+        tail = next(i for i, sample in enumerate(reversed(samples)) if abs(sample) >= 328)
+        info.update(lead_ms=round(start * 1000 / sr), tail_ms=round(tail * 1000 / sr))
+    return info
 
 
 def child_model_pids(core_pid: int) -> list[int]:
@@ -106,6 +117,7 @@ def list_named_pids(name: str) -> list[int]:
 
 class StubState:
     slow_mode: bool = False
+    latency_reply: str = ""
     requests: list[str] = []
 
 
@@ -151,7 +163,10 @@ class StubLLMHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
 
-        if STUB.slow_mode:
+        if STUB.latency_reply:
+            chunks = [word + " " for word in STUB.latency_reply.split()]
+            delay = 0.06
+        elif STUB.slow_mode:
             chunks = [
                 "Первое предложение для проверки перебивания! ",
                 "Второе длинное предложение которое должно быть отменено. ",
@@ -287,12 +302,13 @@ async def run_voice_turn(
     stream_rate: int,
     expect_words: list[str],
     cancel_after_first_delta: bool = False,
+    realtime: bool = False,
 ) -> dict[str, Any]:
     import websockets
 
     raw_pcm, wav_rate = read_wav_pcm16(FIXTURES_DIR / fixture_name)
     pcm = linear_resample_pcm16(raw_pcm, wav_rate, stream_rate)
-    silence = bytes(int(stream_rate * 2.0) * 2)  # 2.0 s silence
+    silence = bytes(stream_rate * (3 if realtime else 2) * 2)
     stream_bytes = pcm + silence
     frame_bytes = max(2, int(stream_rate * 0.020) * 2)  # 20 ms chunks
     if frame_bytes % 2 != 0:
@@ -307,7 +323,14 @@ async def run_voice_turn(
     utterance_started: dict | None = None
     transcript: str | None = None
     first_delta_cancelled = False
-    t_send_done = 0.0
+    timings: dict[str, int] = {}
+    if realtime:
+        # Compare runs against the same end of audible fixture speech, independent
+        # of VAD thresholds and trailing WAV padding. Resolution is one frame.
+        speech_end = max(
+            i + frame_bytes for i in range(0, len(pcm), frame_bytes)
+            if any(abs(s) >= 328 for s, in struct.iter_unpack("<h", pcm[i:i + frame_bytes]))
+        ) / (2 * stream_rate)
 
     async with websockets.connect(out_uri, proxy=None, max_size=8 * 1024 * 1024) as ws_out:
         async with websockets.connect(in_uri, proxy=None) as ws_in:
@@ -329,6 +352,10 @@ async def run_voice_turn(
             done = asyncio.Event()
             t_start = time.monotonic()
 
+            def stamp(stage: str) -> None:
+                if realtime:
+                    timings.setdefault(stage, round((time.monotonic() - t_start - speech_end) * 1000))
+
             async def recv_in():
                 nonlocal transcript
                 while not done.is_set():
@@ -341,10 +368,14 @@ async def run_voice_turn(
                     msg = json.loads(raw)
                     input_events.append(msg)
                     if msg.get("type") == "voice.input.transcript":
+                        stamp("transcript_ms")
+                        if realtime:
+                            timings["stt_compute_ms"] = msg["stt_ms"]
                         transcript = msg.get("transcript")
 
             async def recv_out():
                 nonlocal utterance_started, first_delta_cancelled
+                queued_until_ms = 0
                 while not done.is_set():
                     try:
                         raw = await asyncio.wait_for(ws_out.recv(), timeout=0.5)
@@ -353,12 +384,22 @@ async def run_voice_turn(
                     except websockets.ConnectionClosed:
                         break
                     if isinstance(raw, bytes):
+                        stamp("first_wav_ms")
+                        arrived = time.monotonic()
                         output_events.append("binary_wav")
-                        info = verify_wav_bytes(raw)
+                        info = verify_wav_bytes(raw, measure_speech=realtime)
+                        if realtime:
+                            ready_ms = round((arrived - t_start - speech_end) * 1000)
+                            play_ms = max(ready_ms, queued_until_ms)
+                            timings.setdefault("estimated_onset_ms", play_ms + info["lead_ms"])
+                            queued_until_ms = play_ms + round(info["duration_s"] * 1000)
+                            timings["estimated_end_ms"] = queued_until_ms - info["tail_ms"]
                         wav_infos.append(info)
                     else:
                         msg = json.loads(raw)
                         etype = msg.get("type", "")
+                        if etype == "voice.text.delta" and msg.get("delta"):
+                            stamp("first_text_ms")
                         output_events.append(etype)
                         if etype == "voice.utterance.started":
                             utterance_started = msg
@@ -382,9 +423,14 @@ async def run_voice_turn(
             to = asyncio.create_task(recv_out())
             try:
                 for i in range(0, len(stream_bytes), frame_bytes):
+                    if realtime:
+                        if done.is_set():
+                            break
+                        deadline = t_start + (i + frame_bytes) / (stream_rate * 2)
+                        await asyncio.sleep(max(0, deadline - time.monotonic()))
                     await ws_in.send(stream_bytes[i:i + frame_bytes])
-                    await asyncio.sleep(0.008)
-                t_send_done = time.monotonic()
+                    if not realtime:
+                        await asyncio.sleep(0.008)
                 try:
                     await asyncio.wait_for(done.wait(), timeout=20.0)
                 except asyncio.TimeoutError:
@@ -436,6 +482,7 @@ async def run_voice_turn(
         "output_events_count": len(output_events),
         "wav_segments": wav_infos,
         "total_ms": total_ms,
+        **timings,
     }
 
 
@@ -486,9 +533,44 @@ def check_desktop_launch() -> dict[str, Any]:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
 
 
+def check_latency(core: CoreHarness, pause: str) -> None:
+    """Replay fixtures at wall-clock speed. Measure WAV arrival, not device playback."""
+    assert pause in ("short", "natural", "patient")
+    key = "live_conversation_pause_tolerance"
+    status, settings = core.req("PATCH", "/settings/runtime", {key: pause})
+    assert status == 200 and settings[key] == pause
+    core.prepare_voice()
+    samples = {"first_wav_ms": [], "estimated_onset_ms": [], "estimated_end_ms": []}
+    # Include short sentences that already streamed promptly, soft boundaries
+    # and a long unpunctuated opening. Keep this order identical across builds.
+    for fixture, word, reply in [
+        ("complete_question_ru", "думаешь", "Я тебя слышу, расскажи подробнее о том, что случилось сегодня."),
+        ("quiet_ending_ru", "слышишь", "Да, слышу! Всё в порядке."),
+        ("short_pause_continuation_ru", "работу", "Вот это новость, ты ведь давно хотел её закончить!"),
+        ("complete_statement_ru", "работу", "Поздравляю! Как всё прошло?"),
+        ("complete_question_ru", "думаешь", "Мне кажется здесь стоит немного подробнее обсудить с тобой саму идею и её реализацию."),
+    ]:
+        STUB.latency_reply = reply
+        status, session = core.req("POST", "/conversation/session")
+        assert status == 200
+        result = asyncio.run(run_voice_turn(
+            core.port, session["session_id"], fixture + ".wav", 16000, [word], realtime=True,
+        ))
+        assert result["input_events"].count("voice.input.transcript") == 1
+        assert result["transcript_ms"] >= 0
+        for field, values in samples.items():
+            values.append(result[field])
+        print(json.dumps({k: v for k, v in result.items()
+                          if k in ("fixture", "vad_active") or k.endswith("_ms")}, ensure_ascii=False), flush=True)
+    print(json.dumps({"pause": pause, "rate": settings["voice_playback_rate"],
+                      **{f"median_{key}": statistics.median(values) for key, values in samples.items()}}))
+
+
 def main() -> int:
     assert CORE_EXE.is_file(), f"Missing {CORE_EXE}"
-    assert IRIS_EXE.is_file(), f"Missing {IRIS_EXE}"
+    latency = sys.argv[3:4] == ["--latency"]
+    if not latency:
+        assert IRIS_EXE.is_file(), f"Missing {IRIS_EXE}"
     assert MODELS_DIR.is_dir(), f"Missing {MODELS_DIR}"
 
     stub_port = free_port()
@@ -499,6 +581,9 @@ def main() -> int:
     results: dict[str, Any] = {}
     core = CoreHarness(MODELS_DIR, stub_port)
     try:
+        if latency:
+            check_latency(core, sys.argv[4] if len(sys.argv) > 4 else "natural")
+            return 0
         print("[1/8] Preparing real local voice models...")
         rd = core.prepare_voice()
         assert rd["live_ready"] and rd["tts"] == "ready"

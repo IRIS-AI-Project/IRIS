@@ -457,7 +457,7 @@ export function DesktopAvatar() {
         height: physicsPose === "lying" ? visualRect.height / 2 : visualRect.height,
         transform: physics?.angle ? `rotate(${physics.angle}rad)` : undefined}}
       onPointerDown={event => {if(event.button===0) startTransform("move", event);}} aria-label="Переместить Iris" />
-    {captions && <div ref={captionElement} className="desktop-avatar-captions desktop-avatar-glass" style={style(caption)} role="region" aria-label="Субтитры Iris" data-i18n-skip>
+    {captions && <div ref={captionElement} className="desktop-avatar-captions" style={style(caption)} role="region" aria-label="Субтитры Iris" data-i18n-skip>
       <p>{subtitleCue}</p></div>}
     <div ref={presence.ref} hidden={!presence.present} inert={!visible || undefined} className="desktop-avatar-controls"
       role="toolbar" aria-label="Управление Iris">

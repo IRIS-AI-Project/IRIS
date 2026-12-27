@@ -64,37 +64,62 @@ impl IncrementalSegmenter {
     }
 
     fn next_boundary(&self) -> Option<usize> {
-        let chars: Vec<(usize, char)> = self.buf.char_indices().collect();
-        let word_count = self.buf.split_whitespace().count();
-        let min_words = if self.emitted == 0 { 3 } else { 5 };
-        for (i, &(byte_idx, ch)) in chars.iter().enumerate() {
+        // The first clause gates playback. Once it is playing, use longer
+        // phrases so the rest of the answer keeps its natural prosody.
+        let (min_words, min_chars, max_words, max_chars) = if self.emitted == 0 {
+            (3, 12, 10, 60)
+        } else {
+            (5, 28, 18, 100)
+        };
+        let mut words = 0;
+        let mut in_word = false;
+        let mut last_space = None;
+        let mut chars = self.buf.char_indices().peekable();
+        let mut count = 0;
+        while let Some((byte_idx, ch)) = chars.next() {
+            count += 1;
+            if ch.is_whitespace() {
+                if in_word {
+                    last_space = Some(byte_idx);
+                }
+                in_word = false;
+            } else if !in_word {
+                words += 1;
+                in_word = true;
+            }
             let next_byte = byte_idx + ch.len_utf8();
             // A delta can end halfway through a decimal or abbreviation.
             // Wait for the next delta before treating terminal punctuation
             // as a boundary. The caller flushes the final clause explicitly.
-            let at_space_or_end = i + 1 < chars.len() && chars[i + 1].1.is_whitespace();
-            if !at_space_or_end {
-                continue;
-            }
-            if matches!(ch, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '\n') {
-                // Require at least 2 chars to avoid splitting single-letter abbreviations.
-                if i + 1 >= 2 {
+            if chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
+                if matches!(ch, '.' | '!' | '?' | '…' | '。' | '！' | '？' | '\n') && count >= 2 {
+                    return Some(next_byte);
+                }
+                if matches!(ch, ';' | ':' | ',') && words >= min_words && count >= min_chars {
                     return Some(next_byte);
                 }
             }
-            if matches!(ch, ';' | ':' | ',') && word_count >= min_words && self.buf[..next_byte].chars().count() >= 28 {
-                return Some(next_byte);
-            }
-        }
-        if word_count >= 18 || self.buf.chars().count() >= 100 {
-            if let Some(pos) = self.buf.rfind(char::is_whitespace) {
-                if pos > 0 {
-                    return Some(pos);
-                }
+            if (words > max_words || count >= max_chars) && last_space.is_some() {
+                return last_space;
             }
         }
         None
     }
+}
+
+/// Trim only near-silence below -60 dBFS from the start of 44.1 kHz PCM16.
+/// Keep 40 ms before even a quiet onset, and cut at a near-zero sample.
+pub(crate) fn trim_initial_padding(pcm: &[u8]) -> &[u8] {
+    let amplitude = |s: &[u8]| i16::from_le_bytes([s[0], s[1]]).unsigned_abs();
+    let Some(onset) = pcm.chunks_exact(2).take(30 * 441).position(|s| amplitude(s) > 32) else {
+        return pcm;
+    };
+    let limit = onset.saturating_sub(4 * 441);
+    let cut = pcm[..limit * 2]
+        .chunks_exact(2)
+        .rposition(|s| amplitude(s) <= 2)
+        .unwrap_or(0);
+    &pcm[cut * 2..]
 }
 
 /// Safe, privacy-preserving operational diagnostics for the voice pipeline.
@@ -831,6 +856,22 @@ struct Gate {
     fallback: usize,
 }
 impl Gate {
+    fn confirmation_silence(&self, long: bool, confident: bool) -> usize {
+        // Only shorten the extra hold for a clear Silero + Smart Turn ending.
+        // Natural still covers a 900 ms breath. Patient and uncertain results
+        // retain the full window for continued speech.
+        if confident {
+            match (self.end / 16, long) {
+                (500, false) => return self.end,
+                (750, false) => return 928 * 16,
+                (500, true) => return 1100 * 16,
+                (750, true) => return 1350 * 16,
+                _ => {}
+            }
+        }
+        self.end + (if long { 900 } else { 550 }) * 16
+    }
+
     fn configured() -> Self {
         let threshold = |name: &str, default: f64| {
             std::env::var(name)
@@ -868,6 +909,11 @@ impl Gate {
         }
     }
 }
+struct ProvisionalTurn {
+    events: Vec<FeedEvent>,
+    confident: bool,
+}
+
 pub struct VoiceInput {
     gate: Gate,
     models: Arc<Models>,
@@ -880,7 +926,7 @@ pub struct VoiceInput {
     silence: usize,
     checked: bool,
     live: bool,
-    provisional: Vec<FeedEvent>,
+    provisional: Option<ProvisionalTurn>,
     energy: bool,
     first: bool,
     next_prefix: usize,
@@ -934,7 +980,7 @@ impl Models {
             silence: 0,
             checked: false,
             live: false,
-            provisional: Vec::new(),
+            provisional: None,
             energy: std::env::var("VOICE_VAD_PROVIDER").as_deref() == Ok("energy"),
             first: true,
             next_prefix: 28 * 32000,
@@ -972,7 +1018,7 @@ impl Models {
             silence: 0,
             checked: false,
             live: false,
-            provisional: Vec::new(),
+            provisional: None,
             energy: std::env::var("VOICE_VAD_PROVIDER").as_deref() == Ok("energy"),
             first: true,
             next_prefix: 28 * 32000,
@@ -1013,7 +1059,7 @@ impl VoiceInput {
             self.speech = false;
             self.onset = 0;
             self.silence = 0;
-            self.provisional.clear();
+            self.provisional = None;
             self.checked = false;
             return Ok(events);
         }
@@ -1044,7 +1090,7 @@ impl VoiceInput {
         self.speech = false;
         self.onset = 0;
         self.silence = 0;
-        self.provisional.clear();
+        self.provisional = None;
         self.checked = false;
         self.next_prefix = 28 * 32000;
         Ok(events)
@@ -1071,7 +1117,7 @@ impl VoiceInput {
         self.speech = false;
         self.onset = 0;
         self.silence = 0;
-        self.provisional.clear();
+        self.provisional = None;
         self.checked = false;
         self.next_prefix = 28 * 32000;
     }
@@ -1164,7 +1210,7 @@ impl VoiceInput {
                 self.silence += 512;
             } else {
                 self.silence = 0;
-                self.provisional.clear();
+                self.provisional = None;
                 self.checked = false;
             }
             let size = self.audio.len();
@@ -1181,26 +1227,38 @@ impl VoiceInput {
             // STT already chunks long audio. Let a live speaker finish the
             // sentence instead of submitting every 45 seconds to chat.
             let at_limit = size >= (if self.live { 180 } else { 45 }) * 32000;
-            if !self.provisional.is_empty() && !at_limit {
+            if self.provisional.is_some() && !at_limit {
                 continue;
             }
             let mut finish = at_limit || self.silence >= 40000;
             let mut forced_turn = finish;
+            let mut confident = false;
             let mut turn_provider: &'static str = if finish { "forced-timeout" } else { "smart-turn" };
             let mut candidate = if self.energy { self.gate.fallback } else { self.gate.end };
             if self.live && size >= 12 * 32000 {
                 // Avoid re-running STT on an entire monologue at every breath.
-                candidate = candidate.max(self.gate.end + 500 * 16);
+                // Allow local work a head start, but never within a 900 ms pause.
+                let extra_ms = if !self.energy && self.gate.end <= 750 * 16 { 300 } else { 500 };
+                candidate = candidate.max(self.gate.end + extra_ms * 16).max(1000 * 16);
+            } else if self.live && !self.energy && self.gate.end <= 750 * 16 {
+                // The STT input stops growing after post-roll. Start local
+                // inference four VAD frames early, keeping the result revocable.
+                candidate = candidate.saturating_sub(4 * 512).max(self.gate.post.min(candidate));
             }
             if !finish && !self.checked && self.silence >= candidate {
                 self.checked = true;
                 results.push(FeedEvent::TurnCandidate);
                 finish = match self
                     .models
-                    .request(Kind::Turn, json!({}), &self.audio[..tail])
+                    // Smart Turn consumes only the last eight seconds.
+                    .request(Kind::Turn, json!({}), &self.audio[tail.saturating_sub(8 * 32000)..tail])
                     .await
                 {
-                    Ok((m, _)) => m["complete"] == true,
+                    Ok((m, _)) => {
+                        confident = !self.energy
+                            && m["probability"].as_f64().is_some_and(|p| p >= 0.9);
+                        m["complete"] == true
+                    }
                     Err(_) => {
                         forced_turn = true;
                         turn_provider = "silence-fallback";
@@ -1236,7 +1294,10 @@ impl VoiceInput {
                     if self.live && !at_limit {
                         // Retain PCM until VAD examines frames captured during
                         // Turn/STT. Resumed speech discards these events.
-                        self.provisional = results.split_off(boundary);
+                        self.provisional = Some(ProvisionalTurn {
+                            events: results.split_off(boundary),
+                            confident,
+                        });
                         continue;
                     }
                 }
@@ -1244,7 +1305,7 @@ impl VoiceInput {
                 self.speech = false;
                 self.onset = 0;
                 self.silence = 0;
-                self.provisional.clear();
+                self.provisional = None;
                 self.checked = false;
                 self.next_prefix = 28 * 32000;
             }
@@ -1252,14 +1313,14 @@ impl VoiceInput {
         Ok(results)
     }
     fn confirm_live_turn(&mut self, events: &mut Vec<FeedEvent>, queued: bool) {
-        if self.provisional.is_empty() || queued {
+        let Some(turn) = self.provisional.as_ref() else {
+            return;
+        };
+        let required = self.gate.confirmation_silence(self.audio.len() >= 12 * 32000, turn.confident);
+        if queued || self.silence < required {
             return;
         }
-        let grace_ms = if self.audio.len() >= 12 * 32000 { 900 } else { 550 };
-        if self.silence < self.gate.end + grace_ms * 16 {
-            return;
-        }
-        events.append(&mut self.provisional);
+        events.extend(self.provisional.take().unwrap().events);
         self.audio.clear();
         self.speech = false;
         self.onset = 0;
@@ -2067,6 +2128,48 @@ fn incremental_segmenter_splits_before_reply_ends() {
     assert_eq!(rest.as_deref(), Some("Как твои"));
 }
 #[test]
+fn opening_padding_keeps_quiet_consonants_and_all_trailing_samples() {
+    let mut pcm = vec![0; 20 * 441 * 2];
+    pcm.extend_from_slice(&(-33i16).to_le_bytes());
+    pcm.extend_from_slice(&[0; 882]);
+    pcm.extend_from_slice(&8192i16.to_le_bytes());
+    pcm.extend_from_slice(&[0; 2048]);
+    let trimmed = trim_initial_padding(&pcm);
+    assert_eq!(trimmed, &pcm[(16 * 441 - 1) * 2..]);
+    assert_eq!(trim_initial_padding(trimmed), trimmed);
+    assert_eq!(trim_initial_padding(&pcm[..6000]), &pcm[..6000]);
+    assert!(trim_initial_padding(&[]).is_empty());
+}
+
+#[test]
+fn first_clause_starts_early_without_fragmenting_later_speech() {
+    let mut seg = IncrementalSegmenter::default();
+    assert!(seg.push("Я тебя слышу,").is_empty());
+    assert_eq!(seg.push(" расскажи"), ["Я тебя слышу,"]);
+    assert!(seg.push(" про то, что").is_empty());
+    assert_eq!(seg.flush().as_deref(), Some("расскажи про то, что"));
+
+    let mut seg = IncrementalSegmenter::default();
+    assert!(seg.push("Это ровно 12,").is_empty());
+    assert!(seg.push("75 рубля").is_empty());
+    assert_eq!(seg.flush().as_deref(), Some("Это ровно 12,75 рубля"));
+}
+
+#[test]
+fn unpunctuated_first_clause_preserves_words_across_deltas() {
+    let mut seg = IncrementalSegmenter::default();
+    let text = "один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать";
+    let mut parts = Vec::new();
+    for ch in text.chars() {
+        parts.extend(seg.push(&ch.to_string()));
+    }
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].split_whitespace().count(), 10);
+    parts.extend(seg.flush());
+    assert_eq!(parts.join(" "), text);
+}
+
+#[test]
 fn incremental_segmenter_waits_for_punctuation_context() {
     let mut seg = IncrementalSegmenter::default();
     assert!(seg.push("Число 3.").is_empty());
@@ -2146,6 +2249,52 @@ async fn offline_pipeline() -> Result<()> {
 }
 
 
+#[cfg(test)]
+fn pending_transcript(text: &str, audio_ms: u64, confident: bool) -> ProvisionalTurn {
+    ProvisionalTurn {
+        events: vec![FeedEvent::recognized(&json!({"text": text}), 10, audio_ms)],
+        confident,
+    }
+}
+
+#[test]
+fn fast_confirmation_respects_pause_profile_confidence_and_queued_audio() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let models = Models::new(dir.path());
+    for (profile, confident, ms) in [
+        ("short", true, 500),
+        ("natural", true, 928),
+        ("patient", true, 1700),
+        ("short", false, 1050),
+        ("natural", false, 1300),
+        ("patient", false, 1700),
+    ] {
+        let mut input = models.input()?;
+        input.feed_with_pause_tolerance(profile);
+        let long_ms = match (profile, confident) {
+            ("short", true) => 1100,
+            ("short", false) => 1400,
+            ("natural", true) => 1350,
+            ("natural", false) => 1650,
+            _ => 2050,
+        };
+        assert_eq!(input.gate.confirmation_silence(true, confident), long_ms * 16);
+        input.speech = true;
+        input.provisional = Some(pending_transcript("done", 2000, confident));
+        let mut events = Vec::new();
+        input.silence = ms * 16 - 1;
+        input.confirm_live_turn(&mut events, false);
+        input.silence += 1;
+        input.confirm_live_turn(&mut events, true);
+        assert!(events.is_empty() && input.speaking());
+        input.confirm_live_turn(&mut events, false);
+        input.confirm_live_turn(&mut events, false);
+        assert_eq!(events.len(), 1);
+        assert!(!input.speaking());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn live_continuation_revokes_provisional_stt_even_after_45_seconds() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -2158,17 +2307,17 @@ async fn live_continuation_revokes_provisional_stt_even_after_45_seconds() -> Re
     input.next_prefix = usize::MAX;
     input.checked = true;
     input.silence = 1800 * 16;
-    input.provisional.push(FeedEvent::recognized(&json!({"text":"first"}), 10, 45000));
+    input.provisional = Some(pending_transcript("first", 45000, true));
     let mut events = vec![];
     input.confirm_live_turn(&mut events, true);
     assert!(events.is_empty());
     let frame = [8192i16.to_le_bytes(); 512].concat();
     events.extend(input.process_frames(&frame).await?);
     input.confirm_live_turn(&mut events, false);
-    assert!(events.is_empty() && input.provisional.is_empty());
+    assert!(events.is_empty() && input.provisional.is_none());
     assert!(input.speaking() && input.audio.len() > 45 * 32000);
     assert!(!input.checked);
-    input.provisional.push(FeedEvent::recognized(&json!({"text":"first second"}), 10, 47000));
+    input.provisional = Some(pending_transcript("first second", 47000, true));
     input.silence = 1200 * 16;
     input.confirm_live_turn(&mut events, false);
     assert!(events.is_empty());

@@ -310,7 +310,10 @@ pub fn start(c: &Config) -> Result<()> {
                     .parse()
                     .ok()
             })
-            .unwrap_or(16)
+            // Delivery normalizes a whole phrase before it can be played.
+            // On CPU, avoid decoding 20 frames of overlap every 16 frames
+            // when no partial audio can be sent to the caller.
+            .unwrap_or(if r["delivery"] == true && voc_dev == "cpu" { 64 } else { 16 })
             .clamp(1, 256) as usize;
         for i in (0..n).step_by(chunk) {
             let begin = i.saturating_sub(20);

@@ -442,6 +442,28 @@ afterEach(() => {
 });
 
 describe("VoiceSocketClient", () => {
+  it("releases a stalled handshake so the next connection can start", async () => {
+    vi.useFakeTimers();
+    const close = vi.fn();
+    class Socket {
+      static OPEN = 1;
+      static current: Socket;
+      onopen?: () => void;
+      close = close;
+      constructor() { Socket.current = this; }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+    const client = new VoiceSocketClient("ws://voice", vi.fn(), vi.fn());
+    const failed = expect(client.connect()).rejects.toThrow("timed out");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await failed;
+    expect(close).toHaveBeenCalledOnce();
+    const retry = client.connect();
+    Socket.current.onopen?.();
+    await retry;
+    client.close();
+  });
+
   it("keeps retrying failed reconnects, clears the interrupted turn and stops on manual close", async () => {
     vi.useFakeTimers();
     class Socket {

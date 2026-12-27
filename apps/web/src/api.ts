@@ -432,6 +432,7 @@ export function getNativeVoiceState(): Promise<NativeVoiceState> {
 
 export function startNativeVoice(sessionId?: string): Promise<NativeVoiceState> {
   return requestJson<NativeVoiceState>("/voice/start", {
+    signal: AbortSignal.timeout(20_000),
     method: "POST",
     body: JSON.stringify(sessionId ? { session_id: sessionId } : {}),
   });

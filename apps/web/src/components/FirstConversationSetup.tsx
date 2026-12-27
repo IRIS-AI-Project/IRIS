@@ -143,7 +143,7 @@ export function FirstConversationSetup({ open, settings, onSettingsChanged, onCl
           <MaterialButton materialKey="setup.devices-refresh" className="text-button" onClick={() => void refreshDevices(true)}>Разрешить доступ и обновить устройства</MaterialButton>
           </div>
           <div className="setup-content-panel setup-audio-check"><h4>Проверка звука</h4><p>Скажите пару слов в микрофон или послушайте пробную фразу Iris.</p>
-          <AudioCheck inputDeviceId={settings.voice_input_device_id} outputDeviceId={settings.voice_output_device_id} playbackRate={settings.voice_playback_rate} />
+          <AudioCheck inputDeviceId={settings.voice_input_device_id} outputDeviceId={settings.voice_output_device_id} />
           </div>
         </>}
         {step === 3 && <section className="setup-content-panel setup-readiness" aria-label="Готовность к разговору" aria-live="polite">

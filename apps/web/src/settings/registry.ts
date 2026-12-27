@@ -40,6 +40,7 @@ export const SETTINGS_GROUPS: { id: string; label: string; icon: string; section
 export type SettingsSearchEntry = { section: SettingsPageId | "changelog"; title: string; words: string; dev: boolean; focusId?: string };
 export const SETTINGS_SEARCH: SettingsSearchEntry[] = [
   ...Object.entries(SETTINGS_SECTIONS).map(([section, meta]) => ({ section: section as SettingsPageId, title: meta.title, words: meta.words, dev: section === "events" })),
+  { section: "conversation", title: "Терпимость к паузам", words: "пауза паузы паузу задержка ответа скорость ответа ждать продолжения короткая естественная терпеливая pause tolerance", dev: false, focusId: "conversation-pause" },
   { section: "voice", title: "Произношение слов", words: "словарь произношение имя как произносить tts pronunciation", dev: false, focusId: "voice-pronunciations" },
   { section: "conversation", title: "Паузы и перебивания", words: "пауза ждать перебить перебивание чувствительность", dev: false, focusId: "conversation-timing" },
   { section: "memory", title: "Режим инкогнито", words: "инкогнито не сохранять разговор приватность incognito", dev: false, focusId: "memory-incognito" },

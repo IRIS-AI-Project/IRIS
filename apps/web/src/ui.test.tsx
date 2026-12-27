@@ -971,15 +971,14 @@ describe("русский интерфейс", () => {
     expect(await screen.findByRole("button", { name: "Диалог" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Настройки" }));
-    const settingsNavigation = await screen.findByRole("navigation", { name: "Разделы настроек" });
-    const voiceGroup = settingButton("Общение");
-    fireEvent.click(voiceGroup);
-    fireEvent.click(voiceGroup);
+    await screen.findByLabelText("Участники");
     fireEvent.click(settingButton("Голос Iris"));
-    fireEvent.change(screen.getByRole("slider", { name: /Скорость воспроизведения/ }), { target: { value: "1.2" } });
+    fireEvent.change(await screen.findByRole("slider", { name: /Скорость воспроизведения/ }), { target: { value: "1.2" } });
 
+    expect(screen.getByRole("button", { name: "Послушать Iris" })).toBeDisabled();
     expect(api.updateRuntimeSettings).not.toHaveBeenCalled();
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ voice_playback_rate: 1.2 }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Послушать Iris" })).toBeEnabled());
   });
 
   it("не теряет выбранных участников при фоновом обновлении настроек", async () => {
@@ -1003,7 +1002,9 @@ describe("русский интерфейс", () => {
   it("оставляет бытовые параметры доступными и скрывает технические инструменты",async()=>{
  render(<App/>);fireEvent.click(await screen.findByRole('button',{name:'Настройки'}));await screen.findByRole('navigation',{name:'Разделы настроек'});
  fireEvent.click(settingButton('Микрофон и звук'));expect(screen.getByLabelText(/Профиль микрофона/)).toBeEnabled();expect(screen.getByLabelText('Защита от собственного голоса')).toBeEnabled();
- fireEvent.click(settingButton('Разговор'));fireEvent.click(screen.getByRole('button',{name:'Настроить подробнее'}));expect(screen.getByLabelText('Терпимость к паузам')).toBeEnabled();
+ fireEvent.click(settingButton('Разговор'));
+ expect(await screen.findByRole('button',{name:'Настроить подробнее'})).toHaveAttribute('aria-expanded', 'false');
+ expect(screen.getByLabelText('Терпимость к паузам')).toBeVisible();
  fireEvent.click(settingButton('Для разработчиков'));expect(screen.getByRole('switch',{name:/Режим разработчика/})).not.toBeChecked();
  expect(screen.queryByRole('button',{name:'Журнал событий'})).not.toBeInTheDocument();expect(screen.getByLabelText('Сегментов в буфере')).not.toBeVisible();
 });
@@ -1025,6 +1026,25 @@ describe("русский интерфейс", () => {
 
     fireEvent.click(devSwitch);
     await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({ developer_mode_enabled: true }));
+  });
+
+  it("находит паузы по названию и сохраняет короткую паузу без раскрытия подробностей", async () => {
+    api.updateRuntimeSettings.mockResolvedValueOnce({ ...settings, live_conversation_pause_tolerance: "short" });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Настройки" }));
+    await screen.findByLabelText("Участники");
+    fireEvent.click(settingButton("Голос Iris"));
+    fireEvent.change(screen.getByRole("searchbox", { name: "Поиск по настройкам" }), {
+      target: { value: "терпимость к паузам" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Терпимость к паузам" }));
+    const pause = await screen.findByLabelText("Терпимость к паузам");
+    await waitFor(() => expect(pause).toHaveFocus());
+    chooseSelectOption(pause, "Короткая");
+    await waitFor(() => expect(api.updateRuntimeSettings).toHaveBeenCalledWith({
+      live_conversation_pause_tolerance: "short",
+    }));
+    expect(pause).toHaveTextContent("Короткая");
   });
 
   it("раскрывает точный параметр разговора из локального поиска",async()=>{

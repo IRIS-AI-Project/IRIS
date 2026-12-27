@@ -316,6 +316,7 @@ const RU_TO_EN: readonly TranslationPair[] = [
   ["Низкая", "Low"],
   ["Высокая", "High"],
   ["Терпимость к паузам", "Pause tolerance"],
+  ["С короткой паузой Iris отвечает быстрее. Если вы часто делаете паузы на полуслове, выберите «Терпеливая».", "Choose Short for quicker replies. If you often pause mid-sentence, choose Patient."],
   ["Короткая", "Short"],
   ["Естественная", "Natural"],
   ["Терпеливая", "Patient"],

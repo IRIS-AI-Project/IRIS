@@ -1349,7 +1349,7 @@ impl Core {
                     .map(|m| m["content"].as_str().map(str::len).unwrap_or(0))
                     .sum();
                 let msg_count = messages.len();
-                let mut first_token_ms = None;
+                let first_token_ms = Arc::new(std::sync::OnceLock::new());
                 let mut segmenter = crate::voice::IncrementalSegmenter::default();
                 let tts_enabled = live && settings["voice_tts_enabled"] == true && pre_tts_epoch.is_some();
                 let (tts_tx, tts_task) = if tts_enabled {
@@ -1367,6 +1367,7 @@ impl Core {
                     let session_name = turn.user.session_id.clone().unwrap_or_default();
                     let utterance_name = turn.assistant.utterance_id.clone().unwrap_or_default();
                     let turn_generation = turn.user.generation;
+                    let first_token_ms = first_token_ms.clone();
                     let task = tokio::spawn(async move {
                         let mut emitted_seg_id = 0usize;
                         let mut first_audio_ms = None;
@@ -1440,10 +1441,17 @@ impl Core {
                                 continue;
                             }
                             let tts_ms = seg_started.elapsed().as_millis() as u64;
+                            // Keep the phrasing between clauses intact. Only the very first
+                            // segment can have its leading model padding shortened.
+                            let pcm = if emitted_seg_id == 0 {
+                                crate::voice::trim_initial_padding(&pcm)
+                            } else {
+                                &pcm[..]
+                            };
                             let duration_seconds = pcm.len() as f64 / (44_100.0 * 2.0);
-                            let wav: Arc<[u8]> = crate::http::pcm16_to_wav(&pcm, 44_100).into();
                             let arc: Arc<[u8]> = pcm.into();
                             if ws_audio_enabled {
+                                let wav = crate::http::pcm16_to_wav(&arc, 44_100).into();
                                 let _ = core_live.send(LiveFrame::AudioSegment {
                                     session_id: session_name.clone(),
                                     utterance_id: utterance_name.clone(),
@@ -1489,7 +1497,7 @@ impl Core {
                             core_voice.record_latency(crate::voice::LatencySample {
                                 utterance_id: utterance_name,
                                 stt_ms: None,
-                                llm_first_token_ms: None,
+                                llm_first_token_ms: first_token_ms.get().copied(),
                                 tts_first_audio_ms: first_audio_ms,
                                 interrupted: tts_cancel.is_cancelled(),
                             });
@@ -1508,8 +1516,8 @@ impl Core {
                                 self.emit_live(turn, "voice.metadata", metadata.clone());
                                 metadata_sent = true;
                             }
-                            if first_token_ms.is_none() && !delta.is_empty() {
-                                first_token_ms = Some(started_at.elapsed().as_millis() as u64);
+                            if !delta.is_empty() {
+                                first_token_ms.get_or_init(|| started_at.elapsed().as_millis() as u64);
                             }
                             prefix.push_str(delta);
                             self.emit_live(turn, "voice.text.delta", json!({"delta":delta}));
@@ -1536,7 +1544,6 @@ impl Core {
                 } else {
                     pending_tts_task = tts_task;
                 }
-                let _ = first_token_ms;
                 let elapsed_secs = started_at.elapsed().as_secs_f64();
                 let purpose = if live { "chat_live" } else { "chat" };
                 match &res {

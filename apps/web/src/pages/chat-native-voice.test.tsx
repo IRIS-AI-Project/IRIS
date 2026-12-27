@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { notify } from "../notifications";
 import type { NativeVoiceState } from "../api";
 import type { BackendEvent, PublicSettings, ReadinessResponse } from "../types";
 
@@ -208,6 +209,34 @@ describe("ChatPage native WASAPI voice lifecycle", () => {
 
   afterEach(() => {
     cleanup();
+  });
+
+  it("restores history without replaying subtitles and accepts the next live segment", async () => {
+    mockApi.getTimelineMessages.mockResolvedValue({ items: [
+      { id: "saved", role: "assistant", content: "Сохранённый ответ.", utterance_id: "old" },
+    ] });
+    const view = renderChat();
+    await waitFor(() => expect(mockApi.getTimelineMessages).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Начать/i })).toBeNull());
+    expect(view.container.querySelector(".subtitle-cue")).toBeNull();
+    view.rerender(chatView([playbackEvent("voice.playback_segment_started", "new", "Новый ответ.")]));
+    expect(await screen.findByText("Новый ответ.")).toBeTruthy();
+  });
+
+  it("clears the 85% notification when voice.state wins the startup race", async () => {
+    const dismiss = vi.spyOn(notify, "dismiss");
+    let finish!: () => void;
+    mockApi.startNativeVoice.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const view = renderChat();
+    fireEvent.click(screen.getByRole("button", { name: /Начать/i }));
+    await waitFor(() => expect(mockApi.startNativeVoice).toHaveBeenCalled());
+    view.rerender(chatView([{
+      ...playbackEvent("voice.state", "current"),
+      metadata: { session_id: "sess-1", native_voice_active: true, muted: true },
+    }]));
+    finish();
+    await waitFor(() => expect(dismiss).toHaveBeenCalledWith("voice-microphone-startup"));
+    dismiss.mockRestore();
   });
 
   it("starts native WASAPI voice instead of BrowserVadRecorder and keeps it alive on unmount", async () => {

@@ -221,14 +221,15 @@ export function IrisSubtitles({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const lastSpokenSegmentRef = useRef({ utteranceId: null as string | null, text: "" });
 
-  // Find the latest assistant message
+  // History may anchor ongoing playback by ID, but must never start silent reading.
   const assistantMessages = useMemo(
     () => messages.filter((m) => m.role === "assistant"),
     [messages],
   );
+  const latest = assistantMessages.at(-1);
   const latestAssistantMessage = playbackUtteranceId
     ? assistantMessages.find(message => message.utteranceId === playbackUtteranceId)
-    : assistantMessages[assistantMessages.length - 1];
+    : latest?.fromHistory ? undefined : latest;
   const plainMessage = useMemo(() => subtitlePlainText(latestAssistantMessage?.content || ""), [latestAssistantMessage?.content]);
   const spokenSegment = useMemo(() => subtitlePlainText(livePlaybackSegment || ""), [livePlaybackSegment]);
   useEffect(() => {

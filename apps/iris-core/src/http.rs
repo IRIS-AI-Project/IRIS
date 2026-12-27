@@ -1853,30 +1853,71 @@ async fn delete_reflection(State(c): State<Arc<Core>>, Path(id): Path<String>) -
 
 async fn get_reflection_settings(State(c): State<Arc<Core>>) -> HttpResult {
     let s = c.settings().await?;
-    Ok(Json(json!({
-        "reflections_enabled": s["reflections_enabled"].as_bool().unwrap_or(true),
-        "reflection_min_significance": s["reflection_min_significance"].as_f64().unwrap_or(0.55),
-    })))
+    Ok(Json(reflection_settings_response(&s)))
 }
 
 async fn patch_reflection_settings(
     State(c): State<Arc<Core>>,
     Json(body): Json<Map<String, Value>>,
 ) -> HttpResult {
-    let mut allowed = Map::new();
-    for k in ["reflections_enabled", "reflection_min_significance"] {
-        if let Some(v) = body.get(k) {
-            allowed.insert(k.to_owned(), v.clone());
-        }
-    }
+    let allowed = reflection_settings_patch(&body);
     if allowed.is_empty() {
         return Err(HttpError::invalid("No reflection settings supplied"));
     }
     let s = c.patch_settings(allowed).await?;
-    Ok(Json(json!({
-        "reflections_enabled": s["reflections_enabled"].as_bool().unwrap_or(true),
-        "reflection_min_significance": s["reflection_min_significance"].as_f64().unwrap_or(0.55),
-    })))
+    Ok(Json(reflection_settings_response(&s)))
+}
+
+fn reflection_settings_response(settings: &Value) -> Value {
+    json!({
+        "enabled": settings["reflections_enabled"].as_bool().unwrap_or(true),
+        "min_significance": settings["reflection_min_significance"].as_f64().unwrap_or(0.55),
+    })
+}
+
+fn reflection_settings_patch(body: &Map<String, Value>) -> Map<String, Value> {
+    let mut patch = Map::new();
+    for (wire_key, setting_key) in [
+        ("enabled", "reflections_enabled"),
+        ("min_significance", "reflection_min_significance"),
+        // Keep accepting the internal names for clients that used the early Rust endpoint.
+        ("reflections_enabled", "reflections_enabled"),
+        ("reflection_min_significance", "reflection_min_significance"),
+    ] {
+        if let Some(value) = body.get(wire_key) {
+            patch.insert(setting_key.to_owned(), value.clone());
+        }
+    }
+    patch
+}
+
+#[cfg(test)]
+mod reflection_settings_http_tests {
+    use super::{reflection_settings_patch, reflection_settings_response};
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn reflection_settings_use_the_web_api_contract() {
+        let body: Map<String, Value> = json!({"enabled": false, "min_significance": 0.7})
+            .as_object()
+            .unwrap()
+            .clone();
+
+        assert_eq!(
+            reflection_settings_patch(&body),
+            json!({"reflections_enabled": false, "reflection_min_significance": 0.7})
+                .as_object()
+                .unwrap()
+                .clone()
+        );
+        assert_eq!(
+            reflection_settings_response(&json!({
+                "reflections_enabled": false,
+                "reflection_min_significance": 0.7
+            })),
+            json!({"enabled": false, "min_significance": 0.7})
+        );
+    }
 }
 
 async fn conversation_debug(

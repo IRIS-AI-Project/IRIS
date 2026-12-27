@@ -5,8 +5,8 @@ import { getVoicePreview } from "../api";
 import { isWasapiDeviceId, resolveBrowserDeviceId, setAudioElementOutput } from "../audio-devices";
 import { useGameModeStatus } from "../game-mode";
 
-export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRate = 1, checks = ["microphone", "voice"] }: {
-  inputDeviceId?: string; outputDeviceId?: string; playbackRate?: number; checks?: ("microphone" | "voice")[];
+export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", savingVoice = false, checks = ["microphone", "voice"] }: {
+  inputDeviceId?: string; outputDeviceId?: string; savingVoice?: boolean; checks?: ("microphone" | "voice")[];
 }) {
   const [recording, setRecording] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -75,7 +75,7 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
     } catch (cause) { if (token === generation.current) { stop(); setError(cause instanceof Error ? cause.message : "Не удалось включить микрофон"); } }
   };
   const preview = async () => {
-    if (ttsUnavailableRef.current) return;
+    if (savingVoice || ttsUnavailableRef.current) return;
     stop(); setError(""); setPreviewing(true);
     const token = generation.current;
     const abort = new AbortController(); resources.current.abort = abort;
@@ -84,7 +84,7 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
       if (token !== generation.current || ttsUnavailableRef.current) return;
       const url = URL.createObjectURL(blob); resources.current.url = url;
       const audio = new Audio(url); resources.current.audio = audio;
-      audio.playbackRate = playbackRate;
+      // The preview WAV already uses the selected TeraTTS tempo, just like live speech.
       await setAudioElementOutput(audio, outputDeviceId);
       if (token !== generation.current || ttsUnavailableRef.current) return;
       audio.onended = () => stop();
@@ -96,7 +96,7 @@ export function AudioCheck({ inputDeviceId = "", outputDeviceId = "", playbackRa
   return <section className="audio-check" aria-label="Проверка микрофона и звука">
     <div className="audio-check-actions">
       {checks.includes("microphone") && <MaterialButton materialKey="audio.check-input" className="secondary" type="button" disabled={recording || previewing || voiceUnavailable} onClick={() => void microphone()}>Проверить микрофон</MaterialButton>}
-    {checks.includes("voice") && <MaterialButton materialKey="audio.preview" className="secondary" type="button" disabled={recording || previewing || ttsUnavailable} onClick={() => void preview()}>Послушать Iris</MaterialButton>}
+    {checks.includes("voice") && <MaterialButton materialKey="audio.preview" className="secondary" type="button" disabled={recording || previewing || ttsUnavailable || savingVoice} onClick={() => void preview()}>Послушать Iris</MaterialButton>}
       {(recording || previewing) && <MaterialButton materialKey="audio.stop-check" className="text-button" type="button" onClick={() => stop()}>Остановить проверку</MaterialButton>}
     </div>
     {recording && <><meter min={0} max={1} value={level} aria-label="Уровень микрофона" /><p role="status">Скажите несколько слов. Проверка длится до 15 секунд; запись не сохраняется.</p></>}

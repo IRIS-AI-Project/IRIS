@@ -581,7 +581,7 @@ export function ChatPage({
       if (revision !== chatRevisionRef.current || activeUtterance !== liveSocketRef.current?.activeUtteranceId || (targetSessionId && targetSessionId !== currentSessionRef.current)) return;
       const restored = payload.items
         .filter((message) => message.role === "user" || message.role === "assistant")
-        .map((message) => ({ id: message.id, role: message.role as "user" | "assistant", content: message.content,
+        .map((message) => ({ id: message.id, fromHistory: true, role: message.role as "user" | "assistant", content: message.content,
           clientMessageId: message.client_message_id ?? undefined, utteranceId: message.utterance_id ?? undefined }));
       setMessages(current => [...restored, ...current.filter(message =>
         (!knownMessageIds.has(message.id)
@@ -1528,7 +1528,7 @@ export function ChatPage({
 
   const scrollTimerRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!isActive || messages.length === 0 || scrollTimerRef.current !== null) return;
+    if (!isActive || !messages.length || messages.at(-1)?.fromHistory || scrollTimerRef.current !== null) return;
     // Streaming text can arrive many times per frame. Coalesce layout reads
     // and writes so a long answer does not enqueue a smooth scroll animation
     // for every token.
@@ -2145,7 +2145,12 @@ export function ChatPage({
           await stopNativeVoice().catch(() => undefined);
           return;
         }
-        if (nativeVoiceStateRevisionRef.current !== stateRevision) return;
+        // A voice.state event can arrive before the POST response. Keep its
+        // newer state, but retire the persistent startup notification.
+        if (nativeVoiceStateRevisionRef.current !== stateRevision) {
+          notify.dismiss(startupNotificationId);
+          return;
+        }
         nativeVoiceActiveRef.current = true;
         setLiveConversation(true);
         setMicrophoneMuted(Boolean(nativeState.muted));
@@ -2294,7 +2299,13 @@ export function ChatPage({
       if (!useNativeVoiceRef.current) setMicrophoneMuted(false);
       const rawMsg = vadError instanceof Error ? vadError.message : "";
       let userMsg = "Live-режим недоступен";
-      if (rawMsg.includes("WebSocket") || rawMsg.includes("closed before")) {
+      if (vadError instanceof Error && vadError.name === "TimeoutError") {
+        if (nativeVoiceActiveRef.current) {
+          notify.dismiss(startupNotificationId);
+          return;
+        }
+        userMsg = "Аудиосервер не ответил за 20 секунд. Попробуйте ещё раз.";
+      } else if (rawMsg.includes("WebSocket") || rawMsg.includes("closed before")) {
         userMsg = "Не удалось подключиться к аудиосерверу диалога. Попробуйте ещё раз.";
       } else if (/worklet/i.test(rawMsg)) {
         userMsg = "Не удалось запустить обработку звука. Перезапустите Iris и попробуйте ещё раз.";
@@ -2315,6 +2326,7 @@ export function ChatPage({
       );
       setLiveConversation(false);
     } finally {
+      if (captureWasPaused()) notify.dismiss(startupNotificationId);
       liveConnectingRef.current = false;
       setMicrophoneStarting(false);
     }

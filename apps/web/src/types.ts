@@ -472,6 +472,7 @@ export type ManagedModel = {
 };
 
 export type ChatMessage = {
+  fromHistory?: boolean;
   id: string;
   clientMessageId?: string;
   role: "user" | "assistant";
