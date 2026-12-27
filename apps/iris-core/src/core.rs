@@ -1271,7 +1271,10 @@ impl Core {
                     sys_notes.push("В этой реплике веб-инструмент не вызван. Это ничего не говорит о состоянии сети или доступности поиска в сессии. Не заявляй об отсутствии интернета или поиска, даже если так отвечала раньше. Если для ответа нужны свежие данные, скажи, что их пока не проверила, и при необходимости уточни предмет. Не изображай поиск, не утверждай, что проверила источники или ничего не нашла. Учитывай уже данные подсказки и возможные ошибки распознавания речи. Не проси повторять сказанное. Если есть внешние данные, опирайся на них.".to_owned());
                     sys_notes.push(guide.prompt_block(live));
                     sys_notes.push(crate::dialogue::pacing_prompt(turn_mode, turn_kind, live));
-                    sys_notes.push(crate::dialogue::dialogue_style_prompt(&ep_style, turn_mode, &turn.user.content, guide.humor_policy));
+                    sys_notes.push(crate::dialogue::dialogue_style_prompt(
+                        &ep_style, turn_mode, turn_kind, &turn.user.content,
+                        guide.humor_policy, &recent_assistant,
+                    ));
                     let discouraged: Vec<String> = settings["speech_discouraged_words"]
                         .as_array()
                         .into_iter()

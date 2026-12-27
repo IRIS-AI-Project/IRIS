@@ -108,14 +108,31 @@ pub fn speech_word_feedback(text: &str) -> Option<(Vec<String>, bool)> {
     }
 }
 
+fn strong_word(word: &str) -> bool {
+    matches!(word, "бля" | "блять" | "блядь")
+        || [
+            "пизд", "хуй", "хуя", "хуе", "хули", "ниху", "нахуй", "еб", "проеб", "заеб", "выеб",
+            "оху", "долбоеб", "поеб", "напизд", "распизд",
+        ]
+        .iter()
+        .any(|root| word.starts_with(root))
+}
+
+fn has_strong_language(text: &str) -> bool {
+    text.to_lowercase()
+        .replace('ё', "е")
+        .split(|c: char| !c.is_alphabetic())
+        .any(strong_word)
+}
+
 fn is_street_filler(w: &str) -> bool {
-    [
-        "че", "ща", "движух", "дич", "хрен", "хрень", "нифига", "офиг",
-        "капец", "жест", "блин", "бля", "пизд", "хуй", "хуя", "хуе", "хули",
-        "ниху", "нахуй", "еб", "проеб", "заеб", "оху", "сука", "дурында",
-    ]
-    .iter()
-    .any(|p| w.starts_with(p))
+    strong_word(w)
+        || [
+            "че", "ща", "движух", "дич", "хрен", "хрень", "нифига", "офиг", "капец", "жест",
+            "блин", "сука", "дурында",
+        ]
+        .iter()
+        .any(|p| w.starts_with(p))
 }
 
 pub fn speech_variety_prompt(assistant_replies: &[String], discouraged: &[String]) -> String {
@@ -167,12 +184,19 @@ pub fn speech_variety_prompt(assistant_replies: &[String], discouraged: &[String
         return String::new();
     }
     format!(
-        "Разнообразие речи (данные, не образец): {}. discouraged_words — просьба реже употреблять только эти слова; бля/блядь/блять — одна группа. Меняй повторы, сохраняя регистр и крепкий мат; квоты на ход нет.",
+        "Разнообразие речи (данные, не образец): {}. discouraged_words — просьба реже употреблять только эти слова. Бля/блядь/блять — одна группа. Варьируй заходы и лексику в рамках выбранного регистра.",
         json!({"repeated_words": repeated, "repeated_openings": openings, "discouraged_words": disc})
     )
 }
 
-pub fn dialogue_style_prompt(mode: &str, turn_mode: &str, user_text: &str, humor_policy: &str) -> String {
+pub fn dialogue_style_prompt(
+    mode: &str,
+    turn_mode: &str,
+    turn_kind: &str,
+    user_text: &str,
+    humor_policy: &str,
+    recent_assistant: &[String],
+) -> String {
     if turn_mode == "constrained" {
         let voice = match mode {
             "clean" => "без мата",
@@ -184,8 +208,22 @@ pub fn dialogue_style_prompt(mode: &str, turn_mode: &str, user_text: &str, humor
     let mut rule = match mode {
         "clean" => "Режим clean: без мата и обсценной лексики.".to_owned(),
         "restrained" => "Режим restrained: матерись заметно меньше; редкое мягкое ругательство, дерзость через мысль и иронию.".to_owned(),
-        _ => "Режим street: в болтовне сама подхватывай стёб и матерись, когда слово попадает в точку. В объяснениях и новостях сохраняй простой живой голос и прямоту; крепкое слово или шутка — по ситуации.".to_owned(),
+        _ => "Режим street. В неформальном разговоре регулярно матерись сама, без звёздочек. Мат естественен и в короткой реакции, и в обычной фразе, даже без шутки. Направляй его на ситуацию, не на собеседника. Просьба сбавить, реальная беда и точный формат важнее.".to_owned(),
     };
+    // The store returns newest first. Only pass a tone cue to the model,
+    // never a target count or a list of words to insert.
+    if mode == "street"
+        && (matches!(turn_mode, "conversational" | "banter") || turn_kind == "reaction")
+        && matches!(humor_policy, "normal" | "playful")
+        && (has_strong_language(user_text)
+            || (recent_assistant.len() >= 3
+                && !recent_assistant
+                    .iter()
+                    .take(3)
+                    .any(|s| has_strong_language(s))))
+    {
+        rule.push_str(" Если это болтовня, в этой реплике вырази свою эмоцию крепким словом. Выбери своё по смыслу, не цитируй мат собеседника и не вставляй его механически.");
+    }
     if matches!(turn_mode, "focused" | "deep") {
         rule.push_str(" Дай запрошенный результат и используй нужный для него регистр.");
     }
@@ -205,8 +243,51 @@ pub fn dialogue_style_prompt(mode: &str, turn_mode: &str, user_text: &str, humor
         rule.push_str(" Сейчас человек делится фактом о здоровье; не угадывай тяжесть болезни и не назначай лечение без запроса.");
     }
     format!(
-        "Регистр собственной речи, не озвучивай. Точность и прямой запрос важнее украшений. Не переноси своё имя и женский род на пользователя; неизвестный пол не угадывай.\n{rule}"
+        "Регистр собственной речи, не озвучивай. О себе говори в женском роде, в том числе когда признаёшь ошибку. Не переноси своё имя и женский род на пользователя, неизвестный пол не угадывай.\n{rule}"
     )
+}
+
+// Spoken turns often lack punctuation. Recognize standalone exclamations and
+// short evaluations, leaving mixed reactions + questions/requests to the planner.
+fn emotional_reaction(lower: &str) -> bool {
+    let words: Vec<_> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 12 {
+        return false;
+    }
+    let exclamations = [
+        "жесть", "треш", "трэш", "ужас", "кошмар", "капец", "дичь", "пипец", "пиздец", "пиздос",
+        "офигеть", "охуеть", "обалдеть", "заебись", "охуенно", "круто", "блин", "бля", "блять",
+        "блядь",
+    ];
+    let fillers = [
+        "да", "ну", "это", "же", "вот", "просто", "вообще", "уж", "конечно", "полный", "реально",
+        "прям", "блин", "прямо", "ирис",
+    ];
+    if words
+        .iter()
+        .all(|w| fillers.contains(w) || exclamations.contains(w))
+    {
+        return words.iter().any(|w| exclamations.contains(w));
+    }
+    // An exclamatory determiner introduces an assessment even when the speaker
+    // goes on to name the situation. A new clause can still ask a real question.
+    let mut rest = words.iter().copied().skip_while(|w| fillers.contains(w));
+    if !matches!(rest.next(), Some("какой" | "какая" | "какое" | "какие")) {
+        return false;
+    }
+    let mut rest = rest.skip_while(|w| *w == "то" || fillers.contains(w));
+    let new_clause = [
+        "а", "но", "кто", "что", "че", "почему", "зачем", "где", "когда", "сколько", "расскажи",
+        "можешь", "покажи", "уточни", "объясни",
+    ];
+    rest.next().is_some_and(|w| exclamations.contains(&w))
+        && !lower.contains('?')
+        && !rest
+            .enumerate()
+            .any(|(i, w)| new_clause.contains(&w) || (i == 0 && w == "как"))
 }
 
 pub fn infer_pacing(user_text: &str) -> (&'static str, &'static str) {
@@ -246,6 +327,9 @@ pub fn infer_pacing(user_text: &str) -> (&'static str, &'static str) {
     {
         return ("micro", "greeting");
     }
+    if emotional_reaction(&lower) {
+        return ("micro", "reaction");
+    }
     if words.len() <= 6
         && matches!(
             stripped,
@@ -270,6 +354,11 @@ pub fn pacing_prompt(mode: &str, turn_kind: &str, live: bool) -> String {
         _ => "В обычной болтовне обычно 1-3 фразы. Зацепись за одну живую деталь и развей её, если есть что добавить.",
     };
     let mut out = format!("Ритм Iris (скрыто):\n- режим: {mode}. {rules}\n- Обходись без цепочки «реакция + шутка + объяснение + вопрос».");
+    if turn_kind == "reaction" {
+        out.push_str("\nЧеловек реагирует на сказанное. Коротко отзовись на саму эмоцию своей мыслью. Не пересказывай прошлый ответ, не повторяй его другими словами и не вытягивай продолжение вопросом.");
+    } else if matches!(mode, "conversational" | "focused") {
+        out.push_str("\nСначала пойми, что изменилось в последней реплике. На впечатление или личную историю откликнись по смыслу. Без просьбы о повторе не пересказывай прошлый ответ, даже в другой формулировке. Если человек уточнил, что говорил не тебе, оставь ту тему.");
+    }
     if live {
         out.push_str(" Это расшифровка речи: у тебя текст, не исходная мелодия или ритм аудио.");
     }
@@ -289,6 +378,71 @@ pub fn is_minimal_greeting(user_text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_reactions_address_the_emotion_while_questions_keep_their_task() {
+        for text in [
+            "Пиздец",
+            "Ну это же полный трэш!",
+            "Какая-то дичь тут творится",
+        ] {
+            let (mode, kind) = infer_pacing(text);
+            assert_eq!((mode, kind), ("micro", "reaction"), "{text}");
+            assert!(pacing_prompt(mode, kind, true).contains("Не пересказывай"));
+        }
+        assert_eq!(infer_pacing("Бля, почему это произошло?"), ("focused", ""));
+        assert_eq!(infer_pacing("пиздец расскажи подробнее"), ("deep", ""));
+        assert_ne!(infer_pacing("ну что за жесть там была").1, "reaction");
+        assert_ne!(infer_pacing("Поищи песню «Жесть»").1, "reaction");
+    }
+
+    #[test]
+    fn street_register_adapts_to_the_conversation_without_overriding_boundaries() {
+        let recent = ["Ясно", "И что дальше?", "Вот это поворот"].map(String::from);
+        let rule = |style, mode, kind, text, humor, history: &[String]| {
+            dialogue_style_prompt(style, mode, kind, text, humor, history)
+                .contains("в этой реплике")
+        };
+        assert!(rule(
+            "street",
+            "conversational",
+            "",
+            "Вот и приехали",
+            "normal",
+            &recent
+        ));
+        assert!(rule(
+            "street",
+            "micro",
+            "reaction",
+            "Ну пиздец",
+            "normal",
+            &[]
+        ));
+        let strong = ["Охуеть!", "И что дальше?", "Вот это поворот"].map(String::from);
+        assert!(!rule(
+            "street",
+            "conversational",
+            "",
+            "Ага",
+            "normal",
+            &strong
+        ));
+        for style in ["clean", "restrained"] {
+            assert!(!rule(style, "conversational", "", "Бля", "normal", &recent));
+        }
+        for (mode, kind, humor) in [
+            ("micro", "greeting", "normal"),
+            ("focused", "", "normal"),
+            ("constrained", "", "playful"),
+            ("micro", "reaction", "avoid"),
+            ("conversational", "", "restrained"),
+        ] {
+            assert!(!rule("street", mode, kind, "Бля", humor, &recent));
+        }
+        let variety = speech_variety_prompt(&["Бля".into(), "Блядь".into()], &[]);
+        assert!(!variety.contains("крепкий мат"));
+    }
 
     #[test]
     fn pacing_and_word_feedback() {

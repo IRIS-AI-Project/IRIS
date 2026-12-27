@@ -90,6 +90,21 @@ pub(crate) fn news_word(word: &str) -> bool {
 
 // Match the request at the start, leaving topic and time qualifiers unrestricted.
 fn spoken_headlines(words: &[&str]) -> bool {
+    // Keep an interrogative opening. A comment about events in the world
+    // can contain all the same topic words without requesting headlines.
+    if let Some((first, rest)) = words.split_first()
+        && matches!(*first, "что" | "че" | "чё")
+    {
+        let mut tail = rest;
+        while matches!(tail.first(), Some(&("там" | "сейчас" | "сегодня"))) {
+            tail = &tail[1..];
+        }
+        if tail.starts_with(&["в", "мире", "происходит"])
+            || tail.starts_with(&["происходит", "в", "мире"])
+        {
+            return true;
+        }
+    }
     let mut rest = words;
     if matches!(
         rest.first(),
@@ -249,15 +264,9 @@ impl Environment {
                     .is_some_and(|s| s.starts_with(' '))
         };
         let headlines = spoken_headlines(&words)
-            || [
-                "новости",
-                "что сейчас происходит в мире",
-                "что происходит в мире",
-                "latest news",
-                "news about",
-            ]
-            .iter()
-            .any(|p| starts(p));
+            || ["новости", "latest news", "news about"]
+                .iter()
+                .any(|p| starts(p));
         let news = headlines || lower.contains("новост") || lower.contains("news");
         let explicit = [
             "поищи",
@@ -823,6 +832,8 @@ mod tests {
             "Какие сейчас свежие новости науки?",
             "Последние новости за сегодня",
             "Что слышно из последних новостей?",
+            "давай че там в мире происходит",
+            "Ирис, чё сейчас происходит в мире?",
         ] {
             assert!(
                 matches!(
@@ -838,6 +849,8 @@ mod tests {
             "Она спросила что там по новостям",
             "Не ищи последние новости",
             "Что там по новостям в моих заметках",
+            "Какой-то кошмар в мире происходит",
+            "Она спросила что происходит в мире",
         ] {
             assert_eq!(Environment::intent(q, &s), None, "{q}");
         }
