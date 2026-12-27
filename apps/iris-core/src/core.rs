@@ -1305,7 +1305,10 @@ impl Core {
                     }
                     sys_notes.push(guide.prompt_block(live));
                     sys_notes.push(crate::dialogue::pacing_prompt(turn_mode, turn_kind, live));
-                    sys_notes.push(crate::dialogue::dialogue_style_prompt(&ep_style, turn_mode, &turn.user.content, guide.humor_policy));
+                    sys_notes.push(crate::dialogue::dialogue_style_prompt(
+                        &ep_style, turn_mode, turn_kind, &turn.user.content,
+                        guide.humor_policy, &recent_assistant,
+                    ));
                     let discouraged: Vec<String> = settings["speech_discouraged_words"]
                         .as_array()
                         .into_iter()
